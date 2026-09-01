@@ -305,11 +305,15 @@ export async function POST(req: NextRequest) {
     return out
   }
   const chunkTimings =
-    validChunks.length >= (body.imageCount as number)
-      ? validChunks.slice(0, body.imageCount as number)
-      : validChunks.length > 0
-        ? mergeChunkTimings(validChunks, body.imageCount as number)
-        : undefined
+    validChunks.length > 0
+      ? // MERGE DOWN to exactly imageCount groups (2026-10 real-bug fix):
+        // the previous ternary was INVERTED — when chunks (e.g. 19) ≥ images
+        // (e.g. 5) it took slice(0, 5), silently DROPPING 14 chunks: the video
+        // played 5 short clips then parked on the last image for the whole
+        // narration tail with dead captions. mergeChunkTimings is a no-op when
+        // chunks ≤ images, so this single call covers every case.
+        mergeChunkTimings(validChunks, body.imageCount as number)
+      : undefined
   let segments: string[] = []
   if (chunkTimings) {
     // EXACT mode — segments are the literal narration chunks (image N ↔ chunk N).
