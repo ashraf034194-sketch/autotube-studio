@@ -189,7 +189,7 @@ const STAGE_TAGLINES: Record<string, string> = {
   voiceover: 'A neural voice narrates the rewritten script, split into perfectly timed segments.',
   prompts: 'AI mode: Flow Prompt Studio writes one image prompt per chunk. Search mode: short Google keywords — one real-photo query per chunk.',
   images: 'AI mode: the Flow Bridge drives the real Google Flow page. Search mode: the engine fetches real Google photos at the exact target size — no sign-in.',
-  video: 'FFmpeg assembles clips, captions, music and motion into the finished MP4.'
+  video: 'FFmpeg locks every clip to the narration\'s exact timing — word-by-word karaoke captions, Ken Burns motion, transitions, title/outro cards and music.'
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -463,12 +463,14 @@ export default function Home() {
             Paste a script. <span className="text-amber-400">Get a finished video.</span>
           </h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-zinc-400">
-            Your only job is the script — and one choice: <span className="text-amber-300">AI
+            Your only job is the script (up to ~5,000 words ≈ 20 minutes) — and one choice: <span className="text-amber-300">AI
             Images</span> (generated in Google&nbsp;Flow with your logged-in account, prompts
             written for you) or <span className="text-emerald-300">Fast Real Images</span>
-            (the agent searches Google with keywords and uses real photos at the exact
+            (the agent searches Google with keywords, vision-checks every photo for watermarks
+            and script match, and uses them at the exact
             1920×1080 / 4K size — no sign-in, no generation). Either way the agent rewrites,
-            narrates and edits everything into a finished MP4.
+            narrates and edits everything into a finished MP4 — captions write themselves
+            word-by-word exactly as each word is spoken.
           </p>
           <ol className="mt-4 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-zinc-400" aria-label="Pipeline stages">
             {['Script', 'Rewrite', 'Voiceover', 'Keywords / Prompts', 'Images', 'Video'].map((step, i) => (
@@ -581,6 +583,9 @@ export default function Home() {
                       {inputWords.toLocaleString()} words
                     </span>
                     <span>{inputChars.toLocaleString()} characters</span>
+                    {inputWords > 5000 && (
+                      <span className="text-amber-500">Up to ~5,000 words is supported (≈20-min videos)</span>
+                    )}
                     <span className="inline-flex items-center gap-1.5">
                       <Clock3 className="h-3.5 w-3.5" aria-hidden="true" />
                       ~{formatDuration(estVoSeconds)} voiceover
@@ -879,7 +884,7 @@ export default function Home() {
                     <div className="grid gap-2 sm:grid-cols-2">
                       {(
                         [
-                          ['captions', 'Burn-in captions'],
+                          ['captions', 'Word-synced captions'],
                           ['transitions', 'Smart transitions'],
                           ['titleCard', 'Title card'],
                           ['highlights', 'Key-moment highlights'],
@@ -1224,7 +1229,7 @@ export default function Home() {
               {
                 icon: Mic,
                 title: 'Timed neural voiceover',
-                body: 'Edge-TTS narrates the rewrite in segments and measures each segment’s exact timing, so every image lands on the words it visualizes.'
+                body: 'Edge-TTS narrates the rewrite and reports the EXACT timing of every spoken WORD — so captions write themselves word-by-word and every image lands on the exact words it visualizes.'
               },
               {
                 icon: Palette,
@@ -1234,12 +1239,12 @@ export default function Home() {
               {
                 icon: ImageIcon,
                 title: 'Two image sources — your choice',
-                body: 'AI Images: Google Flow (Imagen) generates every image in your own account via the Flow Bridge (manual fallback included). Fast Real Images: the agent searches Google with keywords and uses real photos at the exact 1920×1080 HD / 3840×2160 4K size, 16:9 — no sign-in, no generation, fastest.'
+                body: 'AI Images: Google Flow (Imagen) generates every image in your own account via the Flow Bridge (manual fallback included). Fast Real Images: the agent searches Google with keywords and uses real photos at the exact 1920×1080 HD / 3840×2160 4K size, 16:9 — every photo is vision-checked to be clean (no watermark, no text, no logo) and to actually match the narration — no sign-in, fastest.'
               },
               {
                 icon: Clapperboard,
                 title: 'Automatic video editing',
-                body: 'FFmpeg cuts clips to voiceover timing, adds Ken Burns motion, captions, transitions, title/outro cards and music — then encodes the final MP4.'
+                body: 'FFmpeg cuts clips to the narration\'s exact per-chunk timing — word-by-word captions, Ken Burns motion, transitions, title/outro cards and music — then encodes the final MP4.'
               },
               {
                 icon: ShieldCheck,
@@ -2740,7 +2745,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
           </span>
         </div>
         <span className="text-[10px] font-medium tabular-nums text-zinc-500">
-          exact {size} · 16:9
+          exact {size} · 16:9 · VLM-checked clean
         </span>
       </div>
 
@@ -2765,7 +2770,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
             className="h-8 bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
             onClick={() => void startEngine()}
             disabled={busy || autoStatus === 'completed'}
-            title="Search Google for every pending keyword, download the best real photo, and resume assembly automatically"
+            title="Search Google for every pending keyword, download the best real photo, VLM-check it (no watermark / matches the narration) and resume assembly automatically"
           >
             {busy ? (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />

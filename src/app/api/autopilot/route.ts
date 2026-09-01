@@ -152,7 +152,13 @@ interface VoiceoverDoneData {
   chunkCount: number
   voice: string
   speed: number
-  chunks: { text: string; startMs: number; endMs: number }[]
+  chunks: {
+    text: string
+    startMs: number
+    endMs: number
+    /** EXACT per-word timings (Edge TTS WordBoundary) — karaoke captions. */
+    words?: { text: string; startMs: number; endMs: number }[]
+  }[]
 }
 interface ImagesStartData { jobId: string; total: number }
 
@@ -504,6 +510,10 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
             mimeType: voiceover.mimeType,
             audioDuration: voiceover.durationSeconds,
             script: rewritten.rewritten,
+            // WORD-SYNCED TRIPLE-LOCK: the voiceover's own chunk timings +
+            // per-word timings flow into the video stage (exact durations +
+            // word-by-word karaoke captions).
+            chunks: voiceover.chunks,
             imageJobId: imgStartData.jobId
           }
           job.status = 'awaiting_images'

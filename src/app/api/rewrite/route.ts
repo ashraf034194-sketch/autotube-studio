@@ -9,7 +9,9 @@ import {
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const MIN_CHARS = 50
-const MAX_CHARS = 20000
+// 2026-09: raised from 20000 → 35000 so ~5,000-word transcripts (20-minute
+// videos) rewrite end-to-end without truncation.
+const MAX_CHARS = 35000
 
 /** Target size of each section sent to the LLM separately (larger = fewer API calls). */
 const SECTION_TARGET_CHARS = 1400
@@ -19,9 +21,11 @@ const SECTION_OVERLAP_LIMIT = 32
 
 /**
  * How many sections the LLM rewrites concurrently.
- * 1 = strictly sequential — the safest choice to stay under upstream rate limits.
+ * 2026-09: raised 1 → 2 for 5,000-word scripts (~20 sections): keeps the
+ * rewrite stage ~2.5-4 min instead of 5-8 while staying well under the
+ * upstream parallelism the images route already uses (5 concurrent batches).
  */
-const CONCURRENCY = 1
+const CONCURRENCY = 2
 
 /** Finished jobs are kept for this long, then garbage-collected. */
 //

@@ -233,6 +233,183 @@ const CAPTION_BOTTOM_MARGIN = 80
 const CAPTION_MAX_CHARS_PER_LINE = 38
 const CAPTION_MAX_LINES = 2
 
+// ─── WORD-SYNCED KARAOKE CAPTIONS ("triple-lock", 2026-09) ────────────────────
+//
+// The voiceover route now returns EXACT per-word timings (Edge TTS WordBoundary
+// metadata) for every narration chunk. The video route forwards those chunk
+// timings here, and THIS builder turns each chunk's words into an ASS subtitle
+// file burned into that chunk's clip during Pass 1:
+//
+//   • Image N visualizes chunk N (unchanged anchor).
+//   • Clip N's DURATION = chunk N's exact audio duration (± transition slack).
+//   • Clip-local time == chunk-relative audio time BY CONSTRUCTION — so word
+//     events timed at their spoken offsets appear on screen EXACTLY when the
+//     narrator says them. No estimation. No drift. Cumulative error impossible
+//     because every chunk re-locks to its own audio timing.
+//
+// Style — the viral YouTube/Shorts "word pop" look:
+//   • Words APPEAR one by one as they are spoken (not pre-pasted).
+//   • The word being spoken is highlighted warm-gold + slightly larger.
+//   • Bold Liberation Sans, thick black outline + soft shadow (readable on any
+//     photo), bottom-center, max 3-4 words per phrase, phrases clear on speech
+//     pauses so the caption track mirrors the narration rhythm.
+//
+// The legacy drawtext caption path remains as the fallback when word timings
+// are unavailable (older runs / metadata hiccup).
+
+/** EXACT per-word timing inside the merged voiceover audio (ms, absolute). */
+export interface ChunkWordTiming {
+  text: string
+  startMs: number
+  endMs: number
+}
+
+/** One narration chunk with its EXACT audio window + optional word timings. */
+export interface ChunkTiming {
+  text: string
+  startMs: number
+  endMs: number
+  words?: ChunkWordTiming[]
+}
+
+const KARAOKE_FONT_FAMILY = 'Liberation Sans' // Arial metrics, Bold available
+/** Caption design is authored at 1080p coordinates; libass scales the whole
+ * style to the real output size via PlayResX/PlayResY (4K → ×2 automatically). */
+const KARAOKE_PLAY_RES_X = 1920
+const KARAOKE_PLAY_RES_Y = 1080
+const KARAOKE_FONT_SIZE = 68
+const KARAOKE_OUTLINE = 4
+const KARAOKE_SHADOW = 1.5
+const KARAOKE_MARGIN_V = 86
+const KARAOKE_MARGIN_H = 70
+/** Max words per caption phrase (viral pacing: short readable bursts). */
+const KARAOKE_PHRASE_MAX_WORDS = 4
+/** A spoken gap ≥ this breaks the phrase (natural comma/sentence pauses). */
+const KARAOKE_PHRASE_BREAK_GAP_MS = 320
+/** How long the completed phrase holds after its last word ends. */
+const KARAOKE_PHRASE_HOLD_MS = 260
+/** Fade-in of a phrase (ms) — snappy, feels reactive. */
+const KARAOKE_FADE_MS = 70
+/** Highlight scale of the actively-spoken word (percent). */
+const KARAOKE_ACTIVE_SCALE = 108
+/** Highlight color of the actively-spoken word: warm gold #FFD54A (ASS is
+ * &HAABBGGRR — BGR byte order!). */
+const KARAOKE_ACTIVE_COLOR = '&H004AD5FF'
+
+/** ASS timestamp `h:mm:ss.cc` from seconds. */
+function assTimestamp(seconds: number): string {
+  const s = Math.max(0, seconds)
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = Math.floor(s % 60)
+  const cs = Math.round((s - Math.floor(s)) * 100)
+  const cc = cs >= 100 ? 99 : cs
+  return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}.${String(cc).padStart(2, '0')}`
+}
+
+/** Make a word safe for ASS event text (braces/backslashes would break tags). */
+function sanitizeAssWord(word: string): string {
+  return word
+    .replace(/[{}\\]/g, ' ')
+    .replace(/\r?\n/g, ' ')
+    .trim()
+}
+
+/**
+ * Build the COMPLETE .ass subtitle document for ONE clip (chunk), from that
+ * chunk's word timings. `chunk` carries absolute (merged-audio) times; events
+ * are converted to clip-local time by subtracting `chunk.startMs` — clip-local
+ * == chunk-relative audio time by the duration lock above.
+ *
+ * Progressive-reveal events: for phrase words w1..wN, event k shows
+ * "w1 w2 … w(k-1)" plain + wk highlighted (gold + slight pop) with timing
+ * [wk.start, w(k+1).start) — the last event holds to the phrase end. The
+ * result: each word is WRITTEN on screen exactly as it is spoken.
+ */
+export function buildKaraokeAss(
+  chunk: ChunkTiming,
+  clipDurationSeconds: number
+): string {
+  const words = (chunk.words ?? [])
+    .map((w) => ({
+      text: sanitizeAssWord(w.text),
+      // clip-local seconds
+      start: Math.max(0, (w.startMs - chunk.startMs) / 1000),
+      end: Math.max(0, (w.endMs - chunk.startMs) / 1000)
+    }))
+    .filter((w) => w.text.length > 0 && w.end > w.start)
+
+  const header = [
+    '[Script Info]',
+    '; Word-synced karaoke captions — exact Edge-TTS WordBoundary timing',
+    'ScriptType: v4.00+',
+    `PlayResX: ${KARAOKE_PLAY_RES_X}`,
+    `PlayResY: ${KARAOKE_PLAY_RES_Y}`,
+    'WrapStyle: 0',
+    'ScaledBorderAndShadow: yes',
+    'YCbCr Matrix: TV.709',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    // Primary = white (sung/kept words). Secondary unused for reveal events.
+    `Style: Karaoke,${KARAOKE_FONT_FAMILY},${KARAOKE_FONT_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,${KARAOKE_OUTLINE},${KARAOKE_SHADOW},2,${KARAOKE_MARGIN_H},${KARAOKE_MARGIN_H},${KARAOKE_MARGIN_V},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+  ]
+
+  const events: string[] = []
+
+  // ── Phrase grouping: split on natural pauses + max-word bursts ──
+  const phrases: { start: number; end: number; words: { text: string; start: number; end: number }[] }[] = []
+  let current: { text: string; start: number; end: number }[] = []
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]
+    current.push(w)
+    const gapToNext = i + 1 < words.length ? words[i + 1].start - w.end : Infinity
+    const endsSentence = /[.!?…]$/.test(w.text)
+    if (current.length >= KARAOKE_PHRASE_MAX_WORDS || gapToNext >= KARAOKE_PHRASE_BREAK_GAP_MS / 1000 || endsSentence || i === words.length - 1) {
+      phrases.push({
+        start: current[0].start,
+        end: current[current.length - 1].end + KARAOKE_PHRASE_HOLD_MS / 1000,
+        words: current
+      })
+      current = []
+    }
+  }
+
+  for (const phrase of phrases) {
+    // Clamp the phrase window to the clip duration (last phrase can hold
+    // slightly into the tail; never past the clip end).
+    const phraseEnd = Math.min(phrase.end, clipDurationSeconds)
+    if (phraseEnd - phrase.start <= 0.04) continue
+    for (let k = 0; k < phrase.words.length; k++) {
+      const w = phrase.words[k]
+      const nextStart = k + 1 < phrase.words.length ? phrase.words[k + 1].start : phraseEnd
+      const eventStart = Math.max(0, w.start)
+      const eventEnd = Math.min(Math.max(nextStart, w.start + 0.08), phraseEnd)
+      if (eventEnd - eventStart < 0.05) continue
+      // words 1..k-1 plain, word k highlighted
+      const parts: string[] = []
+      for (let j = 0; j < k; j++) parts.push(phrase.words[j].text)
+      parts.push(
+        `{\\c${KARAOKE_ACTIVE_COLOR}\\fscx${KARAOKE_ACTIVE_SCALE}\\fscy${KARAOKE_ACTIVE_SCALE}}${w.text}{\\c&HFFFFFF&\\fscx100\\fscy100}`
+      )
+      const text = ` {\\fad(${KARAOKE_FADE_MS},0)}${parts.join(' ')}`
+      events.push(
+        `Dialogue: 0,${assTimestamp(eventStart)},${assTimestamp(eventEnd)},Karaoke,,0,0,0,,${text}`
+      )
+    }
+  }
+
+  return header.concat(events).join('\n') + '\n'
+}
+
+/** Escape a filesystem path for use inside an FFmpeg filtergraph argument. */
+function escapeFilterPath(p: string): string {
+  return p.replace(/([\\':;,[\]])/g, '\\$&')
+}
+
 // ─── Phase 6 PART 2 — Title Card + Text Highlights ───────────────────────────
 //
 // TITLE CARD: a 2-3 second intro clip shown at the very start of the video.
@@ -330,6 +507,9 @@ export interface VideoJob {
   musicLabel?: string
   /** 'on' if on-screen captions were burned into this video (Phase 5B). */
   captionsApplied?: boolean
+  /** 'on' if WORD-SYNCED karaoke captions were burned (2026-09 triple-lock) —
+   *  words appear on screen exactly when the narrator speaks them. */
+  wordSyncApplied?: boolean
   /** 'on' if variable pacing was used (Phase 5B) — durations vary per segment. */
   variablePacingApplied?: boolean
   /** 'on' if smart transitions (fade/slide/wipe) were blended between clips (Phase 6 P1). */
@@ -812,8 +992,22 @@ export interface AssembleParams {
    * Phase 5B — Pre-split script segments (one per image). Used for BOTH the
    * caption text AND variable pacing (longer segments get more time). When
    * omitted or shorter than imageCount, falls back to fixed-duration pacing.
+   * (When chunkTimings below are present, these are the same chunk texts and
+   * the EXACT timings take precedence over proportional pacing.)
    */
   segments?: string[]
+  /**
+   * WORD-SYNCED TRIPLE-LOCK (2026-09): the voiceover's own chunk timings —
+   * text + EXACT startMs/endMs in the merged audio, plus EXACT per-word
+   * timings from Edge TTS WordBoundary metadata. When present (length ≥
+   * imageCount):
+   *   • clip durations = exact chunk audio windows (+ transition slack),
+   *   • captions become word-by-word karaoke ASS events timed to the spoken
+   *     words (buildKaraokeAss), burned per-clip in Pass 1,
+   *   • image N + caption N + narration N stay locked together for the whole
+   *     video — no drift, no estimation.
+   */
+  chunkTimings?: ChunkTiming[]
   /**
    * Phase 6 P1 — Smart Transitions. When true, Pass 2 uses FFmpeg `xfade` to
    * blend consecutive clips with content-aware transitions (gentle fade within
@@ -885,7 +1079,13 @@ export function createVideoJob(params: AssembleParams): VideoJob {
     kenBurnsApplied: KEN_BURNS_ENABLED,
     musicLabel: params.musicLabel,
     captionsApplied: !!params.captionsEnabled,
-    variablePacingApplied: Array.isArray(params.segments) && params.segments.length >= params.imageCount,
+    wordSyncApplied:
+      !!params.captionsEnabled &&
+      Array.isArray(params.chunkTimings) &&
+      params.chunkTimings.some((c) => Array.isArray(c.words) && (c.words?.length ?? 0) > 0),
+    variablePacingApplied:
+      (Array.isArray(params.segments) && params.segments.length >= params.imageCount) ||
+      (Array.isArray(params.chunkTimings) && params.chunkTimings.length >= params.imageCount),
     transitionsApplied: !!params.transitionsEnabled && params.imageCount > 1,
     titleCardApplied: titleOn,
     titleCardText: titleOn ? params.titleCardText!.trim() : undefined,
@@ -954,6 +1154,10 @@ export function buildClipEncodeArgs(
   highlightText: string | undefined,
   highlightFilePath: string | undefined,
   geo: OutputGeometry,
+  // WORD-SYNCED KARAOKE: when set, the clip gets an `ass` filter rendering
+  // word-by-word caption events (exact spoken-word timing). Takes precedence
+  // over the legacy drawtext caption above.
+  assFilePath?: string,
   // SPEED: thread count for the libx264 encode. Default 2 (sequential mode —
   // uses both CPU cores per clip). Pass 1 in parallel mode (2 concurrent clips
   // × 1 thread each = 2 threads on 2 cores — no oversubscription).
@@ -1007,7 +1211,14 @@ export function buildClipEncodeArgs(
   // Phase 5B — Caption burn-in. Applied AFTER fades so the text isn't faded
   // at clip boundaries (the caption appears immediately and disappears at
   // the cut — typical YouTube Shorts/Reels behaviour).
-  if (captionText && captionText.trim() && captionFilePath) {
+  // WORD-SYNCED KARAOKE (2026-09): when an ASS file is present, the `ass`
+  // filter renders the word-by-word events instead — the drawtext path only
+  // runs as the fallback when word timings are unavailable.
+  if (assFilePath) {
+    // libass renders at the OUTPUT resolution, scaling from the style's
+    // PlayRes (1920×1080 → ×2 at 4K automatically).
+    filterComplex += `,ass=${escapeFilterPath(assFilePath)}`
+  } else if (captionText && captionText.trim() && captionFilePath) {
     filterComplex +=
       `,drawtext=` +
       `fontfile=${CAPTION_FONT_FILE}:` +
@@ -2158,6 +2369,21 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
     // (a single clip has no boundaries to transition between).
     const transitionsEnabled = !!params.transitionsEnabled && imagePaths.length > 1
 
+    // ── WORD-SYNCED TRIPLE-LOCK (2026-09) — exact chunk timing mode ──────────
+    // When the voiceover's own chunk timings are present, clip i's duration is
+    // chunk i's EXACT audio window (endMs − startMs) — plus one TRANSITION_DURATION
+    // of "right-boundary slack" per clip when xfade is on. With that slack:
+    //   clipStartVideo(i) = Σ chunkDur(0..i−1) = chunkAudioStart(i)
+    // (see smart-cut: clip i+1's local 0 lands where clip i's local
+    // dur_i − T lands). So clip-local time == chunk-relative AUDIO time by
+    // construction → the karaoke caption events and the image switch both land
+    // EXACTLY on the narration they belong to. The last clip absorbs any tiny
+    // merge/rounding residual so the total still matches the voiceover.
+    const chunkTimings =
+      Array.isArray(params.chunkTimings) && params.chunkTimings.length >= params.imageCount
+        ? (params.chunkTimings as ChunkTiming[]).slice(0, params.imageCount)
+        : null
+
     // When transitions are ON, the xfade filter in Pass 2 overlaps each pair
     // of clips by TRANSITION_DURATION seconds, which SHORTENS the total video by
     // (N-1)*TD. Inflate the per-clip duration budget by exactly that slack so
@@ -2165,9 +2391,26 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
     const transitionOverlap = transitionsEnabled ? (imagePaths.length - 1) * TRANSITION_DURATION : 0
     const effectiveDuration = params.audioDuration + transitionOverlap
 
-    const durations = hasSegments
-      ? computeVariableDurations(segments, effectiveDuration)
-      : computeFixedDurations(params.imageCount, effectiveDuration)
+    let durations: number[]
+    if (chunkTimings) {
+      const N = params.imageCount
+      const raw = chunkTimings.map((c) => Math.max(0.8, (c.endMs - c.startMs) / 1000))
+      // Exact mode: every clip gets +T (its right boundary blends into the
+      // next clip / outro, or simply holds T longer at the very end).
+      const slack = transitionsEnabled ? TRANSITION_DURATION : 0
+      durations = raw.map((d) => Math.round((d + slack) * 1000) / 1000)
+      // Absorb the total-vs-audio residual into the LAST clip so the video
+      // length still matches the voiceover exactly.
+      const sum = durations.reduce((a, b) => a + b, 0)
+      const residual = effectiveDuration - sum
+      if (Math.abs(residual) > 0.001) {
+        durations[N - 1] = Math.max(0.8, Math.round((durations[N - 1] + residual) * 1000) / 1000)
+      }
+    } else {
+      durations = hasSegments
+        ? computeVariableDurations(segments, effectiveDuration)
+        : computeFixedDurations(params.imageCount, effectiveDuration)
+    }
 
     // Compute the content-aware transition type for each boundary (clip i → i+1).
     const transitionTypes: TransitionType[] = []
@@ -2177,7 +2420,14 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
       }
     }
 
-    const captionsEnabled = !!params.captionsEnabled && hasSegments
+    const captionsEnabled = !!params.captionsEnabled && (hasSegments || !!chunkTimings)
+    // WORD-SYNCED KARAOKE: available when exact chunk timings carry per-word
+    // timings. Falls back to the legacy whole-segment drawtext otherwise.
+    const karaokeEnabled =
+      captionsEnabled &&
+      !!chunkTimings &&
+      chunkTimings.some((c) => Array.isArray(c.words) && c.words.length > 0)
+    job.wordSyncApplied = karaokeEnabled
     const captionsDir = captionsEnabled ? path.join(jobDir, 'captions') : ''
     if (captionsEnabled) fs.mkdirSync(captionsDir, { recursive: true })
 
@@ -2264,7 +2514,8 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
       `, titleCard=${titleCardEnabled ? `ON ("${titleCardText.slice(0, 40)}${titleCardText.length > 40 ? '…' : ''}")` : 'OFF'}` +
       `, highlights=${job.textHighlightsApplied ? `ON (${highlightByIndex.size})` : 'OFF'}` +
       `, outro=${outroEnabled ? `ON ("${outroCtaText.slice(0, 40)}${outroCtaText.length > 40 ? '…' : ''}")` : 'OFF'}` +
-      `, pacing=${hasSegments ? 'VARIABLE' : 'FIXED'}` +
+      `, pacing=${chunkTimings ? 'EXACT (chunk-timed)' : hasSegments ? 'VARIABLE' : 'FIXED'}` +
+      `, wordSync=${karaokeEnabled ? 'ON (word-by-word karaoke)' : 'off'}` +
       `, resolution=${geo.label}) — two-pass memory-bounded pipeline` +
       `${geo.fontScale > 1 ? ' [4K: ~2-3× slower + ~4× memory]' : ''}`
     )
@@ -2349,12 +2600,25 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
       const clipDuration = durations[i]
       const kbVariant = kbEnabled ? getKenBurnsVariant(i) : undefined
 
+      // WORD-SYNCED KARAOKE — write this chunk's per-word .ass events. The
+      // events use clip-local times (== chunk-relative AUDIO times, see the
+      // duration lock above), so each word appears exactly when it is spoken.
+      let assFilePath: string | undefined
+      if (karaokeEnabled && chunkTimings) {
+        const chunk = chunkTimings[i]
+        if (chunk && Array.isArray(chunk.words) && chunk.words.length > 0) {
+          assFilePath = path.join(captionsDir, `karaoke-${String(i).padStart(3, '0')}.ass`)
+          fs.writeFileSync(assFilePath, buildKaraokeAss(chunk, clipDuration), 'utf-8')
+        }
+      }
+
       // Phase 5B — write the wrapped caption text to a per-clip file so
       // drawtext's textfile= option can read it without escaping headaches.
+      // (Legacy fallback only — skipped when the karaoke .ass is present.)
       let captionText = ''
       let captionFilePath: string | undefined
-      if (captionsEnabled) {
-        const wrapped = wrapCaption(segments[i] || '')
+      if (captionsEnabled && !assFilePath) {
+        const wrapped = wrapCaption(segments[i] || chunkTimings?.[i]?.text || '')
         if (wrapped) {
           captionText = wrapped
           captionFilePath = path.join(captionsDir, `cap-${String(i).padStart(3, '0')}.txt`)
@@ -2386,6 +2650,7 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
         highlightText,
         highlightFilePath,
         geo,
+        assFilePath,
         // Pass 1 parallel mode: 1 thread per worker (avoids oversubscription
         // when 2 clips encode simultaneously).
         1
@@ -2638,13 +2903,20 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
       listPath = videoListPath
       const muxBudget = (1 - pass1Weight) * 0.1
       const muxBase = (pass1Weight + xfadeBudget) * 100
-      // Phase 6 P2 — delay the voiceover by TITLE_CARD_DURATION when the title
-      // card is on, so it plays silently (or with full music) at the start.
-      // Phase 6 P3 — pass the ACTUAL video duration (frame-exact for smart-cut,
-      // accumulated for the tree fallback, including title card + outro) as the
-      // totalDuration so -t matches the video exactly. The outroDuration flag
-      // tells buildConcatArgs to use apad + the longer 1.5s fade-out.
-      const audioDelay = titleCardEnabled ? TITLE_CARD_DURATION : 0
+      // Phase 6 P2 — delay the voiceover so the title card plays silently (or
+      // with full music) at the start.
+      // TRIPLE-LOCK NOTE (2026-09): with xfade, clip 0's LOCAL 0 lands at
+      // (TITLE_CARD_DURATION − T) on the output timeline (the title→clip0
+      // transition overlaps clip 0's head). Delaying the audio by exactly
+      // TITLE_CARD_DURATION − T puts narration chunk 0 EXACTLY at clip 0's
+      // local 0 → word-synced captions stay frame-exact behind the title card.
+      // On the legacy concat path (no xfade) clip 0 starts at the full
+      // TITLE_CARD_DURATION, so the classic delay is kept.
+      const audioDelay = titleCardEnabled
+        ? useXfade
+          ? TITLE_CARD_DURATION - TRANSITION_DURATION
+          : TITLE_CARD_DURATION
+        : 0
       const outroDur = outroEnabled ? OUTRO_DURATION : 0
       const muxArgs = buildConcatArgs(listPath, stagedAudio, outputPath, videoTotalDuration, params.musicPath, audioDelay, outroDur)
       // The mux step encodes audio over the full video length. Use it for
@@ -2816,6 +3088,8 @@ export interface VideoJobSnapshot {
   kenBurnsApplied?: boolean
   musicLabel?: string
   captionsApplied?: boolean
+  /** 'on' if WORD-SYNCED karaoke captions were burned (exact spoken-word timing). */
+  wordSyncApplied?: boolean
   variablePacingApplied?: boolean
   transitionsApplied?: boolean
   /** 'on' if a title card clip was prepended to this video (Phase 6 P2). */
@@ -2855,6 +3129,7 @@ export function snapshotJob(job: VideoJob): VideoJobSnapshot {
     kenBurnsApplied: job.kenBurnsApplied,
     musicLabel: job.musicLabel,
     captionsApplied: job.captionsApplied,
+    wordSyncApplied: job.wordSyncApplied,
     variablePacingApplied: job.variablePacingApplied,
     transitionsApplied: job.transitionsApplied,
     titleCardApplied: job.titleCardApplied,

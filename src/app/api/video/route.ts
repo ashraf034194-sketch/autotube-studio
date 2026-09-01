@@ -144,6 +144,19 @@ interface PostBody {
   // sequential segments and used for both caption text + per-clip duration.
   script?: string
   captionsEnabled?: boolean
+  // WORD-SYNCED TRIPLE-LOCK (2026-09): the voiceover's OWN chunk timings —
+  // text + exact startMs/endMs in the merged audio, plus exact per-word
+  // timings (Edge TTS WordBoundary). When present (length ≥ imageCount) these
+  // REPLACE the char-count re-splitting below: clip durations become the exact
+  // audio windows and captions become word-by-word karaoke events. This is the
+  // fix for caption/voice drift — the old re-split could not line up with the
+  // actual narration timing.
+  chunks?: {
+    text: string
+    startMs: number
+    endMs: number
+    words?: { text: string; startMs: number; endMs: number }[]
+  }[]
   // Phase 6 P1 — Smart Transitions. When true, Pass 2 uses FFmpeg xfade to
   // blend consecutive clips with content-aware transitions (gentle fade within
   // a scene, sharper slide/wipe on topic change). Default false.
@@ -186,8 +199,8 @@ export async function POST(req: NextRequest) {
   if (!body.imageJobId || typeof body.imageJobId !== 'string') {
     return NextResponse.json({ error: '"imageJobId" is required (the AI-images job id).' }, { status: 400 })
   }
-  if (!Number.isInteger(body.imageCount) || (body.imageCount as number) < 1 || (body.imageCount as number) > 400) {
-    return NextResponse.json({ error: '"imageCount" must be an integer between 1 and 400.' }, { status: 400 })
+  if (!Number.isInteger(body.imageCount) || (body.imageCount as number) < 1 || (body.imageCount as number) > 1000) {
+    return NextResponse.json({ error: '"imageCount" must be an integer between 1 and 1000.' }, { status: 400 })
   }
   if (!body.audioBase64 || typeof body.audioBase64 !== 'string') {
     return NextResponse.json({ error: '"audioBase64" is required (the voiceover audio).' }, { status: 400 })
@@ -227,10 +240,31 @@ export async function POST(req: NextRequest) {
   // (since variable pacing also benefits from segments). When the script
   // is missing or too short, segments is empty and the assembly falls back
   // to fixed 4s-per-image pacing with no captions.
+  //
+  // WORD-SYNCED TRIPLE-LOCK (2026-09): when the caller sends the voiceover's
+  // OWN chunks (with exact startMs/endMs + per-word timings), those BECOME the
+  // segments + the exact pacing source — the assembly locks image N, caption N
+  // and narration N together with the audio's real timing instead of a
+  // character-count approximation (the root cause of caption/voice drift).
   const captionsEnabled = !!body.captionsEnabled
   const scriptText = typeof body.script === 'string' ? body.script.trim() : ''
+  const validChunks = Array.isArray(body.chunks)
+    ? (body.chunks as NonNullable<PostBody['chunks']>).filter(
+        (c) =>
+          c &&
+          typeof c.text === 'string' &&
+          Number.isFinite(c.startMs) &&
+          Number.isFinite(c.endMs) &&
+          c.endMs > c.startMs
+      )
+    : []
+  const chunkTimings =
+    validChunks.length >= (body.imageCount as number) ? validChunks.slice(0, body.imageCount as number) : undefined
   let segments: string[] = []
-  if (scriptText.length >= 20 && (body.imageCount as number) > 0) {
+  if (chunkTimings) {
+    // EXACT mode — segments are the literal narration chunks (image N ↔ chunk N).
+    segments = chunkTimings.map((c) => c.text)
+  } else if (scriptText.length >= 20 && (body.imageCount as number) > 0) {
     try {
       segments = splitScriptIntoSegments(scriptText, body.imageCount as number)
     } catch (err) {
@@ -242,7 +276,8 @@ export async function POST(req: NextRequest) {
     }
   }
   // Only pass captionsEnabled through if we actually have segments to render.
-  const effectiveCaptionsEnabled = captionsEnabled && segments.length >= (body.imageCount as number)
+  const effectiveCaptionsEnabled =
+    captionsEnabled && (segments.length >= (body.imageCount as number) || !!chunkTimings)
 
   // ── Phase 6 P2 — LLM calls for Title Card + Text Highlights ──
   // We call the LLM HERE (synchronously, before kicking off the assembly) so:
@@ -375,6 +410,7 @@ export async function POST(req: NextRequest) {
     musicLabel,
     captionsEnabled: effectiveCaptionsEnabled,
     segments,
+    chunkTimings,
     transitionsEnabled: !!body.transitionsEnabled,
     titleCardEnabled: effectiveTitleCardEnabled,
     titleCardText: titleCardText ?? undefined,
@@ -396,6 +432,7 @@ export async function POST(req: NextRequest) {
     musicLabel: snap.musicLabel,
     kenBurnsApplied: snap.kenBurnsApplied,
     captionsApplied: snap.captionsApplied,
+    wordSyncApplied: snap.wordSyncApplied,
     variablePacingApplied: snap.variablePacingApplied,
     transitionsApplied: snap.transitionsApplied,
     titleCardApplied: snap.titleCardApplied,

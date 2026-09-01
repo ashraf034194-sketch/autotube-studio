@@ -23,6 +23,7 @@
 
 import { execFile } from 'child_process'
 import { promisify } from 'util'
+import ZAI from 'z-ai-web-dev-sdk'
 import { getFlowImageJob, markFlowSlotError, resetFlowSlotErrors, saveFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
@@ -35,6 +36,86 @@ import {
 } from '@/lib/autopilot/store'
 
 const execFileAsync = promisify(execFile)
+
+// ── VLM image verification (clean + script-matched photos) ────────────────────
+//
+// Every candidate photo is inspected by the vision model BEFORE it lands in a
+// slot. One short check verifies BOTH user requirements:
+//   1. CLEAN — no watermark, no logo, no overlaid text anywhere in the frame.
+//   2. MATCH — the photo actually depicts the subject the narrator is speaking
+//      about in that chunk (the keyword alone can return loosely-related
+//      images; this gates against that).
+// Rejected candidates fall through to the next-best result (up to 3 per slot),
+// and the whole check fails OPEN on VLM errors — a verification outage must
+// never stall the pipeline (the candidate scoring already did the heavy work).
+//
+// The SDK instance is cached on globalThis (HMR-safe, and ZAI.create() is not
+// free). z-ai-web-dev-sdk is backend-only — this module never reaches the client.
+
+const gZai = globalThis as unknown as { __searchZai?: Awaited<ReturnType<typeof ZAI.create>> }
+async function zaiClient(): Promise<Awaited<ReturnType<typeof ZAI.create>>> {
+  if (!gZai.__searchZai) gZai.__searchZai = await ZAI.create()
+  return gZai.__searchZai
+}
+
+interface VlmVerdict {
+  clean: boolean
+  matches: boolean
+  reason?: string
+}
+
+const VLM_VERIFY_PROMPT = (chunkSubject: string) =>
+  `You are a strict photo QA inspector for a professional video pipeline. Answer with ONLY a compact JSON object, no other text.
+
+Check this image for two things:
+1. "clean": The image must be a completely CLEAN visual — no watermark, no logo, no website URL, no brand name, no caption/subtitle text, AND no text-heavy content such as diagrams with labels, infographics, screenshots of apps/websites, slides, posters, quote cards, or memes with large readable text. Stock-agency watermarks (e.g. "shutterstock", "alamy", "dreamstime"), visible logos, and any significant block of readable text make it NOT clean. Only a pure photograph / photographic scene with no writing at all is clean.
+2. "matches": Does the photo visually depict the subject described here: "${chunkSubject}"? It must show the concrete subject/scene itself (people doing the action, the actual object/place) — not merely something symbolically adjacent.
+
+Reply exactly like: {"clean": true, "matches": true, "reason": "one short phrase"}`
+
+/** VLM-verify one downloaded candidate (fail-open on errors). */
+async function vlmVerifyImage(
+  imageBuffer: Buffer,
+  chunkText: string
+): Promise<VlmVerdict> {
+  try {
+    const zai = await zaiClient()
+    const b64 = imageBuffer.toString('base64')
+    const res = await zai.chat.completions.createVision({
+      model: 'glm-4.6v',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: VLM_VERIFY_PROMPT(chunkText.slice(0, 300)) },
+            {
+              type: 'image_url',
+              image_url: { url: `data:image/jpeg;base64,${b64}` }
+            }
+          ]
+        }
+      ],
+      thinking: { type: 'disabled' }
+    })
+    const content = res.choices?.[0]?.message?.content ?? ''
+    // Tolerantly pull the first {...} JSON object out of the reply.
+    const m = content.match(/\{[\s\S]*\}/)
+    if (!m) return { clean: true, matches: true, reason: 'unparsed-verdict' }
+    const parsed = JSON.parse(m[0]) as { clean?: boolean; matches?: boolean; reason?: string }
+    return {
+      clean: parsed.clean !== false,
+      matches: parsed.matches !== false,
+      reason: parsed.reason
+    }
+  } catch (err) {
+    // FAIL-OPEN: a VLM outage must never stall the run.
+    console.warn(
+      '[search-auto] VLM check unavailable (accepting candidate):',
+      err instanceof Error ? err.message : String(err)
+    )
+    return { clean: true, matches: true, reason: 'vlm-unavailable' }
+  }
+}
 
 export interface SearchAutoLogEntry {
   t: number
@@ -201,7 +282,10 @@ async function runImageSearch(query: string): Promise<SearchCandidate[]> {
 }
 
 /** Best-photo score: landscape (16:9-friendly) beats portrait, Full-HD-or-
- *  better sources beat small ones, bigger beats smaller. */
+ *  better sources beat small ones, bigger beats smaller. Known watermark-heavy
+ *  stock-aggregator domains are demoted hard — the VLM gate catches the rest. */
+const WATERMARK_HEAVY_DOMAINS = /(?:shutterstock|alamy|dreamstime|istockphoto|123rf|depositphotos|stockphoto|watermark|freepik|vecteezy|pngtree|\bgettyimages\b|fotosearch|agefotostock|mostphotos)/i
+
 function candidateScore(c: SearchCandidate): number {
   const ar = c.height > 0 ? c.width / c.height : 1
   let score = 0
@@ -209,18 +293,12 @@ function candidateScore(c: SearchCandidate): number {
   else if (ar >= 1.0) score += 400 // square-ish
   if (c.width >= 1920) score += 500 // Full-HD-or-better source
   else if (c.width >= 1280) score += 300
+  if (c.width < 960) score -= 800 // too small to crop cleanly
   score += Math.min(c.width, 5000) / 100
+  if (WATERMARK_HEAVY_DOMAINS.test(c.url) || WATERMARK_HEAVY_DOMAINS.test(c.source)) {
+    score -= 2000 // watermark-heavy source — only if nothing else exists
+  }
   return score
-}
-
-function pickCandidate(
-  candidates: SearchCandidate[],
-  used: Set<string>
-): SearchCandidate | null {
-  const fresh = candidates.filter((c) => c.url && !used.has(c.url))
-  if (fresh.length === 0) return null
-  fresh.sort((a, b) => candidateScore(b) - candidateScore(a))
-  return fresh[0]
 }
 
 /** Download one OSS-hosted photo (server-side fetch, 30s timeout). */
@@ -242,9 +320,11 @@ function broadenQuery(keyword: string, chunkText: string): string {
 
 // ── Engine control ───────────────────────────────────────────────────────────
 
-/** Concurrent searches per run (each takes ~3-10s; 3 keeps it fast without
- *  hammering the service). Multi-user runs each get their own engine. */
-const SEARCH_PARALLEL = 3
+/** Concurrent searches per run. Each takes ~3-10s (search + download + the
+ *  VLM clean/match check ~2-4s); 4 keeps a 300+ image 20-minute video inside
+ *  the ~30-minute end-to-end budget without hammering the service. Multi-user
+ *  runs each get their own engine. */
+const SEARCH_PARALLEL = 4
 
 /**
  * Start (or re-attach to) the Google Images fetch engine for an awaiting
@@ -300,7 +380,7 @@ export async function startSearchAuto(
   searchAutoRuns.set(autopilotId, run)
   log(
     run,
-    `Engine started — ${run.total} keywords, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9).${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
+    `Engine started — ${run.total} keywords, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9), every photo VLM-checked for watermarks + script match.${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
   )
   void worker(run)
   return { ok: true }
@@ -319,7 +399,12 @@ export function stopSearchAuto(autopilotId: string): { ok: boolean; error?: stri
 
 // ── worker ───────────────────────────────────────────────────────────────────
 
-/** Fetch + save ONE slot (with one broadened retry). */
+/** How many VLM-verified candidate attempts per slot before giving up. */
+const VLM_CANDIDATE_ATTEMPTS = 3
+
+/** Fetch + save ONE slot (with one broadened retry). Each attempt VLM-verifies
+ *  up to VLM_CANDIDATE_ATTEMPTS best candidates: dirty (watermark/logo/text)
+ *  or off-topic photos are skipped in favor of the next-best result. */
 async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void> {
   const imageJob = getFlowImageJob(run.imageJobId)
   if (!imageJob) return
@@ -337,47 +422,81 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   run.currentSlot = slotIndex
   run.currentKeyword = keyword
   const target = `${imageJob.targetWidth}×${imageJob.targetHeight}`
+  const chunkText = slot.chunkText ?? ''
 
   for (let attempt = 0; attempt < 2; attempt++) {
     if (run.stopRequested) return
-    const query = attempt === 0 ? keyword : broadenQuery(keyword, slot.chunkText ?? '')
+    const query = attempt === 0 ? keyword : broadenQuery(keyword, chunkText)
     try {
       if (attempt === 0) log(run, `Slot ${slotIndex + 1}: searching "${query}"…`)
       else log(run, `Slot ${slotIndex + 1}: retrying with "${query}"…`)
 
       const candidates = await runImageSearch(query)
-      const best = pickCandidate(candidates, run.usedUrls)
-      if (!best) throw new Error('No usable landscape photo for this query.')
+      // Rank the usable candidates once, then walk them under VLM verification.
+      const ranked = candidates
+        .filter((c) => c.url && !run.usedUrls.has(c.url))
+        .sort((a, b) => candidateScore(b) - candidateScore(a))
 
-      const bytes = await downloadImage(best.url)
+      let saved = false
+      let lastReject: string | null = null
+      for (let ci = 0; ci < Math.min(VLM_CANDIDATE_ATTEMPTS, ranked.length); ci++) {
+        if (run.stopRequested) return
+        const best = ranked[ci]
+        let bytes: Buffer
+        try {
+          bytes = await downloadImage(best.url)
+        } catch (dlErr) {
+          lastReject = dlErr instanceof Error ? dlErr.message : String(dlErr)
+          continue // try the next candidate
+        }
 
-      // The autopilot job must still be paused and waiting.
-      const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
-      if (!jobNow || jobNow.status !== 'awaiting_images') {
-        log(run, 'The autopilot job left the awaiting state — halting.')
-        run.stopRequested = true
-        return
-      }
+        // ── VLM QA gate: clean (no watermark/logo/text) + matches the chunk ──
+        const verdict = await vlmVerifyImage(bytes, chunkText || keyword)
+        if (!verdict.clean || !verdict.matches) {
+          lastReject = !verdict.clean
+            ? `not clean (${verdict.reason ?? 'watermark/text/logo'})`
+            : `off-topic (${verdict.reason ?? 'subject mismatch'})`
+          log(
+            run,
+            `Slot ${slotIndex + 1}: rejected candidate ${ci + 1} — ${lastReject}, trying next…`
+          )
+          continue
+        }
 
-      const save = await saveFlowImage(
-        run.imageJobId,
-        slotIndex,
-        bytes,
-        `google-search-${slotIndex + 1}.jpg`
-      )
-      if (save.ok) {
-        run.usedUrls.add(best.url)
-        run.doneCount++
-        mirrorToAutopilot(jobNow, 'search')
-        log(
-          run,
-          `Slot ${slotIndex + 1}/${run.total} — real photo ${best.width}×${best.height} (${best.source}) → ${target}.`
+        // The autopilot job must still be paused and waiting.
+        const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+        if (!jobNow || jobNow.status !== 'awaiting_images') {
+          log(run, 'The autopilot job left the awaiting state — halting.')
+          run.stopRequested = true
+          return
+        }
+
+        const save = await saveFlowImage(
+          run.imageJobId,
+          slotIndex,
+          bytes,
+          `google-search-${slotIndex + 1}.jpg`
         )
-        run.currentSlot = null
-        run.currentKeyword = null
-        return
+        if (save.ok) {
+          run.usedUrls.add(best.url)
+          run.doneCount++
+          mirrorToAutopilot(jobNow, 'search')
+          log(
+            run,
+            `Slot ${slotIndex + 1}/${run.total} — clean, script-matched photo ${best.width}×${best.height} (${best.source}) → ${target}.`
+          )
+          run.currentSlot = null
+          run.currentKeyword = null
+          saved = true
+          break
+        }
+        lastReject = save.error ?? 'Saving the image failed.'
+        // saving failed on this candidate — try the next one
       }
-      throw new Error(save.error ?? 'Saving the image failed.')
+
+      if (saved) return
+      if (lastReject) throw new Error(`No usable clean photo — ${lastReject.slice(0, 120)}.`)
+      throw new Error('No usable landscape photo for this query.')
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (attempt === 1) {

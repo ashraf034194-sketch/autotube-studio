@@ -31,6 +31,11 @@ export interface FlowResumeContext {
   audioDuration: number
   /** Rewritten narration script (captions + variable pacing). */
   script: string
+  /** WORD-SYNCED TRIPLE-LOCK (2026-09): the voiceover's OWN chunk timings
+   *  (text + exact startMs/endMs + exact per-word timings) — forwarded to
+   *  /api/video so clip durations + karaoke captions lock to the real audio
+   *  instead of a character-count approximation. */
+  chunks?: { text: string; startMs: number; endMs: number; words?: { text: string; startMs: number; endMs: number }[] }[]
   /** The Flow-mode image job id. */
   imageJobId: string
 }
@@ -194,6 +199,7 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
         audioDuration: resume.audioDuration,
         mimeType: resume.mimeType,
         script: resume.script,
+        chunks: resume.chunks,
         captionsEnabled: job.settings.captions,
         transitionsEnabled: job.settings.transitions,
         titleCardEnabled: job.settings.titleCard,
@@ -223,6 +229,7 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
       kenBurnsApplied?: boolean
       musicLabel?: string
       captionsApplied?: boolean
+      wordSyncApplied?: boolean
       variablePacingApplied?: boolean
       transitionsApplied?: boolean
       titleCardApplied?: boolean
@@ -257,6 +264,7 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
               kenBurnsApplied?: boolean
               musicLabel?: string
               captionsApplied?: boolean
+              wordSyncApplied?: boolean
               variablePacingApplied?: boolean
               transitionsApplied?: boolean
               titleCardApplied?: boolean
@@ -306,7 +314,8 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
     // ═══ COMPLETED ═══
     const features: string[] = []
     if (videoDone.kenBurnsApplied) features.push('Ken Burns motion')
-    if (videoDone.captionsApplied) features.push('Burn-in captions')
+    if (videoDone.wordSyncApplied) features.push('Word-synced karaoke captions')
+    else if (videoDone.captionsApplied) features.push('Burn-in captions')
     if (videoDone.variablePacingApplied) features.push('Variable pacing')
     if (videoDone.transitionsApplied) features.push('Smart transitions')
     if (videoDone.titleCardApplied) features.push('Title card')

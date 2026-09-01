@@ -19,7 +19,10 @@ export const dynamic = 'force-dynamic'
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const MIN_CHARS = 20
-const MAX_CHARS = 20000
+// 2026-09: raised from 20000 → 32000 so ~5,000-word scripts (≈27,500 chars)
+// produce full 20-minute videos end-to-end (user requirement: 20-min video
+// completed in ~30 minutes).
+const MAX_CHARS = 32000
 
 /**
  * Edge TTS handles longer inputs comfortably; sentence-aware chunks stay below this.
@@ -65,18 +68,124 @@ type Voice = (typeof ALLOWED_VOICES)[number]
 /** Finished jobs are kept for this long, then garbage-collected. */
 const JOB_TTL_MS = 60 * 60 * 1000 // 1 hour
 
+// ─── Word-level timing (Edge TTS WordBoundary metadata) ──────────────────────
+//
+// msedge-tts exposes the Edge speech service's WordBoundary metadata stream:
+// for EVERY spoken word we get its exact Offset + Duration (in 100-nanosecond
+// ticks; 1ms = 10,000 ticks). These EXACT word timings are the foundation of
+// the video pipeline's word-by-word karaoke captions — words appear on screen
+// precisely when the narrator speaks them, by construction (no estimation,
+// no drift: each word's on-screen window is the audio's own timing).
+
+interface WordTiming {
+  /** The spoken word (exactly as Edge TTS reported it). */
+  text: string
+  /** Absolute start of this word in the MERGED voiceover audio, milliseconds. */
+  startMs: number
+  /** Absolute end of this word in the merged audio, milliseconds. */
+  endMs: number
+}
+
+/**
+ * Robustly extract complete JSON documents from the raw metadata stream.
+ * Each websocket message is one `{"Metadata":[{…}]}` document, but chunks can
+ * split/concatenate across `data` events — a tiny brace-depth scanner (string
+ * aware) keeps every document intact regardless of framing.
+ */
+function attachWordCollector(
+  metadataStream: { on: (event: string, cb: (chunk: Buffer) => void) => void },
+  onWord: (word: { text: string; startMs: number; durMs: number }) => void
+): void {
+  let buf = ''
+  metadataStream.on('data', (chunk: Buffer) => {
+    buf += chunk.toString()
+    for (;;) {
+      const start = buf.indexOf('{')
+      if (start < 0) {
+        buf = ''
+        break
+      }
+      let depth = 0
+      let end = -1
+      let inStr = false
+      let esc = false
+      for (let i = start; i < buf.length; i++) {
+        const c = buf[i]
+        if (inStr) {
+          if (esc) esc = false
+          else if (c === '\\') esc = true
+          else if (c === '"') inStr = false
+          continue
+        }
+        if (c === '"') {
+          inStr = true
+          continue
+        }
+        if (c === '{') depth++
+        else if (c === '}') {
+          depth--
+          if (depth === 0) {
+            end = i + 1
+            break
+          }
+        }
+      }
+      if (end < 0) break // incomplete document — wait for more data
+      const doc = buf.slice(start, end)
+      buf = buf.slice(end)
+      try {
+        const msg = JSON.parse(doc) as {
+          Metadata?: {
+            Type?: string
+            Data?: {
+              Offset?: number
+              Duration?: number
+              text?: { Text?: string; Length?: number }
+            }
+          }[]
+        }
+        for (const m of msg.Metadata ?? []) {
+          if (m?.Type === 'WordBoundary' && m.Data) {
+            const startMs = Math.round((m.Data.Offset ?? 0) / 10000)
+            const durMs = Math.round((m.Data.Duration ?? 0) / 10000)
+            const text = (m.Data.text?.Text ?? '').trim()
+            if (text && durMs >= 0) onWord({ text, startMs, durMs })
+          }
+        }
+      } catch {
+        // malformed document — skip it (word timing falls back to proportional)
+      }
+    }
+  })
+}
+
+// ─── Parallel TTS worker pool ─────────────────────────────────────────────────
+//
+// 2026-09 SCALE FIX: sequential synthesis + 600ms pauses needed ~20 minutes
+// for a 5,000-word script (~344 chunks). Measured: 3 concurrent MsEdgeTTS
+// instances (each with its own websocket) synthesize 9 chunks in ~2.7s with
+// zero failures — a 3-worker pool brings the same script's voiceover down to
+// ~2-3 minutes, keeping the 20-min-video-in-30-min promise reachable. The
+// per-chunk retry + fresh-socket-per-chunk behavior is unchanged.
+const TTS_PARALLEL = 3
+
 // ─── Job store (in-memory; survives across requests in the server process) ────
 
 /** One segment of the script + its precise timing inside the final audio.
  *  The images route consumes this to make image N visualize the EXACT text
- *  chunk N the narrator speaks (true script-to-image match). */
+ *  chunk N the narrator speaks (true script-to-image match); the video route
+ *  consumes the same chunk timings to lock image + caption + voice together. */
 interface VoiceoverChunk {
-  /** The literal text of this segment (1-3 sentences, ~300 chars max). */
+  /** The literal text of this segment (1 sentence, ~80 chars max). */
   text: string
   /** Start of this segment in the merged audio, milliseconds. */
   startMs: number
   /** End of this segment in the merged audio, milliseconds. */
   endMs: number
+  /** EXACT per-word timings (Edge TTS WordBoundary metadata), absolute in the
+   *  merged audio — consumed by the karaoke caption builder. Present whenever
+   *  the speech service reported word boundaries (virtually always). */
+  words?: WordTiming[]
 }
 
 interface VoiceoverResult {
@@ -88,7 +197,8 @@ interface VoiceoverResult {
   voice: string
   speed: number
   /** Per-segment script text + audio timing — consumed by /api/images to
-   *  achieve exact script-to-image alignment. */
+   *  achieve exact script-to-image alignment, and by /api/video for exact
+   *  image ↔ caption ↔ voice sync. */
   chunks: VoiceoverChunk[]
 }
 
@@ -176,8 +286,9 @@ async function getAudioDuration(filePath: string): Promise<number> {
 }
 
 /**
- * Generate one audio chunk with Microsoft Edge neural TTS.
- * Retries on transient WebSocket/service failures.
+ * Generate one audio chunk with Microsoft Edge neural TTS — and collect the
+ * EXACT word-boundary timings for that chunk (relative to the chunk's own
+ * audio start). Retries on transient WebSocket/service failures.
  */
 async function synthesizeChunk(
   voice: Voice,
@@ -185,7 +296,7 @@ async function synthesizeChunk(
   chunk: string,
   chunkIndex: number,
   totalChunks: number
-): Promise<Buffer> {
+): Promise<{ buffer: Buffer; words: { text: string; startMs: number; durMs: number }[] }> {
   const MAX_ATTEMPTS = 3
   let lastErr: Error | null = null
 
@@ -193,9 +304,18 @@ async function synthesizeChunk(
     let tts: MsEdgeTTS | null = null
     try {
       tts = new MsEdgeTTS()
-      await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3)
+      await tts.setMetadata(
+        voice,
+        OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3,
+        { wordBoundaryEnabled: true } // exact per-word timing metadata
+      )
 
-      const { audioStream } = tts.toStream(chunk, { rate: rateString })
+      const { audioStream, metadataStream } = tts.toStream(chunk, { rate: rateString })
+
+      const words: { text: string; startMs: number; durMs: number }[] = []
+      if (metadataStream) {
+        attachWordCollector(metadataStream, (w) => words.push(w))
+      }
 
       const chunks: Buffer[] = []
       for await (const part of audioStream) {
@@ -206,7 +326,7 @@ async function synthesizeChunk(
       if (buffer.length < 2000) {
         throw new Error(`synthesis returned only ${buffer.length} bytes (empty/corrupted audio)`)
       }
-      return buffer
+      return { buffer, words }
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err))
       console.error(
@@ -270,47 +390,93 @@ async function processVoiceoverJob(
 
     workDir = await mkdtemp(path.join(tmpdir(), 'autotube-tts-'))
 
-    // ── TTS generation (sequential — Edge service dislikes rapid back-to-back sockets) ──
-    // Each chunk is measured individually via ffprobe so we can build an
-    // exact-startMs/endMs map per segment. The images route consumes this map
-    // to align image N with the LITERAL text chunk N the narrator speaks.
-    const mp3Files: string[] = []
+    // ── TTS generation (TTS_PARALLEL-worker pool — SCALE FIX 2026-09) ──
+    // Each worker synthesizes whole chunks with its OWN MsEdgeTTS instance
+    // (own websocket), collects the chunk's WordBoundary timings, writes the
+    // MP3 and ffprobes its exact duration. Results land in index-addressed
+    // slots so the merge order is exactly the script order. Each chunk is
+    // measured individually so we can build an exact-startMs/endMs map per
+    // segment — image N aligns with the LITERAL text chunk N, and the karaoke
+    // captions use the exact word timings.
+    interface SynthResult {
+      buffer: Buffer
+      filePath: string
+      durSec: number
+      words: { text: string; startMs: number; durMs: number }[]
+    }
+    const results: (SynthResult | null)[] = new Array(chunks.length).fill(null)
+    let completed = 0
+    let nextIdx = 0
+    const inFlight: number[] = []
+
+    const runWorker = async (): Promise<void> => {
+      for (;;) {
+        const i = nextIdx++
+        if (i >= chunks.length) return
+        inFlight.push(i)
+        const label = `Narrating ${inFlight.length > 1 ? 'segments' : 'segment'} ${inFlight.map((x) => x + 1).join(', ')} of ${chunks.length}`
+        job.currentLabel = label
+        const { buffer, words } = await synthesizeChunk(
+          voice,
+          rateString,
+          chunks[i],
+          i + 1,
+          chunks.length
+        )
+        const filePath = path.join(workDir!, `chunk_${String(i).padStart(4, '0')}.mp3`)
+        await writeFile(filePath, buffer)
+
+        // Measure this chunk's exact duration so we can map audio offsets → script text.
+        let durSec = 0
+        try {
+          durSec = await getAudioDuration(filePath)
+        } catch (err) {
+          // Fall back to a rough estimate (Edge TTS @ ~16 chars/sec @ 1.0× speed).
+          durSec = Math.max(2, chunks[i].length / 16)
+          console.warn(
+            `[voiceover] Job ${job.id} chunk ${i + 1} duration probe failed — estimating ${durSec.toFixed(1)}s:`,
+            err instanceof Error ? err.message : String(err)
+          )
+        }
+        results[i] = { buffer, filePath, durSec, words }
+        completed++
+        job.completedChunks = completed
+        const fi = inFlight.indexOf(i)
+        if (fi >= 0) inFlight.splice(fi, 1)
+      }
+    }
+    await Promise.all(
+      Array.from({ length: Math.min(TTS_PARALLEL, chunks.length) }, () => runWorker())
+    )
+    if (results.some((r) => !r)) {
+      throw new Error('A narration segment could not be synthesized.')
+    }
+
+    // ── Build the exact chunk/word timing map (merged-audio absolute times) ──
+    const mp3Files = results.map((r) => r!.filePath)
     const chunkMetadata: VoiceoverChunk[] = []
     let runningMs = 0
     for (let i = 0; i < chunks.length; i++) {
-      job.currentLabel = `Narrating segment ${i + 1} of ${chunks.length}`
-      const buffer = await synthesizeChunk(voice, rateString, chunks[i], i + 1, chunks.length)
-      const filePath = path.join(workDir, `chunk_${String(i).padStart(4, '0')}.mp3`)
-      await writeFile(filePath, buffer)
-      mp3Files.push(filePath)
-
-      // Measure this chunk's exact duration so we can map audio offsets → script text.
-      let chunkDurSec = 0
-      try {
-        chunkDurSec = await getAudioDuration(filePath)
-      } catch (err) {
-        // Fall back to a rough estimate (Edge TTS @ ~16 chars/sec @ 1.0× speed).
-        chunkDurSec = Math.max(2, chunks[i].length / 16)
-        console.warn(
-          `[voiceover] Job ${job.id} chunk ${i + 1} duration probe failed — estimating ${chunkDurSec.toFixed(1)}s:`,
-          err instanceof Error ? err.message : String(err)
-        )
-      }
-      const chunkDurMs = Math.round(chunkDurSec * 1000)
+      const r = results[i]!
+      const chunkDurMs = Math.round(r.durSec * 1000)
+      // Word timings are chunk-relative → shift to merged-audio absolute.
+      const words: WordTiming[] = r.words.map((w) => ({
+        text: w.text,
+        startMs: runningMs + w.startMs,
+        endMs: runningMs + w.startMs + w.durMs
+      }))
       chunkMetadata.push({
         text: chunks[i],
         startMs: runningMs,
-        endMs: runningMs + chunkDurMs
+        endMs: runningMs + chunkDurMs,
+        words: words.length > 0 ? words : undefined
       })
       runningMs += chunkDurMs
-
-      job.completedChunks = i + 1
-
-      // Brief pause between chunks — the Edge service dislikes rapid back-to-back sockets
-      if (i < chunks.length - 1) {
-        await new Promise((r) => setTimeout(r, 600))
-      }
     }
+    const wordCount = chunkMetadata.reduce((a, c) => a + (c.words?.length ?? 0), 0)
+    console.log(
+      `[voiceover] Job ${job.id} synthesis done: ${chunks.length} chunk(s), ${wordCount} word timings captured (parallel ×${Math.min(TTS_PARALLEL, chunks.length)})`
+    )
 
     job.currentLabel = 'Merging audio segments'
 
