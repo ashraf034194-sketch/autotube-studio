@@ -4,6 +4,7 @@ import path from 'path'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { callLLM as callLLMWrapper } from '@/lib/llm-wrapper'
+import { extractKeywordPairs } from '@/lib/keywords-local'
 
 const execFileAsync = promisify(execFile)
 
@@ -321,150 +322,14 @@ async function generatePromptBatches(
 
 // ─── Search-mode keyword generation (Google Images source) ───────────────────
 //
-// 'search' mode does NOT write image-generation prompts. The agent writes one
-// short Google SEARCH KEYWORD per chunk (3-7 words) — the fetch engine
-// (src/lib/autopilot/search-auto.ts) then queries the ZAI in-house image-search
-// service (real web photos, OSS-rehosted URLs) and downloads + normalizes each
-// match to the exact target size. Keywords are tiny → LLM calls are very fast.
-
-const KEYWORD_BATCH_SYSTEM = `You are a video photo-researcher preparing REAL-PHOTO searches. I will give you N sequential script chunks. For EACH chunk, write TWO short Google image-search queries (3-7 words each) on ONE line, separated by " ~~ " (primary ~~ alternate).
-
-CRITICAL RULES (in priority order):
-1. CONCRETE PHOTOGRAPHABLE VISUALS ONLY — every query must name things a CAMERA can photograph: people, actions, objects, places, weather, light, settings. If the chunk is ABSTRACT or EMOTIONAL (grief, persistence, quiet resolve, hope, doubt, fear), you MUST translate the MEANING into a concrete photographic scene that evokes it — e.g. grief → "person alone dim room rain window", persistence → "climber ascending steep rock face", quiet resolve → "close up focused face dawn light". NEVER put the abstract word itself in a query — searching "grief" or "persistence" returns unrelated stock photos (fitness, ads, posters).
-2. PRIMARY query — the literal concrete subject/scene of the chunk (what the narrator literally describes). If the chunk is abstract, the primary IS its best visual translation.
-3. ALTERNATE query — a DIFFERENT but still concrete visual on the same meaning: another scene, setting, or photographic metaphor that fits the chunk's emotion or topic. It is used automatically when the primary finds nothing usable, so it must look DIFFERENT (not a rewording).
-4. NO abstract words in any query ("motivation", "success", "growth", "journey", "discipline", "grief", "persistence", "resilience", "mindset" are FORBIDDEN as search words).
-5. NO AI-prompt words — never "photorealistic", "cinematic", "16:9", "no watermark", "style", "lighting", "4k". These are search queries for real photos.
-6. Photo helper words are allowed at the END: "photo", "aerial view", "close up".
-7. SHORT — 3 to 7 words per query. Landscapes/wide shots preferred by default.
-
-OUTPUT FORMAT:
-- Plain text only. One line per chunk: primary ~~ alternate. NO numbering, NO preamble, NO markdown.
-- Output EXACTLY N lines, in input order.
-
-EXAMPLE (chunks: "she mourned in silence for weeks" / "the sun rose over the mountains"):
-person alone dim room window rain ~~ solitary figure walking foggy forest path
-sunrise over mountain peaks aerial view ~~ golden light over alpine valley morning`
-
-/** Fallback keyword for a chunk when the LLM batch failed: strip filler,
- *  keep the first concrete words of the literal chunk text. */
-function fallbackKeyword(chunkText: string): string {
-  const FILLER = new Set([
-    'the', 'a', 'an', 'and', 'or', 'but', 'of', 'to', 'in', 'on', 'at', 'is',
-    'are', 'was', 'were', 'it', 'this', 'that', 'these', 'those', 'his', 'her',
-    'they', 'we', 'you', 'i', 'my', 'your', 'our', 'their', 'he', 'she', 'as',
-    'for', 'with', 'by', 'from', 'up', 'out', 'so', 'if', 'then', 'than', 'be',
-    'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would',
-    'can', 'could', 'just', 'about', 'into', 'over', 'after', 'before', 'every',
-    'there', 'what', 'when', 'where', 'which', 'who'
-  ])
-  const words = chunkText
-    .replace(/[^a-zA-Z0-9\s]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length > 2 && !FILLER.has(w.toLowerCase()))
-    .slice(0, 6)
-  return (words.length > 0 ? words.join(' ') : chunkText.slice(0, 40)) + ' photo'
-}
-
-/** Two keyword variants per chunk: the PRIMARY (literal subject / best
- *  visual translation) and the ALTERNATE (a different concrete visual on the
- *  same meaning — a scene or metaphor). Both are CONCRETE: abstract words
- *  (grief/persistence/etc.) are translated into photographable scenes. */
-interface KeywordPair {
-  primary: string
-  alternate: string
-}
-
-async function generateOneKeywordBatch(batchChunks: ImageChunk[]): Promise<KeywordPair[]> {
-  const chunkList = batchChunks.map((c, i) => `[Chunk ${i + 1}] ${c.text}`).join('\n')
-  const userContent = `CHUNKS (write TWO queries per chunk — "primary ~~ alternate" — EXACTLY ${batchChunks.length} lines):\n${chunkList}\n\nOutput ${batchChunks.length} lines, each "primary ~~ alternate", in input order:`
-
-  // 20 chunks × 2 tiny queries ≈ still a small output — fast LLM call.
-  const result = await callLLMWrapper(
-    { systemPrompt: KEYWORD_BATCH_SYSTEM, userContent },
-    {
-      tag: `search-keywords-batch-${batchChunks.length}`,
-      zaiMaxAttempts: 3,
-      cloudflareMaxAttempts: 3,
-      groqMaxAttempts: 2,
-      maxTokens: 1600,
-      temperature: 0.5
-    }
-  )
-  const lines = result.text
-    .split('\n')
-    .map((l) => l.replace(/^\[\d+\]\s*|^\d+[\.)]\s*/, '').trim())
-    .filter((l) => l.length > 2 && l.length < 240)
-
-  // Parse "primary ~~ alternate" per line; pad ANY missing line or half-pair
-  // with literal chunk-derived fallbacks so every chunk ALWAYS has 2 queries.
-  const pairs: KeywordPair[] = []
-  for (let i = 0; i < batchChunks.length; i++) {
-    const line = lines[i]
-    if (!line) {
-      const fb = fallbackKeyword(batchChunks[i].text)
-      pairs.push({ primary: fb, alternate: `${fb} wide shot` })
-      continue
-    }
-    const sep = line.indexOf('~~')
-    if (sep < 0) {
-      const fb = line.slice(0, 120)
-      pairs.push({ primary: fb, alternate: `${fb.slice(0, 90)} wide shot` })
-      continue
-    }
-    const primary = line.slice(0, sep).trim().slice(0, 120)
-    const alternate = line.slice(sep + 2).trim().slice(0, 120)
-    pairs.push({
-      primary: primary.length > 2 ? primary : fallbackKeyword(batchChunks[i].text),
-      alternate: alternate.length > 2 ? alternate : `${primary.slice(0, 90)} wide shot`
-    })
-  }
-  return pairs
-}
-
-/** Batched + parallel keyword generation (mirrors generatePromptBatches).
- *  Returns two parallel arrays (primaries + alternates), each of length N. */
-async function generateKeywordBatches(
-  chunks: ImageChunk[],
-  onProgress?: (done: number, total: number) => void
-): Promise<{ primaries: string[]; alternates: string[] }> {
-  const batches: ImageChunk[][] = []
-  for (let i = 0; i < chunks.length; i += PROMPT_BATCH_SIZE) {
-    batches.push(chunks.slice(i, i + PROMPT_BATCH_SIZE))
-  }
-  const results: KeywordPair[][] = new Array(batches.length)
-  let nextBatch = 0
-  let completed = 0
-
-  async function worker(): Promise<void> {
-    while (nextBatch < batches.length) {
-      const b = nextBatch++
-      try {
-        results[b] = await generateOneKeywordBatch(batches[b])
-      } catch (err) {
-        console.error(
-          `[images] Keyword batch ${b + 1}/${batches.length} failed:`,
-          err instanceof Error ? err.message : String(err)
-        )
-        results[b] = batches[b].map((c) => ({
-          primary: fallbackKeyword(c.text),
-          alternate: `${fallbackKeyword(c.text)} wide shot`
-        }))
-      }
-      completed++
-      onProgress?.(completed, batches.length)
-    }
-  }
-
-  await Promise.all(
-    Array.from({ length: Math.min(PROMPT_BATCH_PARALLEL, batches.length) }, () => worker())
-  )
-  const flat = results.flat()
-  return {
-    primaries: flat.map((p) => p.primary),
-    alternates: flat.map((p) => p.alternate)
-  }
-}
+// 'search' mode does NOT write image-generation prompts. It writes ONE short
+// search KEYWORD pair per chunk (primary + alternate) — 100% LOCALLY via
+// src/lib/keywords-local.ts: stopword-stripping + salience ranking + an
+// abstract→visual-metaphor table (grief → "person alone rain window dim room"
+// …). ZERO LLM / Z.ai calls — instant, deterministic, immune to the AI quota
+// that used to freeze this stage on "Waiting for AI capacity". The fetch
+// engine (src/lib/autopilot/search-auto.ts + src/lib/google-image-fetch.ts)
+// then downloads real photos for those keywords — also with ZERO Z.ai.
 
 // ─── Local copy of voiceover's chunker (independent to avoid circular imports) ─
 
@@ -697,28 +562,26 @@ async function processJob(
 ): Promise<void> {
   fs.mkdirSync(path.join(IMAGE_DIR_ROOT, job.id), { recursive: true })
 
-  // ═══ SEARCH MODE — real Google photos by keyword ═════════════════════════
-  // No Style DNA, no image-generation prompts: the agent writes short
-  // search KEYWORDS (one per chunk), then the run pauses in 'awaiting' and
-  // the Google-search fetch engine (src/lib/autopilot/search-auto.ts) fills
-  // every slot with a real downloaded photo, normalized to the EXACT target
+  // ═══ SEARCH MODE — real photos by keyword (ZERO Z.ai) ═════════════════
+  // No Style DNA, no LLM keyword-writing: the keyword pairs are extracted
+  // 100% LOCALLY (src/lib/keywords-local.ts — instant, no AI calls, no
+  // rate-limit waits), then the run pauses in 'awaiting' and the fetch
+  // engine (src/lib/autopilot/search-auto.ts + src/lib/google-image-fetch.ts)
+  // fills every slot with a real downloaded photo, locally verified (OCR
+  // clean · sharp · exact dimensions) and normalized to the EXACT target
   // size (1920×1080 / 3840×2160). The manual upload fallback still works.
   if (job.mode === 'search' && job.status === 'styling' && promptRequest) {
-    const totalBatches = Math.ceil(promptRequest.chunks.length / PROMPT_BATCH_SIZE)
-    job.promptBatchesTotal = totalBatches
-    job.promptBatchesDone = 0
     job.status = 'prompting'
-    job.currentLabel = `Writing Google search keywords (batch 0/${totalBatches})`
-    console.log(`[images] Job ${job.id} (search mode) — writing ${totalBatches} keyword batch(es), target ${job.targetWidth}×${job.targetHeight}`)
+    job.currentLabel = 'Building search keywords locally (no AI calls)'
+    console.log(
+      `[images] Job ${job.id} (search mode) — building keywords LOCALLY (zero LLM/Z.ai), target ${job.targetWidth}×${job.targetHeight}`
+    )
   }
 
   if (job.mode === 'search' && job.status === 'prompting' && promptRequest) {
     try {
-      const keywords = await generateKeywordBatches(promptRequest.chunks, (done, total) => {
-        job.promptBatchesDone = done
-        job.promptBatchesTotal = total
-        job.currentLabel = `Writing Google search keywords (batch ${done}/${total})`
-      })
+      // LOCAL extraction — deterministic, instant, never rate-limited.
+      const keywords = extractKeywordPairs(promptRequest.chunks)
       job.prompts = keywords.primaries
       job.altPrompts = keywords.alternates
       job.total = keywords.primaries.length
@@ -728,15 +591,15 @@ async function processJob(
         chunkText: promptRequest.chunks[i]?.text ?? ''
       }))
       job.status = 'awaiting'
-      job.currentLabel = `${job.total} search keyword pairs ready (primary + semantic alternate) — fetching real Google images (${job.targetWidth}×${job.targetHeight})`
+      job.currentLabel = `${job.total} search keyword pairs ready (primary + visual alternate) — the fetch engine downloads real photos (${job.targetWidth}×${job.targetHeight})`
       console.log(
-        `[images] Job ${job.id} keyword pairs ready: ${job.total} queries (primary+alternate) — GOOGLE SEARCH FETCH (real photos, no generation)`
+        `[images] Job ${job.id} keyword pairs ready LOCALLY: ${job.total} queries (primary+alternate) — REAL-PHOTO FETCH (no Z.ai anywhere in this path)`
       )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       job.status = 'error'
-      job.error = `Keyword generation failed: ${msg.slice(0, 200)}`
-      console.error(`[images] Job ${job.id} keyword-gen failed:`, msg)
+      job.error = `Keyword extraction failed: ${msg.slice(0, 200)}`
+      console.error(`[images] Job ${job.id} keyword extraction failed:`, msg)
     }
     return
   }

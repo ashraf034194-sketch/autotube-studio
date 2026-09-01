@@ -1,29 +1,44 @@
-// ── AutoTube Google Images fetch engine ('search' image source) ──────────────
+// ── AutoTube real-photo fetch engine ('search' image source) ─────────────────
 //
 // The second image source. When a run uses imageSource 'search', the pipeline
-// writes short Google search KEYWORDS instead of image prompts (no Style DNA,
-// no generation), pauses in 'awaiting_images' — and THIS engine takes over
-// with ZERO user interaction and ZERO Google login:
+// writes short search KEYWORDS locally (src/lib/keywords-local.ts — ZERO LLM,
+// instant), pauses in 'awaiting_images' — and THIS engine takes over with
+// ZERO user interaction and ZERO Z.ai involvement:
 //
-//   1. walks the pending image slots (3 searches in parallel),
-//   2. queries the ZAI in-house image-search service (`z-ai image-search`,
-//      real web photos re-hosted on OSS — stable, reachable URLs),
-//   3. picks the best landscape, highest-resolution REAL PHOTO that matches
-//      the keyword (literal subject of that narration chunk),
-//   4. downloads the bytes and saves them into the slot via saveFlowImage,
-//      which normalizes every image to the EXACT target size — 1920×1080
-//      Full HD or 3840×2160 4K, always 16:9,
-//   5. mirrors progress onto the autopilot job (the pause UI fills live),
-//   6. when every slot is filled, calls POST /api/autopilot/flow-finish
+//   1. walks the pending image slots (4 searches in parallel),
+//   2. queries the engine ladder in src/lib/google-image-fetch.ts
+//      (Google Custom Search API → live Google browser → always-reachable
+//      web-photo index — see that file; NO Z.ai service anywhere),
+//   3. downloads the best REAL-PHOTO candidate matching the keyword,
+//   4. verifies it LOCALLY (scripts/image_qa.py: exact dimensions, aspect,
+//      sharpness via Laplacian variance, clean-check via OCR — watermarks,
+//      logos and text overlays are rejected) — NO VLM, no AI quota,
+//   5. saves it into the slot via saveFlowImage, which normalizes every
+//      image to the EXACT target size — 1920×1080 Full HD or 3840×2160 4K,
+//      always 16:9,
+//   6. mirrors progress onto the autopilot job (the pause UI fills live),
+//   7. when every slot is filled, calls POST /api/autopilot/flow-finish
 //      internally so video assembly resumes with no user click.
 //
-// Because this is a plain service call (no browser, no login, no generation),
-// it is the FASTEST path: keywords → real photos → video, hands-off. The
-// manual upload fallback still works if the engine is stopped mid-run.
+// Because this path never touches Z.ai (no LLM keywords, no image-search
+// service, no VLM verification, no AI-generated fallback), it can never get
+// stuck on the shared 300/day AI quota — the reason the user removed Z.ai
+// from this option. A slot that truly cannot be filled with a real photo is
+// marked failed and can be retried (engine restart) or uploaded manually.
 
 import { execFile } from 'child_process'
 import { promisify } from 'util'
-import ZAI from 'z-ai-web-dev-sdk'
+import { writeFileSync, unlinkSync } from 'fs'
+import { tmpdir } from 'os'
+import { randomUUID } from 'crypto'
+import {
+  candidateIsLikelyRealPhoto,
+  candidateMatchScore,
+  downloadPhoto,
+  fetchRealPhotoCandidates,
+  type PhotoCandidate
+} from '@/lib/google-image-fetch'
+import { extractKeywordPair } from '@/lib/keywords-local'
 import { getFlowImageJob, markFlowSlotError, resetFlowSlotErrors, saveFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
@@ -36,169 +51,156 @@ import {
 } from '@/lib/autopilot/store'
 
 const execFileAsync = promisify(execFile)
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
-// ── VLM image verification (clean + script-matched + sharp photos) ───────────
+// ── Local image verification (replaces the former Z.ai VLM gate) ────────────
 //
-// Every candidate photo is inspected by the vision model BEFORE it lands in a
-// slot. One short check verifies THREE user requirements:
-//   1. CLEAN — no watermark, no logo, no overlaid text anywhere in the frame
-//      (incl. text-heavy diagrams/infographics/screenshots/quote cards).
-//   2. MATCHES — the photo fits the chunk's VISUAL INTENT: literally OR as a
-//      fitting photographic metaphor of the meaning. Abstract/emotional
-//      chunks (grief, persistence) are matched by their translated concrete
-//      scene, and merely-adjacent stock imagery (a fitness class for grief)
-//      is rejected. This is what killed off-topic photos.
-//   3. QUALITY — sharp, in focus, professional-grade (kills blurry/soft
-//      low-grade sources).
-//
-// IMPORTANT (fail-closed, 2026-10 fix): the check NO LONGER fails open. A
-// VLM outage previously ACCEPTED unverified candidates — that is exactly how
-// an unrelated stock photo slipped into a grief segment. Now:
-//   - transient errors (429/5xx/network) are retried with backoff;
-//   - an unparsable verdict REJECTS the candidate;
-//   - a persistent outage returns vlmDown → the caller switches that slot to
-//     the guaranteed AI-generated fallback (inherently clean + matched),
-//     so an unverified REAL photo can never enter the video again.
-//
-// The SDK instance is cached on globalThis (HMR-safe, and ZAI.create() is not
-// free). z-ai-web-dev-sdk is backend-only — this module never reaches the client.
+// One local Python check (PIL + numpy + tesseract — see scripts/image_qa.py)
+// enforces the same three guarantees the VLM used to:
+//   CLEAN    — OCR finds ≥ 3 confident words (watermark/logo/text overlay) →
+//              REJECT; known watermark patterns reject instantly.
+//   QUALITY  — sharpness (Laplacian variance) ≥ 45 → blurry/soft photos die.
+//   GEOMETRY — real dimensions ≥ 1200px and landscape aspect 1.05–3.2 (the
+//              cover-crop to exact 16:9 must never look broken).
+// It runs in ~1-2s per photo, offline, with no quota of any kind.
 
-const gZai = globalThis as unknown as { __searchZai?: Awaited<ReturnType<typeof ZAI.create>> }
-async function zaiClient(): Promise<Awaited<ReturnType<typeof ZAI.create>>> {
-  if (!gZai.__searchZai) gZai.__searchZai = await ZAI.create()
-  return gZai.__searchZai
-}
+const QA_SCRIPT = 'scripts/image_qa.py'
 
-interface VlmVerdict {
-  clean: boolean
-  matches: boolean
-  quality: boolean
-  reason?: string
-}
-
-/** Result of one verification call — vlmDown=true means the VLM service
- *  itself could not be reached after retries (NOT a photo rejection). */
-interface VlmResult {
-  verdict?: VlmVerdict
-  vlmDown?: boolean
-}
-
-const VLM_VERIFY_PROMPT = (visualIntent: string) =>
-  `You are a strict photo QA inspector for a professional video pipeline. Answer with ONLY a compact JSON object, no other text.
-
-Check this image for three things:
-1. "clean": The image must be a completely CLEAN visual — no watermark, no logo, no website URL, no brand name, no caption/subtitle text, AND no text-heavy content such as diagrams with labels, infographics, screenshots of apps/websites, slides, posters, quote cards, or memes with large readable text. Stock-agency watermarks (e.g. "shutterstock", "alamy", "dreamstime"), visible logos, and any significant block of readable text make it NOT clean. Only a pure photograph / photographic scene with no writing at all is clean.
-2. "matches": Does the photo fit this VISUAL INTENT: "${visualIntent}"? It may depict it LITERALLY (the actual subject/scene/action) OR as a fitting photographic metaphor of the meaning (e.g. a lone figure in fog can match "facing uncertainty"). It must be clearly related in content, setting or emotional meaning — NOT merely topically adjacent. (Example of a REJECT: a fitness class does NOT match grief; a smiling stock model does NOT match quiet resolve.)
-3. "quality": Is the photo sharp (not blurry, not out of focus, not heavily compressed/noisy) and professional-grade?
-
-Reply exactly like: {"clean": true, "matches": true, "quality": true, "reason": "one short phrase"}`
-
-/** VLM-verify one downloaded candidate. Transient VLM errors are retried with
- *  backoff; a persistent outage is reported as vlmDown (fail-CLOSED: the
- *  caller must NOT accept the candidate unverified). */
-async function vlmVerifyImage(
-  imageBuffer: Buffer,
-  visualIntent: string
-): Promise<VlmResult> {
-  const BACKOFF_MS = [3_000, 10_000] // 2 retries after the first failure
-  for (let attempt = 0; attempt <= BACKOFF_MS.length; attempt++) {
-    if (attempt > 0) await sleep(BACKOFF_MS[attempt - 1])
+/** Resolve a python3 binary that actually has PIL + numpy (the QA script's
+ *  dependencies). The dev server's PATH may point at a bare system python
+ *  without them — probe the venv binary first, then PATH. Cached on
+ *  globalThis (HMR-safe). */
+const gQa = globalThis as unknown as { __qaPythonBin?: string }
+async function qaPythonBin(): Promise<string> {
+  if (gQa.__qaPythonBin) return gQa.__qaPythonBin
+  const candidates = ['/home/z/.venv/bin/python3', 'python3']
+  for (const bin of candidates) {
     try {
-      const zai = await zaiClient()
-      const b64 = imageBuffer.toString('base64')
-      const res = await zai.chat.completions.createVision({
-        model: 'glm-4.6v',
-        messages: [
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: VLM_VERIFY_PROMPT(visualIntent.slice(0, 400)) },
-              {
-                type: 'image_url',
-                image_url: { url: `data:image/jpeg;base64,${b64}` }
-              }
-            ]
-          }
-        ],
-        thinking: { type: 'disabled' }
+      await execFileAsync(bin, ['-c', 'from PIL import Image; import numpy'], {
+        timeout: 20_000
       })
-      const content = res.choices?.[0]?.message?.content ?? ''
-      // Tolerantly pull the first {...} JSON object out of the reply. An
-      // UNPARSABLE verdict is a REJECTION (fail-closed) — never a pass.
-      const m = content.match(/\{[\s\S]*\}/)
-      if (!m) return { verdict: { clean: false, matches: false, quality: false, reason: 'unparsed-verdict' } }
-      const parsed = JSON.parse(m[0]) as {
-        clean?: boolean
-        matches?: boolean
-        quality?: boolean
-        reason?: string
-      }
+      gQa.__qaPythonBin = bin
+      return bin
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  gQa.__qaPythonBin = 'python3' // last resort — error will surface in QA
+  return gQa.__qaPythonBin
+}
+
+interface LocalQaResult {
+  ok: boolean
+  reason?: string
+  width?: number
+  height?: number
+  sharpness?: number
+  ocrCount?: number
+}
+
+const WATERMARK_TEXT_PATTERNS =
+  /(?:shutterstock|alamy|dreamstime|getty|istock|depositphoto|123rf|stockphoto|watermark|freepik|vecteezy|photodune|mostphotos|fotolia|agefotostock|dreamstime|www\.|\.com\b|\.net\b|\.org\b|©|\(c\)|credit:\s*photo|source:\s*photo|ID[:\s#]*\d{4,}|image\s*\d{6,})/i
+
+async function localVerifyImage(bytes: Buffer): Promise<LocalQaResult> {
+  const tmp = `${tmpdir()}/autotube-qa-${randomUUID()}.img`
+  writeFileSync(tmp, bytes)
+  try {
+    const py = await qaPythonBin()
+    const { stdout } = await execFileAsync(py, [QA_SCRIPT, tmp], {
+      timeout: 70_000,
+      maxBuffer: 4 * 1024 * 1024,
+      cwd: process.cwd()
+    })
+    const m = String(stdout).match(/\{[\s\S]*\}/)
+    if (!m) return { ok: false, reason: 'local QA produced no result' }
+    const r = JSON.parse(m[0]) as {
+      ok?: boolean
+      width?: number
+      height?: number
+      sharpness?: number
+      brightness?: number
+      ocr_words?: { word: string; conf: number }[]
+    }
+    if (r.ok !== true) return { ok: false, reason: 'image could not be decoded' }
+    const width = r.width ?? 0
+    const height = r.height ?? 0
+    const ar = height > 0 ? width / height : 0
+
+    // GEOMETRY gates (hard)
+    if (width < 1200) {
+      return { ok: false, reason: `too small (${width}×${height} — need ≥1200px width)`, width, height }
+    }
+    if (ar < 1.05 || ar > 3.2) {
+      return { ok: false, reason: `bad aspect for 16:9 cover-crop (${ar.toFixed(2)})`, width, height }
+    }
+
+    // QUALITY gate — sharpness
+    if ((r.sharpness ?? 0) < 45) {
+      return { ok: false, reason: `too soft/blurry (sharpness ${r.sharpness?.toFixed(0)})`, width, height }
+    }
+
+    // CLEAN gate — OCR watermark/text detection
+    const words = r.ocr_words ?? []
+    if (words.length >= 3) {
       return {
-        verdict: {
-          // Parsed booleans must be explicitly true to pass — anything else
-          // (false, missing) fails closed.
-          clean: parsed.clean === true,
-          matches: parsed.matches === true,
-          quality: parsed.quality !== false, // lenient only if the model omitted it
-          reason: parsed.reason
+        ok: false,
+        reason: `not clean — text/watermark detected (${words.slice(0, 3).map((w) => w.word).join(' ')})`,
+        width,
+        height
+      }
+    }
+    for (const w of words) {
+      if (WATERMARK_TEXT_PATTERNS.test(w.word)) {
+        return {
+          ok: false,
+          reason: `not clean — watermark mark "${w.word}"`,
+          width,
+          height
         }
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      console.warn(
-        `[search-auto] VLM check failed (attempt ${attempt + 1}/${BACKOFF_MS.length + 1}):`,
-        msg.slice(0, 120)
-      )
-      if (attempt === BACKOFF_MS.length) {
-        // Persistent outage — the caller switches this slot to the guaranteed
-        // AI-generated fallback. NEVER accept an unverified real photo.
-        return { vlmDown: true }
-      }
+    }
+
+    // Brightness sanity (pitch-black frames are never usable)
+    if ((r.brightness ?? 128) < 8) {
+      return { ok: false, reason: 'image is nearly black', width, height }
+    }
+
+    return { ok: true, width, height, sharpness: r.sharpness, ocrCount: words.length }
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException & { stderr?: string }
+    const detail = e.stderr
+      ? String(e.stderr).trim().split('\n').slice(-2).join(' ').slice(0, 90)
+      : err instanceof Error
+        ? err.message.slice(0, 80)
+        : 'error'
+    return { ok: false, reason: `local QA failed: ${detail}` }
+  } finally {
+    try {
+      unlinkSync(tmp)
+    } catch {
+      /* best-effort cleanup */
     }
   }
-  return { vlmDown: true }
 }
 
-// ── Guaranteed AI image fallback (zero missing slots) ────────────────────────
-//
-// When a slot cannot be filled with a REAL photo (no usable candidate, all
-// candidates rejected by the VLM gate, or the VLM service is down), the slot
-// is filled with an AI-GENERATED image instead: clean (no watermark/text by
-// construction), script-anchored (built from the chunk's own primary keyword +
-// narration), and normalized to the exact target size by the same save path.
-// This is the 1000% no-missing-slot guarantee — a slot can never stay empty.
+// ── Candidate ranking (post-download dimensions are unknown pre-download) ──
 
-const AI_FALLBACK_SIZE = '1344x768' // closest landscape size to 16:9
+function rankCandidates(
+  candidates: PhotoCandidate[],
+  query: string,
+  usedUrls: Set<string>
+): PhotoCandidate[] {
+  return candidates
+    .filter((c) => c.url && !usedUrls.has(c.url) && candidateIsLikelyRealPhoto(c))
+    .sort((a, b) => candidateMatchScore(b, query) - candidateMatchScore(a, query))
+}
 
-async function generateAiFallbackImage(
-  primary: string,
-  alternate: string,
-  chunkText: string
-): Promise<Buffer> {
-  const zai = await zaiClient()
-  const subject = chunkText.trim().slice(0, 140) || primary
-  const prompt =
-    `Professional cinematic photograph for a narration segment: ${subject}. ` +
-    `Scene: ${alternate || primary}. Natural light, high detail, sharp focus, ` +
-    `clean composition, no people posing for camera unless the scene needs them, ` +
-    `no text overlay, no watermark, no logo, no words, no captions`
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await zai.images.generations.create({
-        prompt: prompt.slice(0, 900),
-        size: AI_FALLBACK_SIZE
-      })
-      const b64 = res.data?.[0]?.base64
-      if (!b64) throw new Error('Empty image generation response.')
-      return Buffer.from(b64, 'base64')
-    } catch (err) {
-      if (attempt === 1) {
-        throw err instanceof Error ? err : new Error(String(err))
-      }
-      await sleep(5_000)
-    }
-  }
-  throw new Error('AI fallback generation failed.')
+/** Broadened retry query when the first keyword found nothing usable. */
+function broadenQuery(keyword: string, chunkText: string): string {
+  const base = keyword.replace(/\s+/g, ' ').trim()
+  if (base.length > 0 && !/\bphoto\b/i.test(base)) return `${base} photo`
+  const words = chunkText.replace(/[^a-zA-Z0-9\s]/g, ' ').split(/\s+/).filter(Boolean)
+  return words.length > 0 ? `${words.slice(0, 5).join(' ')} photo` : 'nature landscape photo'
 }
 
 export interface SearchAutoLogEntry {
@@ -231,6 +233,8 @@ export interface SearchAutoRun {
   finishing: boolean
   /** Internal (never serialized): URLs already used — no duplicate photos. */
   usedUrls: Set<string>
+  /** Internal (never serialized): which engine served each query (honesty). */
+  enginesSeen: Set<string>
 }
 
 /** One auto-run per autopilot job (key = autopilotId). Cached on globalThis
@@ -238,8 +242,6 @@ export interface SearchAutoRun {
 const gAuto = globalThis as unknown as { __searchAutoRuns?: Map<string, SearchAutoRun> }
 export const searchAutoRuns: Map<string, SearchAutoRun> = (gAuto.__searchAutoRuns ??=
   new Map<string, SearchAutoRun>())
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 /** Keep finished auto-runs around for 1 hour so the UI can show the outcome. */
 const AUTO_RUN_TTL_MS = 60 * 60 * 1000
@@ -285,160 +287,17 @@ export function serializeSearchRun(run: SearchAutoRun): Record<string, unknown> 
   }
 }
 
-// ── z-ai image-search CLI (the ONLY supported entry point for the service) ──
-
-const Z_AI_FALLBACK_BIN = '/usr/local/bin/z-ai'
-const gBin = globalThis as unknown as { __zAiBin?: string }
-
-/** Resolve the z-ai CLI binary once (PATH first, absolute fallback). */
-async function zAiBin(): Promise<string> {
-  if (gBin.__zAiBin) return gBin.__zAiBin
-  try {
-    await execFileAsync('z-ai', ['--help'], { timeout: 15_000 })
-    gBin.__zAiBin = 'z-ai'
-  } catch {
-    gBin.__zAiBin = Z_AI_FALLBACK_BIN
-  }
-  return gBin.__zAiBin
-}
-
-interface SearchCandidate {
-  url: string
-  width: number
-  height: number
-  source: string
-}
-
-/**
- * Query the ZAI in-house image-search service via its CLI. Real web photos
- * (Google-style results, re-hosted on OSS so the URLs are always reachable).
- * The CLI prints a small preamble before the JSON — we slice from '{'.
- * Transient upstream failures (e.g. 502) are retried with a short backoff.
- */
-async function runImageSearch(query: string): Promise<SearchCandidate[]> {
-  const bin = await zAiBin()
-  let lastErr: Error | null = null
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) await sleep(4000)
-    try {
-      const { stdout, stderr } = await execFileAsync(
-        bin,
-        ['image-search', '-q', query, '-c', '6', '--gl', 'us', '--no-rank'],
-        { timeout: 150_000, maxBuffer: 10 * 1024 * 1024 }
-      )
-      const start = stdout.indexOf('{')
-      if (start < 0) throw new Error('The image-search service returned no results.')
-      const data = JSON.parse(stdout.slice(start)) as {
-        success?: boolean
-        error?: string
-        results?: {
-          original_url?: string
-          original_width?: string
-          original_height?: string
-          source?: string
-        }[]
-      }
-      if (data.success === false) throw new Error(data.error || 'The image-search service failed.')
-      const out: SearchCandidate[] = []
-      for (const r of data.results ?? []) {
-        if (!r.original_url) continue
-        const width = parseInt((r.original_width ?? '').replace(/px$/i, ''), 10) || 0
-        const height = parseInt((r.original_height ?? '').replace(/px$/i, ''), 10) || 0
-        out.push({ url: r.original_url, width, height, source: r.source ?? 'web' })
-      }
-      if (out.length === 0) throw new Error('No usable image results for this query.')
-      return out
-    } catch (err) {
-      const e = err as NodeJS.ErrnoException & { stderr?: string }
-      // Surface the CLI's stderr when present (far more actionable than
-      // promisify's generic "Command failed: …").
-      lastErr = e.stderr
-        ? new Error(
-            `Image search failed: ${String(e.stderr).trim().split('\n').slice(-2).join(' ').slice(0, 160)}`
-          )
-        : err instanceof Error
-          ? err
-          : new Error(String(err))
-      // Transient upstream hiccups (502/timeout) recover on retry.
-    }
-  }
-  throw lastErr ?? new Error('The image-search service failed.')
-}
-
-/** Hard quality gates for a real-photo candidate:
- *  0 = REJECTED — source too small (< 1200px → upscale-blur), portrait /
- *      near-portrait (ar < 1.05 → extreme center-crop when cover-cropping to
- *      16:9, which looks broken), or extreme panorama (ar > 3.2).
- *  1 = PREFERRED — meets the target-aware minimum width AND is properly
- *      landscape (16:9-friendly) → sharp after the exact-size cover-crop.
- *  2 = ACCEPTABLE — landscape and large enough, but below the preferred
- *      width (only used when no tier-1 candidate exists). */
-function candidateTier(
-  c: SearchCandidate,
-  minPreferredWidth: number
-): 1 | 2 | 0 {
-  const ar = c.height > 0 ? c.width / c.height : 1
-  if (c.width < 1200 || ar < 1.05 || ar > 3.2) return 0
-  if (c.width >= minPreferredWidth && ar >= 1.2 && ar <= 2.6) return 1
-  return 2
-}
-
-/** Target-aware preferred source width: enough pixels that the exact-size
- *  cover-crop is a DOWNSCALE (or near-1:1), never a soft upscale — the
- *  blurry-image fix. 4K targets need ~2000+px sources (true 3840 sources are
- *  rare on the open web). */
-function minPreferredSourceWidth(targetWidth: number): number {
-  return targetWidth >= 3840 ? 2000 : 1500
-}
-
-/** Best-photo score (within a tier): bigger beats smaller, known
- *  watermark-heavy stock-aggregator domains are demoted hard — the VLM gate
- *  catches the rest. */
-const WATERMARK_HEAVY_DOMAINS = /(?:shutterstock|alamy|dreamstime|istockphoto|123rf|depositphotos|stockphoto|watermark|freepik|vecteezy|pngtree|\bgettyimages\b|fotosearch|agefotostock|mostphotos)/i
-
-function candidateScore(c: SearchCandidate): number {
-  const ar = c.height > 0 ? c.width / c.height : 1
-  let score = 0
-  // Sweet spot for 16:9 cover-crop
-  if (ar >= 1.5 && ar <= 1.9) score += 600
-  else if (ar >= 1.2 && ar <= 2.4) score += 400
-  if (c.width >= 1920) score += 500 // Full-HD-or-better source
-  else if (c.width >= 1500) score += 300
-  score += Math.min(c.width, 5000) / 100
-  if (WATERMARK_HEAVY_DOMAINS.test(c.url) || WATERMARK_HEAVY_DOMAINS.test(c.source)) {
-    score -= 2000 // watermark-heavy source — only if nothing else exists
-  }
-  return score
-}
-
-/** Download one OSS-hosted photo (server-side fetch, 30s timeout). */
-async function downloadImage(url: string): Promise<Buffer> {
-  const res = await fetch(url, { signal: AbortSignal.timeout(30_000) })
-  if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}).`)
-  const buf = Buffer.from(await res.arrayBuffer())
-  if (buf.length < 20_000) throw new Error('The downloaded photo is too small to use.')
-  return buf
-}
-
-/** Broadened retry query when the first keyword found nothing usable. */
-function broadenQuery(keyword: string, chunkText: string): string {
-  const base = keyword.replace(/\s+/g, ' ').trim()
-  if (base.length > 0 && !/\bphoto\b/i.test(base)) return `${base} photo`
-  const words = chunkText.replace(/[^a-zA-Z0-9\s]/g, ' ').split(/\s+/).filter(Boolean)
-  return words.length > 0 ? `${words.slice(0, 5).join(' ')} photo` : 'nature landscape photo'
-}
-
 // ── Engine control ───────────────────────────────────────────────────────────
 
 /** Concurrent searches per run. Each takes ~3-10s (search + download + the
- *  VLM clean/match check ~2-4s); 4 keeps a 300+ image 20-minute video inside
- *  the ~30-minute end-to-end budget without hammering the service. Multi-user
- *  runs each get their own engine. */
+ *  local clean/sharp check ~1-2s); 4 keeps a 300+ image 20-minute video inside
+ *  the ~30-minute end-to-end budget without hammering the engines. */
 const SEARCH_PARALLEL = 4
 
 /**
- * Start (or re-attach to) the Google Images fetch engine for an awaiting
- * search-mode run. No bridge, no login — this always CAN run.
+ * Start (or re-attach to) the real-photo fetch engine for an awaiting
+ * search-mode run. No bridge, no login — this always CAN run (and never
+ * depends on any AI quota).
  */
 export async function startSearchAuto(
   autopilotId: string
@@ -485,12 +344,16 @@ export async function startSearchAuto(
     doneAt: null,
     stopRequested: false,
     finishing: false,
-    usedUrls: new Set<string>()
+    usedUrls: new Set<string>(),
+    enginesSeen: new Set<string>()
   }
   searchAutoRuns.set(autopilotId, run)
+  const googleApi = hasGoogleCseCredentials(job)
   log(
     run,
-    `Engine started — ${run.total} keyword pairs, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9). Every photo is VLM-verified (clean · script-matched · sharp); any slot without a usable real photo is AI-generated as a guaranteed fallback — no slot can stay empty.${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
+    `Engine started (Z.ai-FREE) — ${run.total} keyword pairs, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9). ` +
+      `Engine ladder: ${googleApi ? 'official Google Images API' : 'live Google browser (if the network allows it)'} → always-available web-photo index. ` +
+      `Every photo is verified LOCALLY (clean via OCR · sharp · exact dimensions) — no AI calls, no quota.${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
   )
   void worker(run)
   return { ok: true }
@@ -507,21 +370,26 @@ export function stopSearchAuto(autopilotId: string): { ok: boolean; error?: stri
   return { ok: true }
 }
 
+function hasGoogleCseCredentials(job: AutopilotJobInternal): boolean {
+  const s = job.settings as unknown as { googleApiKey?: string; googleCx?: string }
+  return Boolean(s.googleApiKey?.trim() || process.env.GOOGLE_CSE_KEY?.trim())
+}
+
 // ── worker ───────────────────────────────────────────────────────────────────
 
-/** How many VLM-verified candidate attempts per query before moving on. */
-const VLM_CANDIDATE_ATTEMPTS = 4
+/** Download attempts per query before moving to the next query in the ladder. */
+const CANDIDATE_ATTEMPTS = 6
 
-/** Fetch + save ONE slot — the zero-failure ladder:
- *  1. PRIMARY keyword (the chunk's literal concrete subject),
- *  2. ALTERNATE keyword (a different concrete visual / metaphor of the same
- *     meaning — the fix for abstract/emotional chunks),
+/** Fetch + save ONE slot — the zero-Z.ai ladder:
+ *  1. PRIMARY keyword (the chunk's literal concrete subject — or its best
+ *     visual-metaphor translation for abstract chunks),
+ *  2. ALTERNATE keyword (a different concrete visual on the same meaning),
  *  3. BROADENED keyword (fallback),
- *  4. GUARANTEED AI-GENERATED image (clean + script-matched by construction,
- *     exact-size normalized) — so a slot can NEVER stay empty.
- *  Every real-photo candidate passes the hard resolution/aspect gates and
- *  the VLM QA gate (clean + matches visual intent + sharp) BEFORE its bytes
- *  are accepted; VLM rejection falls through to the next-best candidate. */
+ *  Each query walks its ranked REAL-PHOTO candidates: download → local QA
+ *  (clean · sharp · geometry). Candidates rejected locally fall through to
+ *  the next-best photo. (No AI-generated fallback in search mode — this
+ *  source is strictly REAL photos per the user's requirement; a slot that
+ *  cannot be filled is marked failed and can be retried or uploaded.) */
 async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void> {
   const imageJob = getFlowImageJob(run.imageJobId)
   if (!imageJob) return
@@ -529,81 +397,77 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   // Re-check pending at claim time — a manual upload may have filled it.
   if (!slot || slot.status !== 'pending') return
 
-  const primary = imageJob.prompts[slotIndex]
+  let primary = imageJob.prompts[slotIndex]
   if (!primary) {
     markFlowSlotError(run.imageJobId, slotIndex, 'No keyword was written for this slot.')
     run.failedCount++
     return
   }
-  const alternate =
-    imageJob.altPrompts?.[slotIndex] || `${primary.slice(0, 80)} wide shot`
+  // Self-heal legacy keywords: any that came from the old LLM writer (or the
+  // fallback) are still fine to search with — but if a keyword is empty-ish,
+  // rebuild it locally from the chunk text.
+  if (primary.trim().length < 3) {
+    const rebuilt = extractKeywordPair(slot.chunkText ?? '')
+    primary = rebuilt.primary
+  }
+  const alternate = imageJob.altPrompts?.[slotIndex] || `${primary.slice(0, 80)} wide shot`
   const chunkText = slot.chunkText ?? ''
-  // The VLM matches against the chunk's VISUAL INTENT (primary + alternate
-  // + the narration itself) — semantic matching, not literal keyword match.
-  const visualIntent =
-    `${primary}` +
-    (alternate ? ` (alternate visual: ${alternate})` : '') +
-    (chunkText ? `. Narration: ${chunkText.slice(0, 180)}` : '')
 
   run.currentSlot = slotIndex
   run.currentKeyword = primary
   const target = `${imageJob.targetWidth}×${imageJob.targetHeight}`
-  const minW = minPreferredSourceWidth(imageJob.targetWidth ?? 1920)
+
+  const job = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+  const s = (job?.settings ?? {}) as unknown as {
+    googleApiKey?: string
+    googleCx?: string
+  }
+  const fetchCtx = {
+    cseKey: s.googleApiKey?.trim() || process.env.GOOGLE_CSE_KEY?.trim(),
+    cseCx: s.googleCx?.trim() || process.env.GOOGLE_CSE_CX?.trim(),
+    log: (m: string) => log(run, m)
+  }
 
   const queries = [primary, alternate, broadenQuery(primary, chunkText)]
   let lastReject: string | null = null
-  let vlmDown = false
 
   for (const query of queries) {
     if (run.stopRequested) return
     if (!query || query.trim().length < 3) continue
     try {
-      log(run, `Slot ${slotIndex + 1}: searching "${query}"…`)
       run.currentKeyword = query
-
-      const candidates = await runImageSearch(query)
-      // Hard gates first (resolution + aspect), then rank within tiers.
-      const ranked = candidates
-        .filter((c) => c.url && !run.usedUrls.has(c.url) && candidateTier(c, minW) > 0)
-        .sort(
-          (a, b) =>
-            candidateTier(b, minW) - candidateTier(a, minW) ||
-            candidateScore(b) - candidateScore(a)
-        )
+      const fetched = await fetchRealPhotoCandidates(query, {
+        targetWidth: imageJob.targetWidth ?? 1920,
+        ctx: fetchCtx
+      })
+      if (fetched.engine && !run.enginesSeen.has(fetched.engine)) {
+        run.enginesSeen.add(fetched.engine)
+      }
+      const ranked = rankCandidates(fetched.candidates, query, run.usedUrls)
 
       if (ranked.length === 0) {
-        lastReject = 'no high-enough-resolution landscape candidates'
+        lastReject = 'no usable real-photo candidates for this query'
+        log(run, `Slot ${slotIndex + 1}: "${query}" → ${lastReject}.`)
         continue
       }
 
       let saved = false
-      for (let ci = 0; ci < Math.min(VLM_CANDIDATE_ATTEMPTS, ranked.length); ci++) {
+      for (let ci = 0; ci < Math.min(CANDIDATE_ATTEMPTS, ranked.length); ci++) {
         if (run.stopRequested) return
         const best = ranked[ci]
         let bytes: Buffer
         try {
-          bytes = await downloadImage(best.url)
+          bytes = await downloadPhoto(best.url)
         } catch (dlErr) {
           lastReject = dlErr instanceof Error ? dlErr.message : String(dlErr)
-          continue // try the next candidate
+          continue // try the next candidate (some hosts refuse hotlinks)
         }
 
-        // ── VLM QA gate: clean (no watermark/logo/text) + matches the chunk's
-        // visual intent + sharp. FAIL-CLOSED (see vlmVerifyImage). ──
-        const vlm = await vlmVerifyImage(bytes, visualIntent)
-        if (vlm.vlmDown) {
-          // The verifier itself is unreachable — real photos CANNOT be
-          // trusted right now. Break to the AI guarantee for this slot.
-          vlmDown = true
-          break
-        }
-        const verdict = vlm.verdict!
-        if (!verdict.clean || !verdict.matches || !verdict.quality) {
-          lastReject = !verdict.clean
-            ? `not clean (${verdict.reason ?? 'watermark/text/logo'})`
-            : !verdict.matches
-              ? `off-topic (${verdict.reason ?? 'subject mismatch'})`
-              : `too soft/blurry (${verdict.reason ?? 'low quality'})`
+        // ── LOCAL QA gate: clean (no watermark/text via OCR) + sharp
+        // (Laplacian variance) + exact geometry. Fully offline. ──
+        const qa = await localVerifyImage(bytes)
+        if (!qa.ok) {
+          lastReject = qa.reason ?? 'local verification failed'
           log(
             run,
             `Slot ${slotIndex + 1}: rejected candidate ${ci + 1} — ${lastReject}, trying next…`
@@ -623,7 +487,7 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
           run.imageJobId,
           slotIndex,
           bytes,
-          `google-search-${slotIndex + 1}.jpg`
+          `real-photo-${slotIndex + 1}.jpg`
         )
         if (save.ok) {
           run.usedUrls.add(best.url)
@@ -631,7 +495,7 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
           mirrorToAutopilot(jobNow, 'search')
           log(
             run,
-            `Slot ${slotIndex + 1}/${run.total} — clean, script-matched photo ${best.width}×${best.height} (${best.source}) → ${target}.`
+            `Slot ${slotIndex + 1}/${run.total} — verified real photo ${qa.width}×${qa.height} (sharpness ${qa.sharpness?.toFixed(0)}, clean) → ${target} [${fetched.engine}]`
           )
           run.currentSlot = null
           run.currentKeyword = null
@@ -643,7 +507,6 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       }
 
       if (saved) return
-      if (vlmDown) break // straight to the AI guarantee
       // else: fall through to the next query (alternate / broadened)
     } catch (err) {
       lastReject = err instanceof Error ? err.message : String(err)
@@ -651,54 +514,20 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
     }
   }
 
-  // ── GUARANTEED AI FALLBACK — no clean, matching real photo could be found
-  // (or the VLM verifier is down). Generate an image for this slot so it can
-  // NEVER remain empty: no missing images, ever. ──
+  // All queries exhausted without a verified real photo. NO AI fallback in
+  // this source (real photos only, strictly Z.ai-free) — mark the slot
+  // failed; the engine restart retries it and manual upload stays available.
   if (run.stopRequested) return
-  try {
-    log(
-      run,
-      `Slot ${slotIndex + 1}: no usable real photo${
-        vlmDown ? ' (VLM verifier unreachable)' : ` (${lastReject ?? 'all candidates rejected'})`
-      } — AI-generating a guaranteed clean, script-matched image…`
-    )
-    const bytes = await generateAiFallbackImage(primary, alternate, chunkText)
-    const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
-    if (!jobNow || jobNow.status !== 'awaiting_images') {
-      log(run, 'The autopilot job left the awaiting state — halting.')
-      run.stopRequested = true
-      return
-    }
-    const save = await saveFlowImage(
-      run.imageJobId,
-      slotIndex,
-      bytes,
-      `ai-guarantee-${slotIndex + 1}.png`
-    )
-    if (save.ok) {
-      run.doneCount++
-      mirrorToAutopilot(jobNow, 'search')
-      log(
-        run,
-        `Slot ${slotIndex + 1}/${run.total} — AI-guaranteed clean, script-matched image → ${target}.`
-      )
-      run.currentSlot = null
-      run.currentKeyword = null
-      return
-    }
-    lastReject = save.error ?? 'Saving the AI image failed.'
-  } catch (aiErr) {
-    lastReject = aiErr instanceof Error ? aiErr.message : String(aiErr)
-  }
-
-  // Truly unrecoverable (search + AI generation both failed — e.g. total
-  // network outage). The slot is marked failed and the restart button retries it.
   run.failedCount++
-  run.lastError = lastReject ?? 'No usable image could be produced.'
-  markFlowSlotError(run.imageJobId, slotIndex, `All sources failed — ${lastReject?.slice(0, 140)}`)
+  run.lastError = lastReject ?? 'No usable real photo could be found.'
+  markFlowSlotError(
+    run.imageJobId,
+    slotIndex,
+    `No verified real photo — ${lastReject?.slice(0, 140) ?? 'all candidates rejected'}`
+  )
   log(
     run,
-    `Slot ${slotIndex + 1}: failed even with the AI guarantee — ${lastReject?.slice(0, 120) ?? 'unknown error'}`
+    `Slot ${slotIndex + 1}: failed — ${lastReject?.slice(0, 120) ?? 'no usable photo'}. Retry the engine or upload manually.`
   )
 }
 

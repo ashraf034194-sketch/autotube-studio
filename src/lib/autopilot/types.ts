@@ -9,14 +9,17 @@
 //                         in Google Flow (labs.google/fx/tools/flow — no public
 //                         API): via the Flow Bridge automation or the manual
 //                         copy-paste-upload handoff.
-// IMAGE SOURCE 'search' — the agent writes short Google search KEYWORDS (no
-//                         image prompts, no generation): a server-side engine
-//                         searches the web (ZAI in-house image-search service),
-//                         picks REAL PHOTOS matching each narration chunk,
-//                         downloads them and normalizes every image to the EXACT
-//                         target size (1920×1080 Full HD / 3840×2160 4K, 16:9)
-//                         before video assembly. No Google login, no generation
-//                         → the fastest hands-off path.
+// IMAGE SOURCE 'search' — REAL web photos, with ZERO Z.ai anywhere in the
+//                         path (the user's strict requirement — the shared
+//                         300/day AI quota used to freeze this mode):
+//                         keywords are extracted 100% locally, photos come
+//                         from a direct-Google engine ladder (official Google
+//                         Custom Search API when a key is provided → live
+//                         Google browser tab → always-reachable web-photo
+//                         index), and every photo is verified LOCALLY
+//                         (OCR clean-check · sharpness · exact dimensions)
+//                         before being normalized to the exact target size
+//                         (1920×1080 Full HD / 3840×2160 4K, 16:9).
 //
 // The previous automatic image providers (Pexels / Unsplash / Z.ai) were REMOVED
 // at the user's request — Flow (AI) and Google image search (real photos) are
@@ -89,6 +92,13 @@ export interface AutopilotSettings {
   highlights: boolean
   /** Outro end card. */
   outro: boolean
+  /** OPTIONAL — Google Custom Search JSON API key. When provided (with
+   *  googleCx), the search image source fetches photos DIRECTLY from
+   *  Google's official Images API. Without it the engine ladder uses the
+   *  live Google browser + the always-reachable web-photo index. */
+  googleApiKey?: string
+  /** OPTIONAL — Programmable Search Engine id (cx) for googleApiKey. */
+  googleCx?: string
 }
 
 // ── Live sub-states surfaced from the underlying jobs ────────────────────────
@@ -227,11 +237,11 @@ export const STAGE_LABELS: Record<AutopilotStageKey, string> = {
 }
 
 /** Search-mode overrides for STAGE_LABELS (keywords instead of prompts,
- *  real Google photos instead of AI generation). Applied per-job at creation. */
+ *  real web photos instead of AI generation). Applied per-job at creation. */
 export const STAGE_LABELS_SEARCH: Record<AutopilotStageKey, string> = {
   rewrite: 'Rewriting script',
   voiceover: 'Generating voiceover',
-  prompts: 'Google Images · writing search keywords',
-  images: 'Google Images · fetching real photos',
+  prompts: 'Search keywords · local extraction',
+  images: 'Real photos · direct web fetch',
   video: 'Assembling final video'
 }

@@ -1,0 +1,459 @@
+// ── Real-web-photo fetch engines ('search' image source) ─────────────────────
+//
+// STRICT Z.AI-FREE MODULE: this file (and everything it calls) performs ZERO
+// Z.ai SDK / CLI / VLM / image-generation calls. The user explicitly removed
+// Z.ai from the search option because the shared 300/day quota kept the
+// keyword stage stuck ("Waiting for AI capacity") and blocked image fetching.
+//
+// Engine ladder (first usable wins, probed once per process run):
+//   1. GOOGLE CUSTOM SEARCH JSON API  — the official Google Images API
+//      ("direct Google"). Active when a key + engine-id (cx) are provided
+//      (run settings or GOOGLE_CSE_KEY / GOOGLE_CSE_CX env). Returns direct
+//      original image URLs + real dimensions; supports large + wide filters.
+//   2. GOOGLE LIVE BROWSER            — drives a real headless Chromium tab
+//      (agent-browser CLI) against google.com/search?udm=2 with "larger than
+//      2MP + wide aspect" filters — the "agent opens Google and picks
+//      images" flow. Google hard-blocks datacenter IPs with a /sorry CAPTCHA
+//      page; the engine detects that ONCE per run and falls through honestly.
+//      On clean (residential) networks it works.
+//   3. BING WEB-PHOTO INDEX           — always reachable from any network,
+//      no key, no sign-in, no quota. Real web photos with original URLs
+//      (server-side wide + size pre-filters). Zero Z.ai — the pipeline can
+//      never get stuck on a third-party AI quota again.
+//
+// Every candidate is later verified LOCALLY (dimensions, aspect, sharpness,
+// OCR clean-check — see scripts/image_qa.py) before it can enter the video.
+
+import { execFile } from 'child_process'
+import { promisify } from 'util'
+
+const execFileAsync = promisify(execFile)
+
+export interface PhotoCandidate {
+  /** Direct original image URL (server-side download target). */
+  url: string
+  title?: string
+  /** Source page/domain of the photo. */
+  source: string
+  /** Known width (0 = unknown — verified locally after download). */
+  width: number
+  /** Known height (0 = unknown — verified locally after download). */
+  height: number
+  /** Which engine produced this candidate. */
+  engine: 'google-cse' | 'google-browser' | 'bing'
+}
+
+export interface FetchContext {
+  /** Google Custom Search JSON API key (optional — enables direct Google). */
+  cseKey?: string
+  /** Programmable Search Engine id (cx) for the API above. */
+  cseCx?: string
+  /** Log sink (engine decisions / blocks — surfaced in the run UI). */
+  log?: (msg: string) => void
+}
+
+export interface FetchResult {
+  candidates: PhotoCandidate[]
+  engine: 'google-cse' | 'google-browser' | 'bing'
+  note?: string
+}
+
+// ── shared helpers ───────────────────────────────────────────────────────────
+
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
+function domainOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return ''
+  }
+}
+
+/** Domains whose photos are very often watermarked / not real photos. */
+const BAD_DOMAINS = /(?:shutterstock|alamy|dreamstime|istockphoto|123rf|depositphotos|stockphoto|freepik|vecteezy|pngtree|watermark|fotosearch|agefotostock|mostphotos|stockfresh|storyblocks|clipart|gettyimages|fotolia|stockillustrations|vecteezy)/i
+
+/** Title/url patterns that reveal NON-photo (AI art / illustrations / renders). */
+const AI_ART_PATTERNS = /(?:ai\s?art|midjourney|stable\s?diffusion|dall[- ]?e|deep\s?dream|ai\s?generated|generative\s?ai|digital\s?art|digital\s?illustration|3d\s?render|cgi|vector|illustration|drawing|cartoon|anime|rendered|artstation|deviantart|wallpaper.*anime)/i
+
+export function candidateIsLikelyRealPhoto(c: PhotoCandidate): boolean {
+  const dom = domainOf(c.url)
+  if (BAD_DOMAINS.test(dom) || BAD_DOMAINS.test(c.source)) return false
+  if (AI_ART_PATTERNS.test(c.title ?? '') || AI_ART_PATTERNS.test(dom)) return false
+  // direct image extensions only
+  if (!/\.(jpe?g|png|webp)(\?|$)/i.test(c.url)) return false
+  return true
+}
+
+/** Salience ranking of a candidate for the query (title word overlap + domain). */
+export function candidateMatchScore(c: PhotoCandidate, query: string): number {
+  let score = 0
+  const q = query.toLowerCase().split(/\s+/).filter(Boolean)
+  const title = (c.title ?? '').toLowerCase()
+  for (const w of q) if (title.includes(w)) score += 10
+  // Wallpaper sites = real photos but often desktop-abstract; fine, minor demote.
+  if (/wallpaper/i.test(c.source)) score -= 2
+  // Known-good photo hosts
+  if (/(wikipedia|wikimedia|unsplash|pexels|flickr|smugmug|500px|nationalgeographic|natgeo|nasa|gov|edu|press|news|magazine)/i.test(c.source)) {
+    score += 6
+  }
+  if (c.width >= 1920) score += 8
+  else if (c.width >= 1500) score += 4
+  return score
+}
+
+// ── Engine 1: Google Custom Search JSON API (official, direct Google) ────────
+
+async function fetchViaGoogleCse(
+  query: string,
+  ctx: FetchContext
+): Promise<PhotoCandidate[] | null> {
+  const key = ctx.cseKey?.trim()
+  const cx = ctx.cseCx?.trim()
+  if (!key || !cx) return null
+
+  const params = new URLSearchParams({
+    key,
+    cx,
+    q: query,
+    searchType: 'image',
+    imgSize: 'xxlarge', // ≥ 1200px long edge per Google's size buckets
+    imgar: 'wide', // landscape aspect
+    fileType: 'jpg',
+    num: '10',
+    safe: 'active'
+  })
+  const url = `https://www.googleapis.com/customsearch/v1?${params.toString()}`
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': BROWSER_UA },
+      signal: AbortSignal.timeout(20_000)
+    })
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } }
+      ctx.log?.(
+        `Google API key rejected (${res.status}: ${body.error?.message?.slice(0, 80) ?? 'unknown'}) — falling back to the browser/Bing engines.`
+      )
+      return null
+    }
+    const data = (await res.json()) as {
+      items?: {
+        link?: string
+        title?: string
+        image?: { width?: number; height?: number }
+        displayLink?: string
+      }[]
+    }
+    const out: PhotoCandidate[] = []
+    for (const it of data.items ?? []) {
+      if (!it.link) continue
+      out.push({
+        url: it.link,
+        title: it.title,
+        source: it.displayLink ?? domainOf(it.link),
+        width: it.image?.width ?? 0,
+        height: it.image?.height ?? 0,
+        engine: 'google-cse'
+      })
+    }
+    if (out.length === 0) {
+      ctx.log?.('Google API returned no image results for this query.')
+      return []
+    }
+    return out
+  } catch (err) {
+    ctx.log?.(
+      `Google API unreachable (${err instanceof Error ? err.message.slice(0, 80) : 'network error'}) — falling back.`
+    )
+    return null
+  }
+}
+
+// ── Engine 2: live Google in a real browser tab (agent-browser CLI) ──────────
+
+const AB_BIN = '/usr/local/bin/agent-browser'
+
+interface GoogleBrowserProbe {
+  checkedAt: number
+  usable: boolean
+  reason?: string
+}
+
+/** Google's /sorry block is IP-based and lasts a while — probe once per
+ *  10 minutes, cached on globalThis (HMR-safe). */
+const gProbe = globalThis as unknown as { __googleBrowserProbe?: GoogleBrowserProbe }
+const GOOGLE_PROBE_TTL_MS = 10 * 60 * 1000
+
+async function probeGoogleBrowser(ctx: FetchContext): Promise<GoogleBrowserProbe> {
+  const now = Date.now()
+  const cached = gProbe.__googleBrowserProbe
+  if (cached && now - cached.checkedAt < GOOGLE_PROBE_TTL_MS) return cached
+
+  let usable = false
+  let reason: string | undefined
+  try {
+    const { stdout } = await execFileAsync(
+      AB_BIN,
+      [
+        '--session',
+        'autotube-google',
+        'open',
+        'https://www.google.com/search?q=nature+landscape&udm=2&hl=en&gl=us',
+        '--timeout',
+        '25000'
+      ],
+      { timeout: 35_000, maxBuffer: 2 * 1024 * 1024 }
+    )
+    const out = String(stdout)
+    if (out.includes('/sorry/')) {
+      reason = 'Google is blocking this network with a CAPTCHA (/sorry page)'
+    } else if (out.includes('✓')) {
+      usable = true
+    } else {
+      reason = 'Google page did not load in the browser'
+    }
+  } catch (err) {
+    reason = `browser engine unavailable (${err instanceof Error ? err.message.slice(0, 60) : 'error'})`
+  }
+  const probe: GoogleBrowserProbe = { checkedAt: now, usable, reason }
+  gProbe.__googleBrowserProbe = probe
+  if (usable) ctx.log?.('Live Google browser engine ONLINE — fetching photos directly from google.com.')
+  else ctx.log?.(`Live Google browser engine unavailable — ${reason}.`)
+  return probe
+}
+
+/** Drive the real Google Images tab and harvest original image URLs.
+ *  Strategy: open the filtered results page, scroll to trigger lazy-load,
+ *  then click the top grid thumbnails one by one — after each click Google's
+ *  side panel shows the ORIGINAL image (loaded from the source site); the
+ *  page JS harvests the largest non-Google img src. */
+async function fetchViaGoogleBrowser(
+  query: string,
+  ctx: FetchContext
+): Promise<PhotoCandidate[] | null> {
+  const probe = await probeGoogleBrowser(ctx)
+  if (!probe.usable) return null
+
+  const session = 'autotube-google'
+  const q = encodeURIComponent(query)
+  const searchUrl = `https://www.google.com/search?q=${q}&udm=2&hl=en&gl=us&tbs=isz:lt,islt:2mp,iar:w`
+  try {
+    await execFileAsync(
+      AB_BIN,
+      ['--session', session, 'open', searchUrl, '--timeout', '25000'],
+      { timeout: 35_000, maxBuffer: 2 * 1024 * 1024 }
+    )
+    await sleep(1500)
+    // Lazy-load more results
+    await execFileAsync(
+      AB_BIN,
+      ['--session', session, 'scroll', 'down', '1200'],
+      { timeout: 15_000, maxBuffer: 1024 * 1024 }
+    )
+    await sleep(1200)
+    await execFileAsync(
+      AB_BIN,
+      ['--session', session, 'scroll', 'down', '1200'],
+      { timeout: 15_000, maxBuffer: 1024 * 1024 }
+    )
+    await sleep(1200)
+
+    // Click through the first grid thumbnails; harvest the side-panel image.
+    const harvested: PhotoCandidate[] = []
+    const seen = new Set<string>()
+    for (let i = 0; i < 8; i++) {
+      const clickRef = `#search img:nth-of-type(${i + 1})`
+      try {
+        await execFileAsync(
+          AB_BIN,
+          ['--session', session, 'click', clickRef],
+          { timeout: 10_000, maxBuffer: 1024 * 1024 }
+        )
+      } catch {
+        continue // not every nth-of-type exists / is clickable
+      }
+      await sleep(900)
+      // Largest non-Google image = the panel's original preview.
+      const js =
+        `(() => { const imgs = Array.from(document.images);` +
+        ` const good = imgs.filter(im => im.naturalWidth > 500 && /^https?:/.test(im.src) ` +
+        ` && !/google|gstatic|googleusercontent/.test(im.src));` +
+        ` good.sort((a,b) => (b.naturalWidth*b.naturalHeight)-(a.naturalWidth*a.naturalHeight));` +
+        ` const im = good[0]; return im ? JSON.stringify({src: im.src, w: im.naturalWidth, h: im.naturalHeight}) : ''; })()`
+      const { stdout } = await execFileAsync(
+        AB_BIN,
+        ['--session', session, 'eval', js],
+        { timeout: 12_000, maxBuffer: 2 * 1024 * 1024 }
+      )
+      const m = String(stdout).match(/\{[\s\S]*\}/)
+      if (!m) continue
+      try {
+        const d = JSON.parse(m[0]) as { src: string; w: number; h: number }
+        if (d.src && !seen.has(d.src)) {
+          seen.add(d.src)
+          harvested.push({
+            url: d.src,
+            source: domainOf(d.src),
+            width: d.w,
+            height: d.h,
+            engine: 'google-browser'
+          })
+        }
+      } catch {
+        /* skip unparsable */
+      }
+      if (harvested.length >= 6) break
+    }
+    if (harvested.length === 0) {
+      ctx.log?.('Google browser tab loaded but no original photo URLs could be harvested.')
+      return []
+    }
+    return harvested
+  } catch (err) {
+    ctx.log?.(
+      `Google browser fetch failed (${err instanceof Error ? err.message.slice(0, 80) : 'error'}) — falling back.`
+    )
+    return null
+  }
+}
+
+// ── Engine 3: Bing web-photo index (always reachable, no key, no quota) ──────
+
+/** Fetch real web-photo candidates from Bing's image index. The async JSON
+ *  endpoint returns the ORIGINAL image URL (murl) per tile; wide-aspect and
+ *  size filters are applied server-side. Dimensions are verified locally
+ *  after download. */
+async function fetchViaBing(
+  query: string,
+  targetWidth: number,
+  ctx: FetchContext
+): Promise<PhotoCandidate[]> {
+  const sizeFilter =
+    targetWidth >= 3840
+      ? 'filterui:imagesize-wallpaper' // large bucket for 4K targets
+      : 'filterui:imagesize-custom_1920_1080'
+  const q = encodeURIComponent(query)
+  const url =
+    `https://www.bing.com/images/async?q=${q}&first=1&count=35&mmasync=1` +
+    `&qft=+filterui:aspect-wide+${sizeFilter}`
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        'Accept-Language': 'en-US,en;q=0.9'
+      },
+      signal: AbortSignal.timeout(20_000)
+    })
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const html = await res.text()
+    const out: PhotoCandidate[] = []
+    // Each tile: <a class="iusc" ... m="{json}">
+    const re = /class="iusc"[^>]*m="([^"]+)"/g
+    let m: RegExpExecArray | null
+    while ((m = re.exec(html)) !== null) {
+      try {
+        const d = JSON.parse(
+          m[1]
+            .replace(/&quot;/g, '"')
+            .replace(/&#39;/g, "'")
+            .replace(/&amp;/g, '&')
+        ) as {
+          murl?: string
+          purl?: string
+          t?: string
+          desc?: string
+        }
+        if (!d.murl) continue
+        out.push({
+          url: d.murl,
+          title: d.t ?? d.desc,
+          source: domainOf(d.purl ?? d.murl),
+          width: 0, // not in the async payload — verified locally post-download
+          height: 0,
+          engine: 'bing'
+        })
+      } catch {
+        /* skip unparsable tile */
+      }
+    }
+    if (out.length === 0) {
+      ctx.log?.('The web-photo index returned no results for this query.')
+    }
+    return out
+  } catch (err) {
+    ctx.log?.(
+      `Web-photo index unreachable (${err instanceof Error ? err.message.slice(0, 60) : 'error'}).`
+    )
+    return []
+  }
+}
+
+// ── Politeness: don't hammer any engine from parallel workers ────────────────
+const gGate = globalThis as unknown as { __photoFetchChain?: Promise<void> }
+gGate.__photoFetchChain ??= Promise.resolve()
+
+/** Serialize engine requests (search engines rate-limit aggressive clients).
+ *  Each request still completes fast — the gate just spaces them ~250ms. */
+function queued<T>(fn: () => Promise<T>): Promise<T> {
+  const run = gGate.__photoFetchChain!.then(fn, fn)
+  gGate.__photoFetchChain = run.then(
+    () => undefined,
+    () => undefined
+  )
+  return run
+}
+
+// ── Public API ───────────────────────────────────────────────────────────────
+
+/** Fetch real-photo candidates for one query through the engine ladder:
+ *  Google API (if key) → live Google browser (if not blocked) → Bing index.
+ *  Google attempts ONCE per query per engine; falls through with honest notes. */
+export async function fetchRealPhotoCandidates(
+  query: string,
+  opts: { targetWidth?: number; ctx: FetchContext }
+): Promise<FetchResult> {
+  const targetWidth = opts.targetWidth ?? 1920
+  const ctx = opts.ctx
+
+  return queued(async () => {
+    // 1 — official Google Custom Search API (direct Google)
+    const cse = await fetchViaGoogleCse(query, ctx)
+    if (cse && cse.length > 0) {
+      return { candidates: cse, engine: 'google-cse' as const }
+    }
+
+    // 2 — live Google in the headless browser tab
+    const gBrowser = await fetchViaGoogleBrowser(query, ctx)
+    if (gBrowser && gBrowser.length > 0) {
+      return { candidates: gBrowser, engine: 'google-browser' as const }
+    }
+
+    // 3 — always-reachable web-photo index
+    await sleep(250) // politeness gap between engines
+    const bing = await fetchViaBing(query, targetWidth, ctx)
+    return {
+      candidates: bing,
+      engine: 'bing' as const,
+      note: 'Google API/browser unavailable for this query — real web photos from the Bing index (still zero Z.ai).'
+    }
+  })
+}
+
+/** Download one original photo (server-side, browser UA + referer). */
+export async function downloadPhoto(url: string): Promise<Buffer> {
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': BROWSER_UA,
+      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      Referer: `https://${domainOf(url)}/`
+    },
+    signal: AbortSignal.timeout(30_000)
+  })
+  if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}).`)
+  const buf = Buffer.from(await res.arrayBuffer())
+  if (buf.length < 30_000) throw new Error('The downloaded photo is too small to use.')
+  return buf
+}

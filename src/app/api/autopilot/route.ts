@@ -385,7 +385,7 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
       job,
       'prompts',
       isSearch
-        ? 'Writing Google search keywords (one real-photo query per chunk)…'
+        ? 'Building search keywords locally — instant, no AI calls…'
         : 'Flow Studio is designing the visual direction (Style DNA)…'
     )
     const visualDirection = isSearch ? undefined : buildVisualDirection(job.settings)
@@ -478,7 +478,7 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
             job,
             'prompts',
             isSearch
-              ? 'Preparing Google search keywords…'
+              ? 'Preparing search keywords (local extraction — no AI calls)…'
               : visualDirection
                 ? `Flow Studio is blending your visual direction (${visualDirection}) into the Style DNA…`
                 : 'Flow Studio is designing the visual style (Style DNA)…'
@@ -490,7 +490,7 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
             job,
             'prompts',
             isSearch
-              ? `Writing Google search keywords — batch ${Math.min(done + 1, total || 1)}/${total || '?'}`
+              ? 'Building search keywords locally (no AI calls, no rate-limit waits)…'
               : `Writing image prompts — batch ${Math.min(done + 1, total || 1)}/${total || '?'} (20 chunks per batch)`,
             total > 0 ? Math.round((done / total) * 100) : null
           )
@@ -505,14 +505,14 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
             finishStage(
               job,
               'prompts',
-              `${data.total} Google search keywords ready — the engine now fetches real matching photos (${size}).`
+              `${data.total} search keyword pairs ready — extracted locally in milliseconds (zero AI calls). The fetch engine now downloads real matching photos (${size}).`
             )
             beginStage(
               job,
               'images',
-              `Fetching real Google images — ${data.total} keywords, exact ${size}, no sign-in needed.`
+              `Fetching real photos — ${data.total} keywords, exact ${size}, zero Z.ai in this path.`
             )
-            job.live.images.currentLabel = `Keywords ready — fetching ${data.total} real photos from Google search (${size})`
+            job.live.images.currentLabel = `Keywords ready (local) — fetching ${data.total} real photos (${size})`
           } else {
             finishStage(
               job,
@@ -682,7 +682,14 @@ export async function POST(req: NextRequest) {
     transitions: raw.transitions !== false,
     titleCard: raw.titleCard !== false,
     highlights: raw.highlights !== false,
-    outro: raw.outro !== false
+    outro: raw.outro !== false,
+    // OPTIONAL direct-Google credentials for the search image source
+    // (official Google Custom Search JSON API). Never required — the
+    // engine ladder also has the live Google browser + web-photo index.
+    googleApiKey:
+      typeof raw.googleApiKey === 'string' ? raw.googleApiKey.trim().slice(0, 120) : undefined,
+    googleCx:
+      typeof raw.googleCx === 'string' ? raw.googleCx.trim().slice(0, 120) : undefined
   }
 
   // Custom style selected but left blank → honest early error (no guessing).

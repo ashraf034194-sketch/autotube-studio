@@ -44,7 +44,8 @@ import {
   Smartphone,
   QrCode,
   PenLine,
-  SkipForward
+  SkipForward,
+  Key
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -185,11 +186,11 @@ const IMAGE_SOURCE_OPTIONS: {
   {
     value: 'search',
     title: 'Fast Real Images · Google Search',
-    tagline: 'Real photos — no sign-in, fastest',
+    tagline: 'Real photos — no sign-in, no Z.ai, fastest',
     bullets: [
-      'Keywords instead of prompts (faster)',
-      'Exact 1920×1080 HD / 4K 3840×2160 · 16:9',
-      'No Google login, no generation — hands-off'
+      'Keywords built locally — instant, no AI calls',
+      'Direct web-photo search (Google-first ladder)',
+      'Exact 1920×1080 HD / 4K 3840×2160 · 16:9 · OCR-clean-check'
     ]
   }
 ]
@@ -224,8 +225,8 @@ const STAGE_ICONS: Record<string, typeof WandSparkles> = {
 const STAGE_TAGLINES: Record<string, string> = {
   rewrite: 'The script doctor rewrites your transcript into a fresh, original narration script.',
   voiceover: 'A neural voice narrates the rewritten script, split into perfectly timed segments.',
-  prompts: 'AI mode: Flow Prompt Studio writes one image prompt per chunk. Search mode: short Google keywords — one real-photo query per chunk.',
-  images: 'AI mode: the Flow Bridge drives the real Google Flow page. Search mode: the engine fetches real Google photos at the exact target size — no sign-in.',
+  prompts: 'AI mode: Flow Prompt Studio writes one image prompt per chunk. Search mode: keyword pairs extracted LOCALLY (instant, zero AI calls — abstract concepts are translated into concrete visual scenes).',
+  images: 'AI mode: the Flow Bridge drives the real Google Flow page. Search mode: the engine fetches real web photos via the Google-first ladder and verifies each one locally (OCR clean · sharp · exact size) — no Z.ai.',
   video: 'FFmpeg locks every clip to the narration\'s exact timing — word-by-word karaoke captions, Ken Burns motion, transitions, title/outro cards and music.'
 }
 
@@ -359,7 +360,7 @@ export default function Home() {
         if (snap?.settings.imageSource === 'search') {
           toast({
             title: 'Keywords ready — fetching real photos',
-            description: `${total} Google search keyword pairs are written (primary + semantic alternate) — the engine is downloading real matching photos (${snap.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'}) now. No sign-in was needed.`
+            description: `${total} keyword pairs were extracted LOCALLY (instant, zero AI calls). The engine is now downloading real matching photos (${snap.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'}) via the Google-first ladder — no sign-in, no Z.ai.`
           })
         } else {
           toast({
@@ -787,9 +788,55 @@ export default function Home() {
                     </div>
                     <p className="text-[11px] leading-relaxed text-zinc-600">
                       {settings.imageSource === 'search'
-                        ? 'Search mode: the agent writes short Google keywords (no prompts), then fetches REAL photos from Google — every image lands at the exact target size (1920×1080 Full HD or 3840×2160 4K, 16:9) and video assembly starts by itself. No Google sign-in needed.'
+                        ? 'Search mode: keywords are extracted locally in milliseconds (zero AI calls — never waits on AI capacity), then real photos are fetched via a Google-first engine ladder: official Google Images API (optional key below) → live Google browser tab → always-available web-photo index. Every photo passes a local OCR clean-check + sharpness gate, lands at the exact 1920×1080 / 3840×2160 16:9 size, and assembly starts by itself. ZERO Z.ai anywhere in this path.'
                         : 'Flow mode: the agent writes full image prompts and the Flow Bridge generates them inside the real Google Flow with your own logged-in account (one-time Google sign-in).'}
                     </p>
+
+                    {/* Optional direct-Google API credentials (search mode only) */}
+                    {settings.imageSource === 'search' && (
+                      <details className="group rounded-lg border border-zinc-800 bg-zinc-950/50">
+                        <summary className="cursor-pointer list-none px-3 py-2 text-[11px] font-medium text-zinc-400 transition-colors hover:text-zinc-200">
+                          <span className="inline-flex items-center gap-1.5">
+                            <Key className="h-3 w-3 text-zinc-500" aria-hidden="true" />
+                            Direct Google Images API — optional (already works without it)
+                            <ChevronDown className="h-3 w-3 text-zinc-600 transition-transform group-open:rotate-180" aria-hidden="true" />
+                          </span>
+                        </summary>
+                        <div className="space-y-2 border-t border-zinc-800/70 p-3">
+                          <p className="text-[10px] leading-relaxed text-zinc-500">
+                            Paste a Google Custom Search JSON API key + engine id (cx) to fetch photos
+                            straight from Google&rsquo;s official Images API. Optional — without it the
+                            engine ladder still runs (live Google browser → web-photo index).
+                          </p>
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            <div className="space-y-1">
+                              <Label htmlFor="googleApiKey" className="text-[10px] text-zinc-500">API key</Label>
+                              <Input
+                                id="googleApiKey"
+                                type="password"
+                                autoComplete="off"
+                                value={settings.googleApiKey ?? ''}
+                                onChange={(e) => update('googleApiKey', e.target.value)}
+                                placeholder="AIza…"
+                                className="h-8 border-zinc-800 bg-zinc-950/70 text-[11px]"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <Label htmlFor="googleCx" className="text-[10px] text-zinc-500">Engine id (cx)</Label>
+                              <Input
+                                id="googleCx"
+                                type="text"
+                                autoComplete="off"
+                                value={settings.googleCx ?? ''}
+                                onChange={(e) => update('googleCx', e.target.value)}
+                                placeholder="a1b2c3d4e5f6g7h8i9"
+                                className="h-8 border-zinc-800 bg-zinc-950/70 text-[11px]"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      </details>
+                    )}
                   </fieldset>
 
                   {/* Narration */}
@@ -1124,9 +1171,10 @@ export default function Home() {
                     )}
                   </div>
                   <CardDescription>
-                    Every stage runs by itself. Search mode: the Google Images engine fetches real
-                    photos with no sign-in. Flow mode: the Flow Bridge automates the Google Flow
-                    image stage while it stays connected — manual handoff is the fallback.
+                    Every stage runs by itself. Search mode: keywords are built locally (zero AI
+                    calls) and the engine fetches real photos via the Google-first ladder — no
+                    sign-in, no Z.ai. Flow mode: the Flow Bridge automates the Google Flow image
+                    stage while it stays connected — manual handoff is the fallback.
                   </CardDescription>
                 </CardHeader>
                 <CardContent>
@@ -1620,13 +1668,16 @@ function SearchReadyCard() {
           >
             <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             <p>
-              <span className="font-semibold">Nothing to connect.</span> The agent writes short
-              Google search keywords (instead of image prompts), then a server-side engine fetches{' '}
-              <span className="font-semibold">real photos that match your script</span> — every image
-              is downloaded and normalized to the{' '}
+              <span className="font-semibold">Nothing to connect, nothing rate-limited.</span> Keyword
+              pairs are extracted <span className="font-semibold">locally</span> (instant — zero AI
+              calls, so this stage can never wait on AI capacity), then the fetch engine downloads{' '}
+              <span className="font-semibold">real photos that match your script</span> via a
+              Google-first ladder (official Google Images API if you add a key → live Google browser
+              tab → always-available web-photo index). Every photo is verified locally (OCR
+              clean-check · sharpness) and normalized to the{' '}
               <span className="font-semibold">exact size</span> (1920×1080 Full HD, or 3840×2160 4K
               if you pick 4K — always 16:9). Video assembly starts by itself when the last photo
-              lands.
+              lands. <span className="font-semibold">Zero Z.ai anywhere in this path.</span>
             </p>
           </div>
           <p className="text-[11px] leading-relaxed text-zinc-500">
@@ -2862,7 +2913,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
           </span>
         </div>
         <span className="text-[10px] font-medium tabular-nums text-zinc-500">
-          exact {size} · 16:9 · VLM-verified clean · matched · sharp · AI-guaranteed no-empty-slot
+          exact {size} · 16:9 · locally verified: OCR-clean · sharp · real photos only
         </span>
       </div>
 
@@ -2887,7 +2938,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
             className="h-8 bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
             onClick={() => void startEngine()}
             disabled={busy || autoStatus === 'completed'}
-            title="Search Google for every pending keyword, download the best real photo, VLM-check it (clean / matches the narration / sharp) and resume assembly automatically. Any slot without a usable real photo is AI-generated as a guaranteed fallback — nothing is ever left missing."
+            title="Search every pending keyword through the Google-first ladder (official Google Images API if a key is set → live Google browser → web-photo index), download the best real photo, verify it locally (OCR clean-check / sharpness / exact dimensions) and resume assembly automatically. No Z.ai, no AI quota — this engine can never get stuck waiting for AI capacity."
           >
             {busy ? (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
