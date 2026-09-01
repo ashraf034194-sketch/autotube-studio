@@ -258,8 +258,58 @@ export async function POST(req: NextRequest) {
           c.endMs > c.startMs
       )
     : []
+  // ── WORD-SYNC MERGE (2026-10 fix) ──
+  // Previously the exact chunk timings were DISCARDED whenever imageCount was
+  // smaller than the chunk count (a single missing image collapsed the whole
+  // triple-lock back to equal pacing + char-split captions → the exact drift
+  // the user reported). Now the chunks are MERGED into exactly `imageCount`
+  // groups: consecutive chunks collapse into one image window, keeping the
+  // REAL audio startMs/endMs and the per-word timings — so image N, caption N
+  // and the narration stay locked at ANY image count.
+  const mergeChunkTimings = (
+    chunks: NonNullable<PostBody['chunks']>,
+    groups: number
+  ): NonNullable<PostBody['chunks']> => {
+    if (groups <= 0) return []
+    const n = chunks.length
+    if (n === 0) return []
+    if (n <= groups) return chunks
+    // Base group size + spread the remainder over the first groups — keeps
+    // groups balanced (±1 chunk) instead of one huge tail group.
+    const out: NonNullable<PostBody['chunks']> = []
+    let cursor = 0
+    for (let g = 0; g < groups; g++) {
+      const take = Math.floor(n / groups) + (g < n % groups ? 1 : 0)
+      if (take <= 0 || cursor >= n) break
+      const slice = chunks.slice(cursor, cursor + take)
+      cursor += take
+      const words = slice.flatMap((c) => c.words ?? [])
+      out.push({
+        text: slice.map((c) => c.text).join(' '),
+        startMs: slice[0].startMs,
+        endMs: slice[slice.length - 1].endMs,
+        words: words.length > 0 ? words : undefined
+      })
+    }
+    // Any leftover chunks (rounding) are folded into the last group.
+    if (cursor < n) {
+      const leftover = chunks.slice(cursor)
+      const last = out[out.length - 1]
+      if (last) {
+        last.text = `${last.text} ${leftover.map((c) => c.text).join(' ')}`.trim()
+        last.endMs = leftover[leftover.length - 1].endMs
+        const lw = leftover.flatMap((c) => c.words ?? [])
+        if (lw.length > 0) last.words = [...(last.words ?? []), ...lw]
+      }
+    }
+    return out
+  }
   const chunkTimings =
-    validChunks.length >= (body.imageCount as number) ? validChunks.slice(0, body.imageCount as number) : undefined
+    validChunks.length >= (body.imageCount as number)
+      ? validChunks.slice(0, body.imageCount as number)
+      : validChunks.length > 0
+        ? mergeChunkTimings(validChunks, body.imageCount as number)
+        : undefined
   let segments: string[] = []
   if (chunkTimings) {
     // EXACT mode — segments are the literal narration chunks (image N ↔ chunk N).

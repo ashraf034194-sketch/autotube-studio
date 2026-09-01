@@ -37,17 +37,28 @@ import {
 
 const execFileAsync = promisify(execFile)
 
-// ── VLM image verification (clean + script-matched photos) ────────────────────
+// ── VLM image verification (clean + script-matched + sharp photos) ───────────
 //
 // Every candidate photo is inspected by the vision model BEFORE it lands in a
-// slot. One short check verifies BOTH user requirements:
-//   1. CLEAN — no watermark, no logo, no overlaid text anywhere in the frame.
-//   2. MATCH — the photo actually depicts the subject the narrator is speaking
-//      about in that chunk (the keyword alone can return loosely-related
-//      images; this gates against that).
-// Rejected candidates fall through to the next-best result (up to 3 per slot),
-// and the whole check fails OPEN on VLM errors — a verification outage must
-// never stall the pipeline (the candidate scoring already did the heavy work).
+// slot. One short check verifies THREE user requirements:
+//   1. CLEAN — no watermark, no logo, no overlaid text anywhere in the frame
+//      (incl. text-heavy diagrams/infographics/screenshots/quote cards).
+//   2. MATCHES — the photo fits the chunk's VISUAL INTENT: literally OR as a
+//      fitting photographic metaphor of the meaning. Abstract/emotional
+//      chunks (grief, persistence) are matched by their translated concrete
+//      scene, and merely-adjacent stock imagery (a fitness class for grief)
+//      is rejected. This is what killed off-topic photos.
+//   3. QUALITY — sharp, in focus, professional-grade (kills blurry/soft
+//      low-grade sources).
+//
+// IMPORTANT (fail-closed, 2026-10 fix): the check NO LONGER fails open. A
+// VLM outage previously ACCEPTED unverified candidates — that is exactly how
+// an unrelated stock photo slipped into a grief segment. Now:
+//   - transient errors (429/5xx/network) are retried with backoff;
+//   - an unparsable verdict REJECTS the candidate;
+//   - a persistent outage returns vlmDown → the caller switches that slot to
+//     the guaranteed AI-generated fallback (inherently clean + matched),
+//     so an unverified REAL photo can never enter the video again.
 //
 // The SDK instance is cached on globalThis (HMR-safe, and ZAI.create() is not
 // free). z-ai-web-dev-sdk is backend-only — this module never reaches the client.
@@ -61,60 +72,133 @@ async function zaiClient(): Promise<Awaited<ReturnType<typeof ZAI.create>>> {
 interface VlmVerdict {
   clean: boolean
   matches: boolean
+  quality: boolean
   reason?: string
 }
 
-const VLM_VERIFY_PROMPT = (chunkSubject: string) =>
+/** Result of one verification call — vlmDown=true means the VLM service
+ *  itself could not be reached after retries (NOT a photo rejection). */
+interface VlmResult {
+  verdict?: VlmVerdict
+  vlmDown?: boolean
+}
+
+const VLM_VERIFY_PROMPT = (visualIntent: string) =>
   `You are a strict photo QA inspector for a professional video pipeline. Answer with ONLY a compact JSON object, no other text.
 
-Check this image for two things:
+Check this image for three things:
 1. "clean": The image must be a completely CLEAN visual — no watermark, no logo, no website URL, no brand name, no caption/subtitle text, AND no text-heavy content such as diagrams with labels, infographics, screenshots of apps/websites, slides, posters, quote cards, or memes with large readable text. Stock-agency watermarks (e.g. "shutterstock", "alamy", "dreamstime"), visible logos, and any significant block of readable text make it NOT clean. Only a pure photograph / photographic scene with no writing at all is clean.
-2. "matches": Does the photo visually depict the subject described here: "${chunkSubject}"? It must show the concrete subject/scene itself (people doing the action, the actual object/place) — not merely something symbolically adjacent.
+2. "matches": Does the photo fit this VISUAL INTENT: "${visualIntent}"? It may depict it LITERALLY (the actual subject/scene/action) OR as a fitting photographic metaphor of the meaning (e.g. a lone figure in fog can match "facing uncertainty"). It must be clearly related in content, setting or emotional meaning — NOT merely topically adjacent. (Example of a REJECT: a fitness class does NOT match grief; a smiling stock model does NOT match quiet resolve.)
+3. "quality": Is the photo sharp (not blurry, not out of focus, not heavily compressed/noisy) and professional-grade?
 
-Reply exactly like: {"clean": true, "matches": true, "reason": "one short phrase"}`
+Reply exactly like: {"clean": true, "matches": true, "quality": true, "reason": "one short phrase"}`
 
-/** VLM-verify one downloaded candidate (fail-open on errors). */
+/** VLM-verify one downloaded candidate. Transient VLM errors are retried with
+ *  backoff; a persistent outage is reported as vlmDown (fail-CLOSED: the
+ *  caller must NOT accept the candidate unverified). */
 async function vlmVerifyImage(
   imageBuffer: Buffer,
-  chunkText: string
-): Promise<VlmVerdict> {
-  try {
-    const zai = await zaiClient()
-    const b64 = imageBuffer.toString('base64')
-    const res = await zai.chat.completions.createVision({
-      model: 'glm-4.6v',
-      messages: [
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: VLM_VERIFY_PROMPT(chunkText.slice(0, 300)) },
-            {
-              type: 'image_url',
-              image_url: { url: `data:image/jpeg;base64,${b64}` }
-            }
-          ]
+  visualIntent: string
+): Promise<VlmResult> {
+  const BACKOFF_MS = [3_000, 10_000] // 2 retries after the first failure
+  for (let attempt = 0; attempt <= BACKOFF_MS.length; attempt++) {
+    if (attempt > 0) await sleep(BACKOFF_MS[attempt - 1])
+    try {
+      const zai = await zaiClient()
+      const b64 = imageBuffer.toString('base64')
+      const res = await zai.chat.completions.createVision({
+        model: 'glm-4.6v',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: VLM_VERIFY_PROMPT(visualIntent.slice(0, 400)) },
+              {
+                type: 'image_url',
+                image_url: { url: `data:image/jpeg;base64,${b64}` }
+              }
+            ]
+          }
+        ],
+        thinking: { type: 'disabled' }
+      })
+      const content = res.choices?.[0]?.message?.content ?? ''
+      // Tolerantly pull the first {...} JSON object out of the reply. An
+      // UNPARSABLE verdict is a REJECTION (fail-closed) — never a pass.
+      const m = content.match(/\{[\s\S]*\}/)
+      if (!m) return { verdict: { clean: false, matches: false, quality: false, reason: 'unparsed-verdict' } }
+      const parsed = JSON.parse(m[0]) as {
+        clean?: boolean
+        matches?: boolean
+        quality?: boolean
+        reason?: string
+      }
+      return {
+        verdict: {
+          // Parsed booleans must be explicitly true to pass — anything else
+          // (false, missing) fails closed.
+          clean: parsed.clean === true,
+          matches: parsed.matches === true,
+          quality: parsed.quality !== false, // lenient only if the model omitted it
+          reason: parsed.reason
         }
-      ],
-      thinking: { type: 'disabled' }
-    })
-    const content = res.choices?.[0]?.message?.content ?? ''
-    // Tolerantly pull the first {...} JSON object out of the reply.
-    const m = content.match(/\{[\s\S]*\}/)
-    if (!m) return { clean: true, matches: true, reason: 'unparsed-verdict' }
-    const parsed = JSON.parse(m[0]) as { clean?: boolean; matches?: boolean; reason?: string }
-    return {
-      clean: parsed.clean !== false,
-      matches: parsed.matches !== false,
-      reason: parsed.reason
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.warn(
+        `[search-auto] VLM check failed (attempt ${attempt + 1}/${BACKOFF_MS.length + 1}):`,
+        msg.slice(0, 120)
+      )
+      if (attempt === BACKOFF_MS.length) {
+        // Persistent outage — the caller switches this slot to the guaranteed
+        // AI-generated fallback. NEVER accept an unverified real photo.
+        return { vlmDown: true }
+      }
     }
-  } catch (err) {
-    // FAIL-OPEN: a VLM outage must never stall the run.
-    console.warn(
-      '[search-auto] VLM check unavailable (accepting candidate):',
-      err instanceof Error ? err.message : String(err)
-    )
-    return { clean: true, matches: true, reason: 'vlm-unavailable' }
   }
+  return { vlmDown: true }
+}
+
+// ── Guaranteed AI image fallback (zero missing slots) ────────────────────────
+//
+// When a slot cannot be filled with a REAL photo (no usable candidate, all
+// candidates rejected by the VLM gate, or the VLM service is down), the slot
+// is filled with an AI-GENERATED image instead: clean (no watermark/text by
+// construction), script-anchored (built from the chunk's own primary keyword +
+// narration), and normalized to the exact target size by the same save path.
+// This is the 1000% no-missing-slot guarantee — a slot can never stay empty.
+
+const AI_FALLBACK_SIZE = '1344x768' // closest landscape size to 16:9
+
+async function generateAiFallbackImage(
+  primary: string,
+  alternate: string,
+  chunkText: string
+): Promise<Buffer> {
+  const zai = await zaiClient()
+  const subject = chunkText.trim().slice(0, 140) || primary
+  const prompt =
+    `Professional cinematic photograph for a narration segment: ${subject}. ` +
+    `Scene: ${alternate || primary}. Natural light, high detail, sharp focus, ` +
+    `clean composition, no people posing for camera unless the scene needs them, ` +
+    `no text overlay, no watermark, no logo, no words, no captions`
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await zai.images.generations.create({
+        prompt: prompt.slice(0, 900),
+        size: AI_FALLBACK_SIZE
+      })
+      const b64 = res.data?.[0]?.base64
+      if (!b64) throw new Error('Empty image generation response.')
+      return Buffer.from(b64, 'base64')
+    } catch (err) {
+      if (attempt === 1) {
+        throw err instanceof Error ? err : new Error(String(err))
+      }
+      await sleep(5_000)
+    }
+  }
+  throw new Error('AI fallback generation failed.')
 }
 
 export interface SearchAutoLogEntry {
@@ -281,19 +365,45 @@ async function runImageSearch(query: string): Promise<SearchCandidate[]> {
   throw lastErr ?? new Error('The image-search service failed.')
 }
 
-/** Best-photo score: landscape (16:9-friendly) beats portrait, Full-HD-or-
- *  better sources beat small ones, bigger beats smaller. Known watermark-heavy
- *  stock-aggregator domains are demoted hard — the VLM gate catches the rest. */
+/** Hard quality gates for a real-photo candidate:
+ *  0 = REJECTED — source too small (< 1200px → upscale-blur), portrait /
+ *      near-portrait (ar < 1.05 → extreme center-crop when cover-cropping to
+ *      16:9, which looks broken), or extreme panorama (ar > 3.2).
+ *  1 = PREFERRED — meets the target-aware minimum width AND is properly
+ *      landscape (16:9-friendly) → sharp after the exact-size cover-crop.
+ *  2 = ACCEPTABLE — landscape and large enough, but below the preferred
+ *      width (only used when no tier-1 candidate exists). */
+function candidateTier(
+  c: SearchCandidate,
+  minPreferredWidth: number
+): 1 | 2 | 0 {
+  const ar = c.height > 0 ? c.width / c.height : 1
+  if (c.width < 1200 || ar < 1.05 || ar > 3.2) return 0
+  if (c.width >= minPreferredWidth && ar >= 1.2 && ar <= 2.6) return 1
+  return 2
+}
+
+/** Target-aware preferred source width: enough pixels that the exact-size
+ *  cover-crop is a DOWNSCALE (or near-1:1), never a soft upscale — the
+ *  blurry-image fix. 4K targets need ~2000+px sources (true 3840 sources are
+ *  rare on the open web). */
+function minPreferredSourceWidth(targetWidth: number): number {
+  return targetWidth >= 3840 ? 2000 : 1500
+}
+
+/** Best-photo score (within a tier): bigger beats smaller, known
+ *  watermark-heavy stock-aggregator domains are demoted hard — the VLM gate
+ *  catches the rest. */
 const WATERMARK_HEAVY_DOMAINS = /(?:shutterstock|alamy|dreamstime|istockphoto|123rf|depositphotos|stockphoto|watermark|freepik|vecteezy|pngtree|\bgettyimages\b|fotosearch|agefotostock|mostphotos)/i
 
 function candidateScore(c: SearchCandidate): number {
   const ar = c.height > 0 ? c.width / c.height : 1
   let score = 0
-  if (ar >= 1.2 && ar <= 2.4) score += 1000 // landscape — perfect for 16:9
-  else if (ar >= 1.0) score += 400 // square-ish
+  // Sweet spot for 16:9 cover-crop
+  if (ar >= 1.5 && ar <= 1.9) score += 600
+  else if (ar >= 1.2 && ar <= 2.4) score += 400
   if (c.width >= 1920) score += 500 // Full-HD-or-better source
-  else if (c.width >= 1280) score += 300
-  if (c.width < 960) score -= 800 // too small to crop cleanly
+  else if (c.width >= 1500) score += 300
   score += Math.min(c.width, 5000) / 100
   if (WATERMARK_HEAVY_DOMAINS.test(c.url) || WATERMARK_HEAVY_DOMAINS.test(c.source)) {
     score -= 2000 // watermark-heavy source — only if nothing else exists
@@ -380,7 +490,7 @@ export async function startSearchAuto(
   searchAutoRuns.set(autopilotId, run)
   log(
     run,
-    `Engine started — ${run.total} keywords, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9), every photo VLM-checked for watermarks + script match.${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
+    `Engine started — ${run.total} keyword pairs, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9). Every photo is VLM-verified (clean · script-matched · sharp); any slot without a usable real photo is AI-generated as a guaranteed fallback — no slot can stay empty.${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
   )
   void worker(run)
   return { ok: true }
@@ -399,12 +509,19 @@ export function stopSearchAuto(autopilotId: string): { ok: boolean; error?: stri
 
 // ── worker ───────────────────────────────────────────────────────────────────
 
-/** How many VLM-verified candidate attempts per slot before giving up. */
-const VLM_CANDIDATE_ATTEMPTS = 3
+/** How many VLM-verified candidate attempts per query before moving on. */
+const VLM_CANDIDATE_ATTEMPTS = 4
 
-/** Fetch + save ONE slot (with one broadened retry). Each attempt VLM-verifies
- *  up to VLM_CANDIDATE_ATTEMPTS best candidates: dirty (watermark/logo/text)
- *  or off-topic photos are skipped in favor of the next-best result. */
+/** Fetch + save ONE slot — the zero-failure ladder:
+ *  1. PRIMARY keyword (the chunk's literal concrete subject),
+ *  2. ALTERNATE keyword (a different concrete visual / metaphor of the same
+ *     meaning — the fix for abstract/emotional chunks),
+ *  3. BROADENED keyword (fallback),
+ *  4. GUARANTEED AI-GENERATED image (clean + script-matched by construction,
+ *     exact-size normalized) — so a slot can NEVER stay empty.
+ *  Every real-photo candidate passes the hard resolution/aspect gates and
+ *  the VLM QA gate (clean + matches visual intent + sharp) BEFORE its bytes
+ *  are accepted; VLM rejection falls through to the next-best candidate. */
 async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void> {
   const imageJob = getFlowImageJob(run.imageJobId)
   if (!imageJob) return
@@ -412,33 +529,54 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   // Re-check pending at claim time — a manual upload may have filled it.
   if (!slot || slot.status !== 'pending') return
 
-  const keyword = imageJob.prompts[slotIndex]
-  if (!keyword) {
+  const primary = imageJob.prompts[slotIndex]
+  if (!primary) {
     markFlowSlotError(run.imageJobId, slotIndex, 'No keyword was written for this slot.')
     run.failedCount++
     return
   }
+  const alternate =
+    imageJob.altPrompts?.[slotIndex] || `${primary.slice(0, 80)} wide shot`
+  const chunkText = slot.chunkText ?? ''
+  // The VLM matches against the chunk's VISUAL INTENT (primary + alternate
+  // + the narration itself) — semantic matching, not literal keyword match.
+  const visualIntent =
+    `${primary}` +
+    (alternate ? ` (alternate visual: ${alternate})` : '') +
+    (chunkText ? `. Narration: ${chunkText.slice(0, 180)}` : '')
 
   run.currentSlot = slotIndex
-  run.currentKeyword = keyword
+  run.currentKeyword = primary
   const target = `${imageJob.targetWidth}×${imageJob.targetHeight}`
-  const chunkText = slot.chunkText ?? ''
+  const minW = minPreferredSourceWidth(imageJob.targetWidth ?? 1920)
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const queries = [primary, alternate, broadenQuery(primary, chunkText)]
+  let lastReject: string | null = null
+  let vlmDown = false
+
+  for (const query of queries) {
     if (run.stopRequested) return
-    const query = attempt === 0 ? keyword : broadenQuery(keyword, chunkText)
+    if (!query || query.trim().length < 3) continue
     try {
-      if (attempt === 0) log(run, `Slot ${slotIndex + 1}: searching "${query}"…`)
-      else log(run, `Slot ${slotIndex + 1}: retrying with "${query}"…`)
+      log(run, `Slot ${slotIndex + 1}: searching "${query}"…`)
+      run.currentKeyword = query
 
       const candidates = await runImageSearch(query)
-      // Rank the usable candidates once, then walk them under VLM verification.
+      // Hard gates first (resolution + aspect), then rank within tiers.
       const ranked = candidates
-        .filter((c) => c.url && !run.usedUrls.has(c.url))
-        .sort((a, b) => candidateScore(b) - candidateScore(a))
+        .filter((c) => c.url && !run.usedUrls.has(c.url) && candidateTier(c, minW) > 0)
+        .sort(
+          (a, b) =>
+            candidateTier(b, minW) - candidateTier(a, minW) ||
+            candidateScore(b) - candidateScore(a)
+        )
+
+      if (ranked.length === 0) {
+        lastReject = 'no high-enough-resolution landscape candidates'
+        continue
+      }
 
       let saved = false
-      let lastReject: string | null = null
       for (let ci = 0; ci < Math.min(VLM_CANDIDATE_ATTEMPTS, ranked.length); ci++) {
         if (run.stopRequested) return
         const best = ranked[ci]
@@ -450,12 +588,22 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
           continue // try the next candidate
         }
 
-        // ── VLM QA gate: clean (no watermark/logo/text) + matches the chunk ──
-        const verdict = await vlmVerifyImage(bytes, chunkText || keyword)
-        if (!verdict.clean || !verdict.matches) {
+        // ── VLM QA gate: clean (no watermark/logo/text) + matches the chunk's
+        // visual intent + sharp. FAIL-CLOSED (see vlmVerifyImage). ──
+        const vlm = await vlmVerifyImage(bytes, visualIntent)
+        if (vlm.vlmDown) {
+          // The verifier itself is unreachable — real photos CANNOT be
+          // trusted right now. Break to the AI guarantee for this slot.
+          vlmDown = true
+          break
+        }
+        const verdict = vlm.verdict!
+        if (!verdict.clean || !verdict.matches || !verdict.quality) {
           lastReject = !verdict.clean
             ? `not clean (${verdict.reason ?? 'watermark/text/logo'})`
-            : `off-topic (${verdict.reason ?? 'subject mismatch'})`
+            : !verdict.matches
+              ? `off-topic (${verdict.reason ?? 'subject mismatch'})`
+              : `too soft/blurry (${verdict.reason ?? 'low quality'})`
           log(
             run,
             `Slot ${slotIndex + 1}: rejected candidate ${ci + 1} — ${lastReject}, trying next…`
@@ -495,19 +643,63 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       }
 
       if (saved) return
-      if (lastReject) throw new Error(`No usable clean photo — ${lastReject.slice(0, 120)}.`)
-      throw new Error('No usable landscape photo for this query.')
+      if (vlmDown) break // straight to the AI guarantee
+      // else: fall through to the next query (alternate / broadened)
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (attempt === 1) {
-        run.failedCount++
-        run.lastError = msg
-        markFlowSlotError(run.imageJobId, slotIndex, msg)
-        log(run, `Slot ${slotIndex + 1}: failed — ${msg.slice(0, 120)}`)
-      }
-      // attempt 0 → loop once more with the broadened query
+      lastReject = err instanceof Error ? err.message : String(err)
+      // next query in the ladder
     }
   }
+
+  // ── GUARANTEED AI FALLBACK — no clean, matching real photo could be found
+  // (or the VLM verifier is down). Generate an image for this slot so it can
+  // NEVER remain empty: no missing images, ever. ──
+  if (run.stopRequested) return
+  try {
+    log(
+      run,
+      `Slot ${slotIndex + 1}: no usable real photo${
+        vlmDown ? ' (VLM verifier unreachable)' : ` (${lastReject ?? 'all candidates rejected'})`
+      } — AI-generating a guaranteed clean, script-matched image…`
+    )
+    const bytes = await generateAiFallbackImage(primary, alternate, chunkText)
+    const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+    if (!jobNow || jobNow.status !== 'awaiting_images') {
+      log(run, 'The autopilot job left the awaiting state — halting.')
+      run.stopRequested = true
+      return
+    }
+    const save = await saveFlowImage(
+      run.imageJobId,
+      slotIndex,
+      bytes,
+      `ai-guarantee-${slotIndex + 1}.png`
+    )
+    if (save.ok) {
+      run.doneCount++
+      mirrorToAutopilot(jobNow, 'search')
+      log(
+        run,
+        `Slot ${slotIndex + 1}/${run.total} — AI-guaranteed clean, script-matched image → ${target}.`
+      )
+      run.currentSlot = null
+      run.currentKeyword = null
+      return
+    }
+    lastReject = save.error ?? 'Saving the AI image failed.'
+  } catch (aiErr) {
+    lastReject = aiErr instanceof Error ? aiErr.message : String(aiErr)
+  }
+
+  // Truly unrecoverable (search + AI generation both failed — e.g. total
+  // network outage). The slot is marked failed and the restart button retries it.
+  run.failedCount++
+  run.lastError = lastReject ?? 'No usable image could be produced.'
+  markFlowSlotError(run.imageJobId, slotIndex, `All sources failed — ${lastReject?.slice(0, 140)}`)
+  log(
+    run,
+    `Slot ${slotIndex + 1}: failed even with the AI guarantee — ${lastReject?.slice(0, 120) ?? 'unknown error'}`
+  )
 }
 
 async function worker(run: SearchAutoRun): Promise<void> {

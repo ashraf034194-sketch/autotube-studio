@@ -48,9 +48,16 @@ interface ImageJob {
   waiting: number
   failed: number
   slots: ImageSlot[]
-  /** 'flow' mode: full image prompts. 'search' mode: short search KEYWORDS
-   *  (the Google-search fetch engine queries these against the web). */
+  /** Search mode: short search KEYWORDS (the Google-search fetch engine
+   *  queries these against the web). PRIMARY queries — one per chunk. */
   prompts: string[]
+  /** Search mode: ALTERNATE (semantic-metaphor) queries — one per chunk.
+   *  Used automatically when the primary query finds nothing usable, and as
+   *  the AI-fallback generation prompt. Abstract/emotional chunks get a
+   *  concrete visual METAPHOR here (grief → “person alone by a rain window”)
+   *  instead of the literal abstract word (which drags in unrelated stock
+   *  photos like fitness imagery — the root cause of off-topic images). */
+  altPrompts?: string[]
   /** Visual style preamble prepended to every prompt — keeps the whole batch
    *  looking like one movie instead of unrelated frames. (Flow mode only.) */
   styleDna?: string
@@ -320,22 +327,24 @@ async function generatePromptBatches(
 // service (real web photos, OSS-rehosted URLs) and downloads + normalizes each
 // match to the exact target size. Keywords are tiny → LLM calls are very fast.
 
-const KEYWORD_BATCH_SYSTEM = `You are a video photo-researcher preparing REAL-PHOTO searches. I will give you N sequential script chunks. For EACH chunk, write ONE short Google image-search query (3-7 words) that will find a REAL PHOTOGRAPH matching the LITERAL subject of that specific chunk.
+const KEYWORD_BATCH_SYSTEM = `You are a video photo-researcher preparing REAL-PHOTO searches. I will give you N sequential script chunks. For EACH chunk, write TWO short Google image-search queries (3-7 words each) on ONE line, separated by " ~~ " (primary ~~ alternate).
 
 CRITICAL RULES (in priority order):
-1. LITERAL SUBJECT — capture the concrete subject + setting of the chunk. If the chunk says "do five pushups", the query is "person doing pushups on floor". If it says "she opened the door", the query is "woman opening a wooden door".
-2. CONCRETE nouns and verbs ONLY — no abstract words ("motivation", "success", "growth", "journey", "discipline" are FORBIDDEN).
-3. NO AI-prompt words — never "photorealistic", "cinematic", "16:9", "no watermark", "style", "lighting". These are search queries for real photos, not image-generation prompts.
-4. Photo helper words are allowed at the END: "photo", "aerial view", "close up".
-5. SHORT — 3 to 7 words per query. Landscapes/wide shots preferred by default.
+1. CONCRETE PHOTOGRAPHABLE VISUALS ONLY — every query must name things a CAMERA can photograph: people, actions, objects, places, weather, light, settings. If the chunk is ABSTRACT or EMOTIONAL (grief, persistence, quiet resolve, hope, doubt, fear), you MUST translate the MEANING into a concrete photographic scene that evokes it — e.g. grief → "person alone dim room rain window", persistence → "climber ascending steep rock face", quiet resolve → "close up focused face dawn light". NEVER put the abstract word itself in a query — searching "grief" or "persistence" returns unrelated stock photos (fitness, ads, posters).
+2. PRIMARY query — the literal concrete subject/scene of the chunk (what the narrator literally describes). If the chunk is abstract, the primary IS its best visual translation.
+3. ALTERNATE query — a DIFFERENT but still concrete visual on the same meaning: another scene, setting, or photographic metaphor that fits the chunk's emotion or topic. It is used automatically when the primary finds nothing usable, so it must look DIFFERENT (not a rewording).
+4. NO abstract words in any query ("motivation", "success", "growth", "journey", "discipline", "grief", "persistence", "resilience", "mindset" are FORBIDDEN as search words).
+5. NO AI-prompt words — never "photorealistic", "cinematic", "16:9", "no watermark", "style", "lighting", "4k". These are search queries for real photos.
+6. Photo helper words are allowed at the END: "photo", "aerial view", "close up".
+7. SHORT — 3 to 7 words per query. Landscapes/wide shots preferred by default.
 
 OUTPUT FORMAT:
-- Plain text only. One query per line. NO numbering, NO preamble, NO markdown.
-- Output EXACTLY N lines (one per chunk, in input order).
+- Plain text only. One line per chunk: primary ~~ alternate. NO numbering, NO preamble, NO markdown.
+- Output EXACTLY N lines, in input order.
 
-EXAMPLE (chunks: "she poured water into a glass" / "the sun rose over the mountains"):
-woman pouring water into glass close up photo
-sunrise over mountain peaks aerial view`
+EXAMPLE (chunks: "she mourned in silence for weeks" / "the sun rose over the mountains"):
+person alone dim room window rain ~~ solitary figure walking foggy forest path
+sunrise over mountain peaks aerial view ~~ golden light over alpine valley morning`
 
 /** Fallback keyword for a chunk when the LLM batch failed: strip filler,
  *  keep the first concrete words of the literal chunk text. */
@@ -357,11 +366,20 @@ function fallbackKeyword(chunkText: string): string {
   return (words.length > 0 ? words.join(' ') : chunkText.slice(0, 40)) + ' photo'
 }
 
-async function generateOneKeywordBatch(batchChunks: ImageChunk[]): Promise<string[]> {
-  const chunkList = batchChunks.map((c, i) => `[Chunk ${i + 1}] ${c.text}`).join('\n')
-  const userContent = `CHUNKS (write ONE Google search query per chunk, EXACTLY ${batchChunks.length} queries):\n${chunkList}\n\nOutput ${batchChunks.length} queries, one per line, in input order:`
+/** Two keyword variants per chunk: the PRIMARY (literal subject / best
+ *  visual translation) and the ALTERNATE (a different concrete visual on the
+ *  same meaning — a scene or metaphor). Both are CONCRETE: abstract words
+ *  (grief/persistence/etc.) are translated into photographable scenes. */
+interface KeywordPair {
+  primary: string
+  alternate: string
+}
 
-  // 20 chunks × ~5 words ≈ tiny output — keyword batches are FAST.
+async function generateOneKeywordBatch(batchChunks: ImageChunk[]): Promise<KeywordPair[]> {
+  const chunkList = batchChunks.map((c, i) => `[Chunk ${i + 1}] ${c.text}`).join('\n')
+  const userContent = `CHUNKS (write TWO queries per chunk — "primary ~~ alternate" — EXACTLY ${batchChunks.length} lines):\n${chunkList}\n\nOutput ${batchChunks.length} lines, each "primary ~~ alternate", in input order:`
+
+  // 20 chunks × 2 tiny queries ≈ still a small output — fast LLM call.
   const result = await callLLMWrapper(
     { systemPrompt: KEYWORD_BATCH_SYSTEM, userContent },
     {
@@ -369,32 +387,52 @@ async function generateOneKeywordBatch(batchChunks: ImageChunk[]): Promise<strin
       zaiMaxAttempts: 3,
       cloudflareMaxAttempts: 3,
       groqMaxAttempts: 2,
-      maxTokens: 900,
+      maxTokens: 1600,
       temperature: 0.5
     }
   )
   const lines = result.text
     .split('\n')
     .map((l) => l.replace(/^\[\d+\]\s*|^\d+[\.)]\s*/, '').trim())
-    .filter((l) => l.length > 2 && l.length < 120)
+    .filter((l) => l.length > 2 && l.length < 240)
 
-  // Pad missing keywords with literal chunk-derived fallbacks.
-  while (lines.length < batchChunks.length) {
-    lines.push(fallbackKeyword(batchChunks[lines.length].text))
+  // Parse "primary ~~ alternate" per line; pad ANY missing line or half-pair
+  // with literal chunk-derived fallbacks so every chunk ALWAYS has 2 queries.
+  const pairs: KeywordPair[] = []
+  for (let i = 0; i < batchChunks.length; i++) {
+    const line = lines[i]
+    if (!line) {
+      const fb = fallbackKeyword(batchChunks[i].text)
+      pairs.push({ primary: fb, alternate: `${fb} wide shot` })
+      continue
+    }
+    const sep = line.indexOf('~~')
+    if (sep < 0) {
+      const fb = line.slice(0, 120)
+      pairs.push({ primary: fb, alternate: `${fb.slice(0, 90)} wide shot` })
+      continue
+    }
+    const primary = line.slice(0, sep).trim().slice(0, 120)
+    const alternate = line.slice(sep + 2).trim().slice(0, 120)
+    pairs.push({
+      primary: primary.length > 2 ? primary : fallbackKeyword(batchChunks[i].text),
+      alternate: alternate.length > 2 ? alternate : `${primary.slice(0, 90)} wide shot`
+    })
   }
-  return lines.slice(0, batchChunks.length)
+  return pairs
 }
 
-/** Batched + parallel keyword generation (mirrors generatePromptBatches). */
+/** Batched + parallel keyword generation (mirrors generatePromptBatches).
+ *  Returns two parallel arrays (primaries + alternates), each of length N. */
 async function generateKeywordBatches(
   chunks: ImageChunk[],
   onProgress?: (done: number, total: number) => void
-): Promise<string[]> {
+): Promise<{ primaries: string[]; alternates: string[] }> {
   const batches: ImageChunk[][] = []
   for (let i = 0; i < chunks.length; i += PROMPT_BATCH_SIZE) {
     batches.push(chunks.slice(i, i + PROMPT_BATCH_SIZE))
   }
-  const results: string[][] = new Array(batches.length)
+  const results: KeywordPair[][] = new Array(batches.length)
   let nextBatch = 0
   let completed = 0
 
@@ -408,7 +446,10 @@ async function generateKeywordBatches(
           `[images] Keyword batch ${b + 1}/${batches.length} failed:`,
           err instanceof Error ? err.message : String(err)
         )
-        results[b] = batches[b].map((c) => fallbackKeyword(c.text))
+        results[b] = batches[b].map((c) => ({
+          primary: fallbackKeyword(c.text),
+          alternate: `${fallbackKeyword(c.text)} wide shot`
+        }))
       }
       completed++
       onProgress?.(completed, batches.length)
@@ -418,7 +459,11 @@ async function generateKeywordBatches(
   await Promise.all(
     Array.from({ length: Math.min(PROMPT_BATCH_PARALLEL, batches.length) }, () => worker())
   )
-  return results.flat()
+  const flat = results.flat()
+  return {
+    primaries: flat.map((p) => p.primary),
+    alternates: flat.map((p) => p.alternate)
+  }
 }
 
 // ─── Local copy of voiceover's chunker (independent to avoid circular imports) ─
@@ -633,6 +678,7 @@ export async function GET(req: NextRequest) {
       chunkText: s.chunkText
     })),
     prompts: job.prompts,
+    altPrompts: job.altPrompts ?? [],
     chunks: job.chunks,
     styleDna: job.styleDna ?? null,
     promptBatchesTotal: job.promptBatchesTotal ?? null,
@@ -673,17 +719,18 @@ async function processJob(
         job.promptBatchesTotal = total
         job.currentLabel = `Writing Google search keywords (batch ${done}/${total})`
       })
-      job.prompts = keywords
-      job.total = keywords.length
-      job.slots = keywords.map((_, i) => ({
+      job.prompts = keywords.primaries
+      job.altPrompts = keywords.alternates
+      job.total = keywords.primaries.length
+      job.slots = keywords.primaries.map((_, i) => ({
         index: i,
         status: 'pending' as const,
         chunkText: promptRequest.chunks[i]?.text ?? ''
       }))
       job.status = 'awaiting'
-      job.currentLabel = `${keywords.length} search keywords ready — fetching real Google images (${job.targetWidth}×${job.targetHeight})`
+      job.currentLabel = `${job.total} search keyword pairs ready (primary + semantic alternate) — fetching real Google images (${job.targetWidth}×${job.targetHeight})`
       console.log(
-        `[images] Job ${job.id} keywords ready: ${keywords.length} queries — GOOGLE SEARCH FETCH (real photos, no generation)`
+        `[images] Job ${job.id} keyword pairs ready: ${job.total} queries (primary+alternate) — GOOGLE SEARCH FETCH (real photos, no generation)`
       )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)

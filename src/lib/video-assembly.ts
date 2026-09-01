@@ -179,8 +179,13 @@ const KB_SUPERSAMPLE = 1.28
  * dimension SHORTER than the crop (which would loop forever).
  */
 function buildCoverScale(w: number, h: number): string {
+  // `flags=lanczos` (SHARP-UPSCALE FIX, 2026-10): sources smaller than the
+  // target (AI-generated 1344×768, or sub-Full-HD photos) previously used
+  // ffmpeg's default bicubic upscale — visibly softer at 1080p/4K. Lanczos
+  // resampling keeps upscaled frames crisp; combined with the unsharp pass
+  // in buildClipEncodeArgs this kills the "blurry/low-quality" images.
   return (
-    `scale=${w}:${h}:force_original_aspect_ratio=increase,` +
+    `scale=${w}:${h}:force_original_aspect_ratio=increase:flags=lanczos,` +
     `crop=${w}:${h}:(iw-ow)/2:(ih-oh)/2`
   )
 }
@@ -861,10 +866,12 @@ function buildFFmpegArgs(
   const segFilters: string[] = []
   imagePaths.forEach((_, i) => {
     const fadeOutStart = Math.max(0, durations[i] - FADE_SECONDS).toFixed(3)
-    // scale to fit inside 1920x1080 preserving aspect, then pad (letterbox) to
-    // exactly 1920x1080, set SAR=1, fps=30, pixel format, then fades.
+    // ASPECT-RATIO FIX (2026-10): crop-to-fill replaces the old letterbox pad
+    // on this legacy path too — scale to COVER (never smaller, AR preserved,
+    // lanczos for crisp upscales) + center-crop to EXACTLY 1920×1080, so no
+    // black side bars can ever appear in the output.
     segFilters.push(
-      `[${i}:v]scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=decrease,pad=${OUT_W}:${OUT_H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=${OUT_FPS},format=yuv420p,fade=t=in:st=0:d=${FADE_SECONDS},fade=t=out:st=${fadeOutStart}:d=${FADE_SECONDS}[v${i}]`
+      `[${i}:v]scale=${OUT_W}:${OUT_H}:force_original_aspect_ratio=increase:flags=lanczos,crop=${OUT_W}:${OUT_H}:(iw-ow)/2:(ih-oh)/2,setsar=1,fps=${OUT_FPS},format=yuv420p,fade=t=in:st=0:d=${FADE_SECONDS},fade=t=out:st=${fadeOutStart}:d=${FADE_SECONDS}[v${i}]`
     )
   })
 

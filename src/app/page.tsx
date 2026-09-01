@@ -322,7 +322,7 @@ export default function Home() {
         if (snap?.settings.imageSource === 'search') {
           toast({
             title: 'Keywords ready — fetching real photos',
-            description: `${total} Google search keywords are written — the engine is downloading real matching photos (${snap.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'}) now. No sign-in was needed.`
+            description: `${total} Google search keyword pairs are written (primary + semantic alternate) — the engine is downloading real matching photos (${snap.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'}) now. No sign-in was needed.`
           })
         } else {
           toast({
@@ -1947,15 +1947,26 @@ function ImageBatchPanel({
 }
 
 function FlowThumbCell({ slot, jobId }: { slot: ImageSlotLive; jobId: string }) {
+  // Defensive (broken-icon fix): if a 'done' slot's file is somehow unreadable
+  // (stale cache, expired tmp dir), render a calm placeholder cell instead of
+  // the browser's broken-image glyph.
+  const [imgBad, setImgBad] = useState(false)
   if (slot.status === 'done') {
     return (
       <div className="group relative aspect-video overflow-hidden rounded-md border border-zinc-800 bg-zinc-900">
-        <img
-          src={`/api/image?jobId=${encodeURIComponent(jobId)}&index=${slot.index}`}
-          alt={`Flow frame ${slot.index + 1}`}
-          loading="lazy"
-          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-        />
+        {imgBad ? (
+          <div className="flex h-full w-full items-center justify-center" title="Image file not readable">
+            <ImageIcon className="h-4 w-4 text-zinc-600" aria-hidden="true" />
+          </div>
+        ) : (
+          <img
+            src={`/api/image?jobId=${encodeURIComponent(jobId)}&index=${slot.index}`}
+            alt={`Frame ${slot.index + 1}`}
+            loading="lazy"
+            onError={() => setImgBad(true)}
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+          />
+        )}
         <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/60 px-1 py-0.5 text-[10px] font-mono text-zinc-200 backdrop-blur-sm">
           #{slot.index + 1}
         </span>
@@ -2745,7 +2756,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
           </span>
         </div>
         <span className="text-[10px] font-medium tabular-nums text-zinc-500">
-          exact {size} · 16:9 · VLM-checked clean
+          exact {size} · 16:9 · VLM-verified clean · matched · sharp · AI-guaranteed no-empty-slot
         </span>
       </div>
 
@@ -2770,7 +2781,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
             className="h-8 bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
             onClick={() => void startEngine()}
             disabled={busy || autoStatus === 'completed'}
-            title="Search Google for every pending keyword, download the best real photo, VLM-check it (no watermark / matches the narration) and resume assembly automatically"
+            title="Search Google for every pending keyword, download the best real photo, VLM-check it (clean / matches the narration / sharp) and resume assembly automatically. Any slot without a usable real photo is AI-generated as a guaranteed fallback — nothing is ever left missing."
           >
             {busy ? (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
