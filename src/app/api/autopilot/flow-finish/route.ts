@@ -76,7 +76,9 @@ export async function POST(req: NextRequest) {
   finishStage(
     job,
     'images',
-    `${total}/${total} images received from Google Flow — handoff complete.`
+    job.settings.imageSource === 'search'
+      ? `${total}/${total} real Google images fetched${imageJob?.targetWidth ? ` — every one at exactly ${imageJob.targetWidth}×${imageJob.targetHeight}` : ''}.`
+      : `${total}/${total} images received from Google Flow — handoff complete.`
   )
 
   // Back to 'running' and fire stage 5 in the background (fire-and-forget —

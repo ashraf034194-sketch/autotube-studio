@@ -124,7 +124,42 @@ const RESOLUTION_OPTIONS = [
   { value: '4k', label: '4K · Ultra HD (slow)' }
 ]
 
+/** The two image sources — the user's requested choice:
+ *  1. AI Images (Google Flow) — generated in the user's own Flow account
+ *     (needs the one-time Google sign-in).
+ *  2. Fast Real Images (Google Search) — the agent searches Google with
+ *     KEYWORDS and uses exact real photos (1920×1080 HD / 3840×2160 4K,
+ *     16:9). No sign-in, no generation — the fastest path. */
+const IMAGE_SOURCE_OPTIONS: {
+  value: 'flow' | 'search'
+  title: string
+  tagline: string
+  bullets: string[]
+}[] = [
+  {
+    value: 'flow',
+    title: 'AI Images · Google Flow',
+    tagline: 'Generated art — your own Flow account',
+    bullets: [
+      'Full image prompts written for you',
+      'Needs the one-time Google sign-in',
+      'Consistent style (Style DNA)'
+    ]
+  },
+  {
+    value: 'search',
+    title: 'Fast Real Images · Google Search',
+    tagline: 'Real photos — no sign-in, fastest',
+    bullets: [
+      'Keywords instead of prompts (faster)',
+      'Exact 1920×1080 HD / 4K 3840×2160 · 16:9',
+      'No Google login, no generation — hands-off'
+    ]
+  }
+]
+
 const DEFAULT_SETTINGS: AutopilotSettings = {
+  imageSource: 'flow',
   voice: 'en-US-ChristopherNeural',
   speed: 1.0,
   visualStyle: 'cinematic',
@@ -152,8 +187,8 @@ const STAGE_ICONS: Record<string, typeof WandSparkles> = {
 const STAGE_TAGLINES: Record<string, string> = {
   rewrite: 'The script doctor rewrites your transcript into a fresh, original narration script.',
   voiceover: 'A neural voice narrates the rewritten script, split into perfectly timed segments.',
-  prompts: 'The Flow Prompt Studio engine designs a Style DNA and writes one image prompt per narration chunk.',
-  images: 'The Flow Bridge drives the real Google Flow page and fills every image slot automatically — the manual handoff below is the fallback.',
+  prompts: 'AI mode: Flow Prompt Studio writes one image prompt per chunk. Search mode: short Google keywords — one real-photo query per chunk.',
+  images: 'AI mode: the Flow Bridge drives the real Google Flow page. Search mode: the engine fetches real Google photos at the exact target size — no sign-in.',
   video: 'FFmpeg assembles clips, captions, music and motion into the finished MP4.'
 }
 
@@ -283,14 +318,25 @@ export default function Home() {
       const prev = notifRef.current
       notifRef.current = s
       if (s === 'awaiting_images') {
-        toast({
-          title: 'Prompts ready',
-          description: `${snap?.live.images.total ?? 0} image prompts are written — the Flow Bridge is generating them from your connected Google Flow now (manual handoff available as fallback).`
-        })
+        const total = snap?.live.images.total ?? 0
+        if (snap?.settings.imageSource === 'search') {
+          toast({
+            title: 'Keywords ready — fetching real photos',
+            description: `${total} Google search keywords are written — the engine is downloading real matching photos (${snap.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'}) now. No sign-in was needed.`
+          })
+        } else {
+          toast({
+            title: 'Prompts ready',
+            description: `${total} image prompts are written — the Flow Bridge is generating them from your connected Google Flow now (manual handoff available as fallback).`
+          })
+        }
       } else if (s === 'completed' && prev === 'awaiting_images') {
         toast({
           title: 'Video ready',
-          description: 'Your Flow images are edited into the finished video — scroll to the player and download it.'
+          description:
+            snap?.settings.imageSource === 'search'
+              ? 'Your real Google photos are edited into the finished video — scroll to the player and download it.'
+              : 'Your Flow images are edited into the finished video — scroll to the player and download it.'
         })
       } else if (s === 'completed') {
         toast({
@@ -394,7 +440,7 @@ export default function Home() {
               className="border-amber-500/30 bg-amber-500/10 text-amber-400"
             >
               <Zap className="mr-1 h-3 w-3" aria-hidden="true" />
-              Google Flow images
+              Flow AI + Google Images
             </Badge>
           </div>
         </div>
@@ -417,14 +463,15 @@ export default function Home() {
             Paste a script. <span className="text-amber-400">Get a finished video.</span>
           </h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-zinc-400">
-            Your only job is the script. The autopilot agent rewrites it, narrates it, and writes
-            image prompts with the Flow&nbsp;Prompt&nbsp;Studio engine. A second tab keeps the
-            real Google&nbsp;Flow open — the Flow&nbsp;Bridge drives it for you with your own
-            logged-in account — and the agent edits everything into a finished MP4. No bridge?
-            The manual handoff still works.
+            Your only job is the script — and one choice: <span className="text-amber-300">AI
+            Images</span> (generated in Google&nbsp;Flow with your logged-in account, prompts
+            written for you) or <span className="text-emerald-300">Fast Real Images</span>
+            (the agent searches Google with keywords and uses real photos at the exact
+            1920×1080 / 4K size — no sign-in, no generation). Either way the agent rewrites,
+            narrates and edits everything into a finished MP4.
           </p>
           <ol className="mt-4 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-zinc-400" aria-label="Pipeline stages">
-            {['Script', 'Rewrite', 'Voiceover', 'Prompts', 'Flow Images', 'Video'].map((step, i) => (
+            {['Script', 'Rewrite', 'Voiceover', 'Keywords / Prompts', 'Images', 'Video'].map((step, i) => (
               <li key={step} className="flex items-center gap-1.5">
                 <span className="rounded-full border border-zinc-700 bg-zinc-900 px-2.5 py-1">
                   {step}
@@ -473,8 +520,10 @@ export default function Home() {
               />
             )}
             {/* Connect-first: open & sign in to the REAL Google Flow BEFORE
-                starting — confirmation banner appears when connected. */}
-            {!runId && <FlowConnectCard />}
+                starting — confirmation banner appears when connected.
+                Search mode needs NO Google connection at all. */}
+            {!runId && settings.imageSource === 'search' && <SearchReadyCard />}
+            {!runId && settings.imageSource === 'flow' && <FlowConnectCard />}
             {/* Script card */}
             <motion.div
               initial={{ opacity: 0, y: 12 }}
@@ -565,6 +614,73 @@ export default function Home() {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-5">
+                  {/* Image source — the two options (AI Flow vs Google Search) */}
+                  <fieldset className="space-y-3" disabled={busy}>
+                    <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                      <ImageIcon className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                      Image Source — pick one
+                    </legend>
+                    <div className="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Image source">
+                      {IMAGE_SOURCE_OPTIONS.map((opt) => {
+                        const selected = settings.imageSource === opt.value
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() => update('imageSource', opt.value)}
+                            className={`min-w-0 rounded-lg border p-3 text-left transition-colors ${
+                              selected
+                                ? 'border-amber-500/60 bg-amber-500/10'
+                                : 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700 hover:bg-zinc-900/60'
+                            }`}
+                          >
+                            <p className="flex items-center gap-2 text-sm font-semibold">
+                              {opt.value === 'flow' ? (
+                                <WandSparkles
+                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-amber-400' : 'text-zinc-500'}`}
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <Zap
+                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-emerald-400' : 'text-zinc-500'}`}
+                                  aria-hidden="true"
+                                />
+                              )}
+                              {opt.title}
+                              {selected && (
+                                <Check className="ml-auto h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
+                              )}
+                            </p>
+                            <p className={`mt-0.5 text-[11px] ${selected ? 'text-amber-200/80' : 'text-zinc-500'}`}>
+                              {opt.tagline}
+                            </p>
+                            <ul className="mt-2 space-y-1">
+                              {opt.bullets.map((b) => (
+                                <li
+                                  key={b}
+                                  className="flex items-start gap-1.5 text-[11px] leading-relaxed text-zinc-400"
+                                >
+                                  <Check
+                                    className={`mt-0.5 h-3 w-3 shrink-0 ${opt.value === 'search' ? 'text-emerald-500' : 'text-amber-500/70'}`}
+                                    aria-hidden="true"
+                                  />
+                                  {b}
+                                </li>
+                              ))}
+                            </ul>
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-zinc-600">
+                      {settings.imageSource === 'search'
+                        ? 'Search mode: the agent writes short Google keywords (no prompts), then fetches REAL photos from Google — every image lands at the exact target size (1920×1080 Full HD or 3840×2160 4K, 16:9) and video assembly starts by itself. No Google sign-in needed.'
+                        : 'Flow mode: the agent writes full image prompts and the Flow Bridge generates them inside the real Google Flow with your own logged-in account (one-time Google sign-in).'}
+                    </p>
+                  </fieldset>
+
                   {/* Narration */}
                   <fieldset className="space-y-3" disabled={busy}>
                     <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">
@@ -606,7 +722,18 @@ export default function Home() {
                     </div>
                   </fieldset>
 
-                  {/* Visual direction (Flow Studio) */}
+                  {/* Visual direction (Flow Studio) — AI/Flow mode only;
+                      search mode uses real photos (no style engine) */}
+                  {settings.imageSource === 'search' ? (
+                    <div className="rounded-lg border border-zinc-800 bg-zinc-950/50 px-3 py-2.5 text-[11px] leading-relaxed text-zinc-500">
+                      <span className="font-semibold text-zinc-300">
+                        Real photos don&rsquo;t need a style engine.
+                      </span>{' '}
+                      In Google Search mode the agent uses keywords, not style prompts — every
+                      image is a real photo at the exact target size (1920×1080 / 3840×2160, 16:9).
+                      Switch to AI Images for the Flow Studio style controls.
+                    </div>
+                  ) : (
                   <fieldset className="space-y-3" disabled={busy}>
                     <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
                       <Palette className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
@@ -707,6 +834,7 @@ export default function Home() {
                       blends them into the Style DNA that steers every image of the batch.
                     </p>
                   </fieldset>
+                  )}
 
                   {/* Post-production */}
                   <fieldset className="space-y-3" disabled={busy}>
@@ -800,14 +928,18 @@ export default function Home() {
                           {starting
                             ? 'Engaging autopilot…'
                             : isAwaiting
-                              ? 'Flow Bridge is generating your images'
+                              ? settings.imageSource === 'search'
+                                ? 'Fetching real Google images'
+                                : 'Flow Bridge is generating your images'
                               : 'Autopilot is running'}
                         </p>
                         <p className="text-xs text-amber-200/70">
                           {starting
                             ? 'Creating the pipeline run…'
                             : isAwaiting
-                              ? `Prompts are ready — the Flow Bridge fills the slots below automatically when connected (elapsed ${formatDuration(elapsedSec)}).`
+                              ? settings.imageSource === 'search'
+                                ? `Keywords are ready — the engine downloads real matching photos (${settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'}) with no sign-in (elapsed ${formatDuration(elapsedSec)}).`
+                                : `Prompts are ready — the Flow Bridge fills the slots below automatically when connected (elapsed ${formatDuration(elapsedSec)}).`
                               : `Elapsed ${formatDuration(elapsedSec)} — the agent works on its own; this page updates live.`}
                         </p>
                       </div>
@@ -825,9 +957,10 @@ export default function Home() {
                     </Button>
                   )}
                   <p className="text-center text-[11px] leading-relaxed text-zinc-500">
-                    One click = rewrite → voiceover → Flow-Studio prompts → Google Flow image
-                    generation → edited video. Multiple people can run this at the same time —
-                    every user gets their own pipeline.
+                    One click = rewrite → voiceover → {settings.imageSource === 'search'
+                      ? 'Google search keywords → real photos at the exact HD/4K size'
+                      : 'Flow-Studio prompts → Google Flow image generation'} → edited video.
+                    Multiple people can run this at the same time — every user gets their own pipeline.
                   </p>
                 </CardContent>
               </Card>
@@ -880,7 +1013,8 @@ export default function Home() {
                     )}
                   </div>
                   <CardDescription>
-                    Every stage runs by itself. The Flow Bridge even automates the Google Flow
+                    Every stage runs by itself. Search mode: the Google Images engine fetches real
+                    photos with no sign-in. Flow mode: the Flow Bridge automates the Google Flow
                     image stage while it stays connected — manual handoff is the fallback.
                   </CardDescription>
                 </CardHeader>
@@ -1024,6 +1158,7 @@ export default function Home() {
                                   slots={snap.live.images.slots}
                                   total={snap.live.images.total}
                                   completed={snap.live.images.completed}
+                                  source={snap.settings.imageSource}
                                 />
                               )}
                           </div>
@@ -1093,13 +1228,13 @@ export default function Home() {
               },
               {
                 icon: Palette,
-                title: 'Flow Prompt Studio engine',
-                body: 'The same structured prompt discipline built for Flow — Style DNA + one fidelity-guarded prompt per narration chunk, batched 20 at a time.'
+                title: 'Prompt Studio + keyword engine',
+                body: 'AI mode: the Flow Prompt Studio engine writes Style DNA + one fidelity-guarded prompt per narration chunk. Search mode: one short Google keyword per chunk — real-photo queries, no generation needed.'
               },
               {
                 icon: ImageIcon,
-                title: 'Google Flow, driven automatically',
-                body: 'Google Flow (Imagen) is the only image source — Pexels, Unsplash and the bundled AI generator were removed. The Flow Bridge keeps the real Flow open in a logged-in Chromium and fills every slot for you; manual handoff remains the fallback.'
+                title: 'Two image sources — your choice',
+                body: 'AI Images: Google Flow (Imagen) generates every image in your own account via the Flow Bridge (manual fallback included). Fast Real Images: the agent searches Google with keywords and uses real photos at the exact 1920×1080 HD / 3840×2160 4K size, 16:9 — no sign-in, no generation, fastest.'
               },
               {
                 icon: Clapperboard,
@@ -1129,8 +1264,9 @@ export default function Home() {
         <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-2 px-4 py-4 text-center text-xs text-zinc-500 sm:flex-row sm:px-6 sm:text-left">
           <p>
             AutoTube Studio · Autopilot — script to finished video. Text AI runs on the
-            platform’s bundled models; images come from your own Google Flow account, driven
-            by the Flow Bridge (manual fallback included). No API keys.
+            platform’s bundled models. Images come from your choice of source: your own Google
+            Flow account (driven by the Flow Bridge) or real Google-search photos at the exact
+            HD/4K size. No API keys.
           </p>
           <p className="text-zinc-600">Runs are kept 4 hours after finishing (Flow handoffs 12 hours).</p>
         </div>
@@ -1195,10 +1331,10 @@ function OnboardingGuide({ transcript, onDismiss }: OnboardingGuideProps) {
           : 'Checked during first run'
 
   const step2Body = bridgeOffline
-    ? 'The Flow Bridge service is not connected right now. Your run will pause at the image stage and switch to the manual handoff (copy prompts → upload images) — everything else stays automatic.'
+    ? 'Prefer NOT to sign in? Pick “Fast Real Images · Google Search” as the Image Source in Production Settings below — that mode needs no Google connection at all. (For AI images: the Flow Bridge service is not connected right now. Your run will pause at the image stage and switch to the manual handoff — everything else stays automatic.)'
     : simMode
-      ? 'Simulation mode is ON: runs would use placeholder frames, NOT real Flow images. Turn it off (run panel → “testing tools”) before making a real video.'
-      : 'Use the “Google Flow Connect” card below: press “Sign in with Google”, then log into your Google account in the live view — ONE time only (if email is blocked, Google’s page offers the phone-tap and QR-code methods — scan the QR with your phone, no password needed). The bridge remembers you for every future run. When it shows “connected”, every image will come from the real Flow.'
+      ? 'Simulation mode is ON: runs would use placeholder frames, NOT real Flow images. Turn it off (run panel → “testing tools”) before making a real video. Or pick “Fast Real Images · Google Search” as the Image Source — no login needed there either.'
+      : 'Skip the sign-in entirely by picking “Fast Real Images · Google Search” as the Image Source below — real photos, zero setup. For AI images instead: use the “Google Flow Connect” card below, press “Sign in with Google”, then log into your Google account in the live view — ONE time only (if email is blocked, Google’s page offers the phone-tap and QR-code methods — scan the QR with your phone, no password needed). The bridge remembers you for every future run.'
 
   const allSet = scriptReady && loginReady
 
@@ -1334,6 +1470,63 @@ function StatusLight({
       )}
       {label}
     </span>
+  )
+}
+
+// ─── Google Search mode ready card (no sign-in, nothing to connect) ──────────
+
+/**
+ * The zero-setup card for the Google Images source: no bridge, no Google
+ * login, nothing to connect — the fetch engine is a plain server-side
+ * service. Replaces the FlowConnectCard while 'search' mode is selected,
+ * so a brand-new user sees an honest "you're already ready" state.
+ */
+function SearchReadyCard() {
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.35, delay: 0.05 }}
+    >
+      <Card className="border-emerald-500/25 bg-emerald-500/[0.04] text-zinc-100 backdrop-blur-sm">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Zap className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+            Google Search mode — no sign-in needed
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+              ready now
+            </span>
+          </CardTitle>
+          <CardDescription className="text-xs text-zinc-400">
+            Real photos, fetched automatically — the fastest path to a finished video.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-2.5 pt-2">
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs leading-relaxed text-emerald-300"
+          >
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <p>
+              <span className="font-semibold">Nothing to connect.</span> The agent writes short
+              Google search keywords (instead of image prompts), then a server-side engine fetches{' '}
+              <span className="font-semibold">real photos that match your script</span> — every image
+              is downloaded and normalized to the{' '}
+              <span className="font-semibold">exact size</span> (1920×1080 Full HD, or 3840×2160 4K
+              if you pick 4K — always 16:9). Video assembly starts by itself when the last photo
+              lands.
+            </p>
+          </div>
+          <p className="text-[11px] leading-relaxed text-zinc-500">
+            Prefer AI-generated images instead? Switch the Image Source to{' '}
+            <span className="text-zinc-300">AI Images · Google Flow</span> and connect your Google
+            account once (the Google sign-in rate-limit from earlier testing also doesn&rsquo;t apply
+            here — search mode never touches Google login).
+          </p>
+        </CardContent>
+      </Card>
+    </motion.div>
   )
 }
 
@@ -1714,26 +1907,30 @@ function ImageBatchPanel({
   jobId,
   slots,
   total,
-  completed
+  completed,
+  source
 }: {
   jobId: string
   slots: ImageSlotLive[]
   total: number
   completed: number
+  source?: 'flow' | 'search'
 }) {
   const showThumbs = slots.length > 0
   return (
     <div className="mt-2 space-y-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
         <span className="tabular-nums">
-          {completed}/{total} images from Google Flow
+          {source === 'search'
+            ? `${completed}/${total} real photos from Google search`
+            : `${completed}/${total} images from Google Flow`}
         </span>
       </div>
       {showThumbs && (
         <div
           className="grid max-h-96 grid-cols-3 gap-1.5 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-1.5 sm:grid-cols-4 md:grid-cols-6 scroll-smooth [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700"
           role="img"
-          aria-label={`Uploaded Flow frames grid — ${completed} of ${total} complete`}
+          aria-label={`Image grid — ${completed} of ${total} complete`}
         >
           {slots.map((slot) => (
             <FlowThumbCell key={slot.index} slot={slot} jobId={jobId} />
@@ -1819,6 +2016,8 @@ interface AutoRunClient {
   failedCount?: number
   currentSlot?: number | null
   currentPrompt?: string | null
+  /** Search engine: the keyword being searched right now. */
+  currentKeyword?: string | null
   lastError?: string | null
   logs?: { t: number; msg: string }[]
   finishing?: boolean
@@ -2428,6 +2627,242 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
   )
 }
 
+/** The Google Images fetch-engine panel ('search' image source) — the
+ *  fast, no-login path. Mirrors the FlowBridgePanel's engine UI but needs
+ *  no browser, no bridge, no Google login: the server-side engine searches
+ *  the web per keyword, downloads real photos, normalizes each to the exact
+ *  target size (1920×1080 / 3840×2160, 16:9) and auto-resumes video assembly
+ *  when the last slot lands. The orchestrator auto-starts it server-side; the
+ *  Start button here is a safety net (e.g. after a service hiccup). */
+function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
+  const { toast } = useToast()
+  const [auto, setAuto] = useState<AutoRunClient | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [showLogs, setShowLogs] = useState(false)
+
+  // Engine state polling (2s) while this panel is mounted.
+  useEffect(() => {
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = async () => {
+      try {
+        const res = await fetch(
+          `/api/autopilot/search-auto?autopilotId=${encodeURIComponent(snap.id)}`
+        )
+        if (alive) setAuto((await res.json()) as AutoRunClient)
+      } catch {
+        /* ignore — the panel state below covers it */
+      }
+      if (alive) timer = setTimeout(tick, 2000)
+    }
+    void tick()
+    return () => {
+      alive = false
+      if (timer) clearTimeout(timer)
+    }
+  }, [snap.id])
+
+  const autoStatus = auto?.status ?? 'none'
+  const engineOn = autoStatus === 'running' || autoStatus === 'starting'
+  const totalSlots = auto?.total ?? snap.live.images.total
+  const doneCount = auto?.doneCount ?? snap.live.images.completed
+  const engineProgress = totalSlots > 0 ? Math.round((doneCount / totalSlots) * 100) : 0
+  const size = snap.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'
+
+  const startEngine = useCallback(async () => {
+    if (busy || engineOn) return
+    setBusy(true)
+    try {
+      const res = await fetch('/api/autopilot/search-auto', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autopilotId: snap.id })
+      })
+      const json = (await res.json()) as { ok?: boolean; error?: string }
+      if (!res.ok || !json.ok) throw new Error(json.error || 'Could not start the fetch engine.')
+      toast({
+        title: 'Google Images engine running',
+        description: 'Real photos fill the slots below by themselves — assembly resumes when done.'
+      })
+    } catch (err) {
+      toast({
+        variant: 'destructive',
+        title: 'Engine failed',
+        description: err instanceof Error ? err.message : 'Engine error.'
+      })
+    } finally {
+      setBusy(false)
+    }
+  }, [busy, engineOn, snap.id, toast])
+
+  const stopEngine = useCallback(async () => {
+    if (busy) return
+    setBusy(true)
+    try {
+      const res = await fetch('/api/autopilot/search-auto', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autopilotId: snap.id, action: 'stop' })
+      })
+      const json = (await res.json()) as { ok?: boolean; error?: string }
+      if (!res.ok || !json.ok) throw new Error(json.error || 'Could not stop the engine.')
+      toast({
+        title: 'Engine stopping',
+        description: 'It finishes the searches in flight, then halts. Manual upload stays available.'
+      })
+    } catch (err) {
+      toast({
+        variant: 'destructive',
+        title: 'Stop failed',
+        description: err instanceof Error ? err.message : 'Could not stop the engine.'
+      })
+    } finally {
+      setBusy(false)
+    }
+  }, [busy, snap.id, toast])
+
+  return (
+    <section
+      className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3"
+      aria-label="Google Images — automatic real-photo fetch"
+    >
+      {/* ── header ── */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-emerald-300">
+          <Zap className="h-4 w-4" aria-hidden="true" />
+          Google Images — real photos, no sign-in
+          <span className="flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-normal text-zinc-300">
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${engineOn ? 'animate-pulse bg-emerald-400' : autoStatus === 'completed' ? 'bg-emerald-400' : 'bg-zinc-500'}`}
+              aria-hidden="true"
+            />
+            {engineOn ? 'fetching' : autoStatus === 'completed' ? 'all fetched' : 'engine idle'}
+          </span>
+        </div>
+        <span className="text-[10px] font-medium tabular-nums text-zinc-500">
+          exact {size} · 16:9
+        </span>
+      </div>
+
+      {/* engine controls */}
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        {engineOn ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 border-red-500/40 bg-transparent text-red-300 hover:bg-red-500/10 hover:text-red-200"
+            onClick={() => void stopEngine()}
+            disabled={busy || auto?.finishing}
+          >
+            <Square className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+            Stop engine
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            size="sm"
+            className="h-8 bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+            onClick={() => void startEngine()}
+            disabled={busy || autoStatus === 'completed'}
+            title="Search Google for every pending keyword, download the best real photo, and resume assembly automatically"
+          >
+            {busy ? (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Zap className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {autoStatus === 'completed' ? 'Fetched' : 'Fetch real photos now'}
+          </Button>
+        )}
+        {auto?.finishing && (
+          <span className="flex items-center gap-1.5 text-[11px] text-emerald-300">
+            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+            resuming video assembly…
+          </span>
+        )}
+        {engineOn && auto?.currentKeyword && (
+          <span className="text-[11px] text-zinc-400">
+            searching{' '}
+            <span className="font-mono text-emerald-400">“{auto.currentKeyword}”</span>
+          </span>
+        )}
+      </div>
+
+      {/* progress */}
+      {(engineOn || autoStatus === 'completed' || autoStatus === 'partial') && (
+        <div className="mt-2.5 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+            <span>
+              {doneCount}/{totalSlots} real photos fetched
+              {auto?.failedCount ? ` · ${auto.failedCount} failed` : ''}
+            </span>
+            <span className="tabular-nums">{engineProgress}%</span>
+          </div>
+          <Progress
+            value={engineProgress}
+            className="h-1.5 [&>div]:bg-emerald-500"
+            aria-label="Google Images fetch progress"
+          />
+        </div>
+      )}
+
+      {/* terminal states */}
+      {autoStatus === 'completed' && (
+        <p className="mt-2 flex items-center gap-1.5 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300">
+          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+          All {doneCount} real photos fetched — video assembly resumed automatically.
+        </p>
+      )}
+      {autoStatus === 'partial' && (
+        <p className="mt-2 rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300">
+          {doneCount}/{totalSlots} fetched ({auto?.failedCount ?? 0} failed). Press “Assemble video”
+          below, or fetch the rest again.
+        </p>
+      )}
+      {(autoStatus === 'error' || (autoStatus === 'stopped' && auto?.lastError)) && auto?.lastError && (
+        <p className="mt-2 flex items-start gap-1.5 rounded-md border border-red-500/25 bg-red-500/5 px-3 py-2 text-[11px] leading-relaxed text-red-300">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          {auto.lastError}
+        </p>
+      )}
+
+      {/* logs */}
+      {auto?.logs && auto.logs.length > 0 && (
+        <div className="mt-2">
+          <button
+            type="button"
+            className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 hover:text-zinc-300"
+            onClick={() => setShowLogs((v) => !v)}
+            aria-expanded={showLogs}
+          >
+            <ChevronDown className={`h-3 w-3 transition-transform ${showLogs ? 'rotate-180' : ''}`} aria-hidden="true" />
+            engine log ({auto.logs.length})
+          </button>
+          {showLogs && (
+            <div className="mt-1 max-h-32 space-y-0.5 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-2 font-mono text-[10px] leading-relaxed text-zinc-500 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700">
+              {auto.logs.map((l, i) => (
+                <p key={i}>
+                  <span className="text-zinc-600">
+                    {new Date(l.t).toLocaleTimeString([], { hour12: false })}
+                  </span>{' '}
+                  {l.msg}
+                </p>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      <p className="mt-2 text-[10px] leading-relaxed text-zinc-600">
+        The agent searches Google with one short keyword per narration chunk, picks the best
+        landscape high-resolution real photo, and downloads + normalizes it to exactly {size} —
+        no prompts, no generation, no Google login.
+      </p>
+    </section>
+  )
+}
+
 // ─── Google Flow handoff panel (the pause UI) ─────────────────────────────────
 
 const FLOW_URL = 'https://labs.google/fx/tools/flow'
@@ -2449,6 +2884,8 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
   const slots = images.slots
   const completed = images.completed
   const total = images.total
+  const isSearch = snap.settings.imageSource === 'search'
+  const sizeLabel = snap.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'
 
   const [dragging, setDragging] = useState(false)
   const [uploading, setUploading] = useState(false)
@@ -2589,35 +3026,48 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
 
   const downloadPrompts = useCallback(() => {
     if (prompts.length === 0) return
-    const text = prompts.map((p, i) => `--- Prompt ${i + 1} ---\n${p}`).join('\n\n')
+    const label = isSearch ? 'Keyword' : 'Prompt'
+    const text = prompts.map((p, i) => `--- ${label} ${i + 1} ---\n${p}`).join('\n\n')
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `flow-prompts-${snap.id.slice(0, 8)}.txt`
+    a.download = `${isSearch ? 'google-keywords' : 'flow-prompts'}-${snap.id.slice(0, 8)}.txt`
     document.body.appendChild(a)
     a.click()
     a.remove()
     URL.revokeObjectURL(url)
-  }, [prompts, snap.id])
+  }, [prompts, snap.id, isSearch])
 
   const emptyCount = total - completed
 
   return (
-    <div className="mt-3 space-y-3 rounded-lg border border-amber-500/25 bg-amber-500/5 p-3">
+    <div
+      className={`mt-3 space-y-3 rounded-lg border p-3 ${
+        isSearch ? 'border-emerald-500/25 bg-emerald-500/5' : 'border-amber-500/25 bg-amber-500/5'
+      }`}
+    >
       {/* Header + stats + primary actions */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-sm font-medium text-amber-300">
+        <div
+          className={`flex items-center gap-2 text-sm font-medium ${
+            isSearch ? 'text-emerald-300' : 'text-amber-300'
+          }`}
+        >
           <ImageIcon className="h-4 w-4" aria-hidden="true" />
-          Google Flow handoff — {completed}/{total} images received
+          {isSearch
+            ? `Google Images — ${completed}/${total} real photos fetched`
+            : `Google Flow handoff — ${completed}/${total} images received`}
         </div>
         <div className="flex flex-wrap gap-1.5">
-          <Button asChild size="sm" className="h-8 bg-amber-500 text-zinc-950 hover:bg-amber-400">
-            <a href={FLOW_URL} target="_blank" rel="noopener noreferrer">
-              <ExternalLink className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-              Open Google Flow
-            </a>
-          </Button>
+          {!isSearch && (
+            <Button asChild size="sm" className="h-8 bg-amber-500 text-zinc-950 hover:bg-amber-400">
+              <a href={FLOW_URL} target="_blank" rel="noopener noreferrer">
+                <ExternalLink className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                Open Google Flow
+              </a>
+            </Button>
+          )}
           <Button
             type="button"
             size="sm"
@@ -2631,7 +3081,7 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
             ) : (
               <ClipboardCopy className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {copiedAll ? 'Copied!' : 'Copy all prompts'}
+            {copiedAll ? 'Copied!' : isSearch ? 'Copy all keywords' : 'Copy all prompts'}
           </Button>
           <Button
             type="button"
@@ -2647,15 +3097,25 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
         </div>
       </div>
 
-      {/* Automatic engine — the Flow Bridge drives the REAL Google Flow tab */}
-      <FlowBridgePanel snap={snap} />
+      {/* Automatic engine — Google Images (search) or the Flow Bridge (flow) */}
+      {isSearch ? <GoogleImagesPanel snap={snap} /> : <FlowBridgePanel snap={snap} />}
 
-      {/* Manual handoff — always-available fallback */}
+      {/* Manual fallback — always available */}
       <p className="pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-        Manual handoff — fallback if the bridge is offline
+        {isSearch
+          ? 'Manual fallback — upload your own photos'
+          : 'Manual handoff — fallback if the bridge is offline'}
       </p>
 
-      {/* 3-step instructions */}
+      {/* 3-step instructions (flow) / one-liner (search) */}
+      {isSearch ? (
+        <div className="rounded-md border border-zinc-800 bg-zinc-950/60 px-2.5 py-2 text-[11px] leading-relaxed text-zinc-400">
+          The engine above fills every slot by itself — nothing to do. If you prefer specific
+          photos, search the keywords below on Google yourself and drop the files into the box:
+          they&rsquo;ll be normalized to the exact target size ({sizeLabel}) automatically. You can
+          also assemble with fewer photos — pacing adapts.
+        </div>
+      ) : (
       <ol className="grid gap-1.5 text-[11px] leading-relaxed text-zinc-400 sm:grid-cols-3">
         <li className="rounded-md border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
           <span className="font-semibold text-amber-400/90">1. Copy</span> — copy a prompt
@@ -2671,12 +3131,17 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
           the exported images into the box below. Press "Assemble video" when ready.
         </li>
       </ol>
+      )}
 
-      {/* Prompt list */}
+      {/* Keyword / prompt list */}
       {prompts.length > 0 && (
         <div>
-          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-500/80">
-            {prompts.length} prompts (slot # = order)
+          <p
+            className={`mb-1.5 text-[10px] font-semibold uppercase tracking-wider ${
+              isSearch ? 'text-emerald-500/80' : 'text-amber-500/80'
+            }`}
+          >
+            {prompts.length} {isSearch ? 'search keywords' : 'prompts'} (slot # = order)
           </p>
           <div className="max-h-64 space-y-1 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-1.5 scroll-smooth [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700">
             {prompts.map((p, i) => {
@@ -2770,16 +3235,22 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
         {uploading ? (
           <>
             <Loader2 className="h-5 w-5 animate-spin text-amber-400" aria-hidden="true" />
-            <p className="text-xs font-medium text-amber-300">Receiving your Flow images…</p>
+            <p className="text-xs font-medium text-amber-300">
+              {isSearch ? 'Receiving your photos…' : 'Receiving your Flow images…'}
+            </p>
             <p className="text-[11px] text-zinc-500">
-              Each image is normalized to JPEG before it lands in its slot.
+              {isSearch
+                ? `Each photo is normalized to exactly ${sizeLabel} before it lands in its slot.`
+                : 'Each image is normalized to JPEG before it lands in its slot.'}
             </p>
           </>
         ) : (
           <>
             <Upload className="h-5 w-5 text-amber-400" aria-hidden="true" />
             <p className="text-xs font-medium text-zinc-300">
-              Drop your Google Flow images here — or click to browse
+              {isSearch
+                ? 'Drop your own photos here — or click to browse (optional)'
+                : 'Drop your Google Flow images here — or click to browse'}
             </p>
             <p className="text-[11px] text-zinc-500">
               {emptyCount > 0
@@ -2811,8 +3282,12 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
       {/* Uploaded images grid */}
       {slots.length > 0 && (
         <div>
-          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-500/80">
-            Received images (hover to remove)
+          <p
+            className={`mb-1.5 text-[10px] font-semibold uppercase tracking-wider ${
+              isSearch ? 'text-emerald-500/80' : 'text-amber-500/80'
+            }`}
+          >
+            {isSearch ? 'Fetched real photos (hover to remove)' : 'Received images (hover to remove)'}
           </p>
           <div className="grid max-h-72 grid-cols-3 gap-1.5 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-1.5 sm:grid-cols-4 md:grid-cols-6 scroll-smooth [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700">
             {slots.map((slot) => (
@@ -2838,7 +3313,9 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 pt-2.5">
         <p className="text-[11px] leading-relaxed text-zinc-500">
           {completed < total
-            ? `You can assemble with fewer images — pacing adapts (${completed}/${total} received).`
+            ? isSearch
+              ? `You can assemble with fewer photos — pacing adapts (${completed}/${total} fetched).`
+              : `You can assemble with fewer images — pacing adapts (${completed}/${total} received).`
             : 'All images received — assemble when ready.'}
         </p>
         <Button

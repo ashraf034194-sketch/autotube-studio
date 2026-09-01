@@ -32,18 +32,27 @@ interface ImageSlot {
 interface ImageJob {
   id: string
   /** Lifecycle: styling → prompting → awaiting → done/error.
-   *  'awaiting' = prompts ready, waiting for the user to generate images in
-   *  Google Flow (https://labs.google/fx/tools/flow) and upload them here.
-   *  Flow has no public API — this handoff is the only compliant path. */
+   *  'awaiting' = prompts/keywords ready, waiting for images — either from
+   *  the user's Google Flow session (mode 'flow') or from the server-side
+   *  Google-search fetch engine (mode 'search'). */
   status: 'styling' | 'prompting' | 'awaiting' | 'done' | 'error'
+  /** 'flow' = AI-generated in Google Flow (handoff / bridge).
+   *  'search' = real photos fetched from Google search by keyword. */
+  mode: 'flow' | 'search'
+  /** Search mode: every image is normalized to EXACTLY this size
+   *  (1920×1080 or 3840×2160, 16:9) before it lands in a slot. */
+  targetWidth?: number
+  targetHeight?: number
   total: number
   completed: number
   waiting: number
   failed: number
   slots: ImageSlot[]
+  /** 'flow' mode: full image prompts. 'search' mode: short search KEYWORDS
+   *  (the Google-search fetch engine queries these against the web). */
   prompts: string[]
   /** Visual style preamble prepended to every prompt — keeps the whole batch
-   *  looking like one movie instead of unrelated frames. */
+   *  looking like one movie instead of unrelated frames. (Flow mode only.) */
   styleDna?: string
   /** Source-of-truth script segments. Image N is anchored to chunks[N].text. */
   chunks: ImageChunk[]
@@ -303,6 +312,115 @@ async function generatePromptBatches(
   return results.flat()
 }
 
+// ─── Search-mode keyword generation (Google Images source) ───────────────────
+//
+// 'search' mode does NOT write image-generation prompts. The agent writes one
+// short Google SEARCH KEYWORD per chunk (3-7 words) — the fetch engine
+// (src/lib/autopilot/search-auto.ts) then queries the ZAI in-house image-search
+// service (real web photos, OSS-rehosted URLs) and downloads + normalizes each
+// match to the exact target size. Keywords are tiny → LLM calls are very fast.
+
+const KEYWORD_BATCH_SYSTEM = `You are a video photo-researcher preparing REAL-PHOTO searches. I will give you N sequential script chunks. For EACH chunk, write ONE short Google image-search query (3-7 words) that will find a REAL PHOTOGRAPH matching the LITERAL subject of that specific chunk.
+
+CRITICAL RULES (in priority order):
+1. LITERAL SUBJECT — capture the concrete subject + setting of the chunk. If the chunk says "do five pushups", the query is "person doing pushups on floor". If it says "she opened the door", the query is "woman opening a wooden door".
+2. CONCRETE nouns and verbs ONLY — no abstract words ("motivation", "success", "growth", "journey", "discipline" are FORBIDDEN).
+3. NO AI-prompt words — never "photorealistic", "cinematic", "16:9", "no watermark", "style", "lighting". These are search queries for real photos, not image-generation prompts.
+4. Photo helper words are allowed at the END: "photo", "aerial view", "close up".
+5. SHORT — 3 to 7 words per query. Landscapes/wide shots preferred by default.
+
+OUTPUT FORMAT:
+- Plain text only. One query per line. NO numbering, NO preamble, NO markdown.
+- Output EXACTLY N lines (one per chunk, in input order).
+
+EXAMPLE (chunks: "she poured water into a glass" / "the sun rose over the mountains"):
+woman pouring water into glass close up photo
+sunrise over mountain peaks aerial view`
+
+/** Fallback keyword for a chunk when the LLM batch failed: strip filler,
+ *  keep the first concrete words of the literal chunk text. */
+function fallbackKeyword(chunkText: string): string {
+  const FILLER = new Set([
+    'the', 'a', 'an', 'and', 'or', 'but', 'of', 'to', 'in', 'on', 'at', 'is',
+    'are', 'was', 'were', 'it', 'this', 'that', 'these', 'those', 'his', 'her',
+    'they', 'we', 'you', 'i', 'my', 'your', 'our', 'their', 'he', 'she', 'as',
+    'for', 'with', 'by', 'from', 'up', 'out', 'so', 'if', 'then', 'than', 'be',
+    'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would',
+    'can', 'could', 'just', 'about', 'into', 'over', 'after', 'before', 'every',
+    'there', 'what', 'when', 'where', 'which', 'who'
+  ])
+  const words = chunkText
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !FILLER.has(w.toLowerCase()))
+    .slice(0, 6)
+  return (words.length > 0 ? words.join(' ') : chunkText.slice(0, 40)) + ' photo'
+}
+
+async function generateOneKeywordBatch(batchChunks: ImageChunk[]): Promise<string[]> {
+  const chunkList = batchChunks.map((c, i) => `[Chunk ${i + 1}] ${c.text}`).join('\n')
+  const userContent = `CHUNKS (write ONE Google search query per chunk, EXACTLY ${batchChunks.length} queries):\n${chunkList}\n\nOutput ${batchChunks.length} queries, one per line, in input order:`
+
+  // 20 chunks × ~5 words ≈ tiny output — keyword batches are FAST.
+  const result = await callLLMWrapper(
+    { systemPrompt: KEYWORD_BATCH_SYSTEM, userContent },
+    {
+      tag: `search-keywords-batch-${batchChunks.length}`,
+      zaiMaxAttempts: 3,
+      cloudflareMaxAttempts: 3,
+      groqMaxAttempts: 2,
+      maxTokens: 900,
+      temperature: 0.5
+    }
+  )
+  const lines = result.text
+    .split('\n')
+    .map((l) => l.replace(/^\[\d+\]\s*|^\d+[\.)]\s*/, '').trim())
+    .filter((l) => l.length > 2 && l.length < 120)
+
+  // Pad missing keywords with literal chunk-derived fallbacks.
+  while (lines.length < batchChunks.length) {
+    lines.push(fallbackKeyword(batchChunks[lines.length].text))
+  }
+  return lines.slice(0, batchChunks.length)
+}
+
+/** Batched + parallel keyword generation (mirrors generatePromptBatches). */
+async function generateKeywordBatches(
+  chunks: ImageChunk[],
+  onProgress?: (done: number, total: number) => void
+): Promise<string[]> {
+  const batches: ImageChunk[][] = []
+  for (let i = 0; i < chunks.length; i += PROMPT_BATCH_SIZE) {
+    batches.push(chunks.slice(i, i + PROMPT_BATCH_SIZE))
+  }
+  const results: string[][] = new Array(batches.length)
+  let nextBatch = 0
+  let completed = 0
+
+  async function worker(): Promise<void> {
+    while (nextBatch < batches.length) {
+      const b = nextBatch++
+      try {
+        results[b] = await generateOneKeywordBatch(batches[b])
+      } catch (err) {
+        console.error(
+          `[images] Keyword batch ${b + 1}/${batches.length} failed:`,
+          err instanceof Error ? err.message : String(err)
+        )
+        results[b] = batches[b].map((c) => fallbackKeyword(c.text))
+      }
+      completed++
+      onProgress?.(completed, batches.length)
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(PROMPT_BATCH_PARALLEL, batches.length) }, () => worker())
+  )
+  return results.flat()
+}
+
 // ─── Local copy of voiceover's chunker (independent to avoid circular imports) ─
 
 function splitTextIntoChunksLocal(text: string, maxLength: number): string[] {
@@ -351,6 +469,11 @@ export async function POST(req: NextRequest) {
     /** Flow Prompt Studio visual direction (style / lighting / composition)
      *  steering the Style DNA + every image prompt of the batch. */
     visualDirection?: string
+    /** 'search' = real Google photos by keyword (no Style DNA, no image
+     *  prompts — keywords instead); 'flow' (default) = Google Flow AI images. */
+    mode?: 'flow' | 'search'
+    /** Search mode: target resolution for exact-size normalization. */
+    targetResolution?: '1080p' | '4k'
   }
   try {
     body = await req.json()
@@ -364,6 +487,9 @@ export async function POST(req: NextRequest) {
     const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const job: ImageJob = {
       id: jobId,
+      mode: body.mode === 'search' ? 'search' : 'flow',
+      targetWidth: body.mode === 'search' ? (body.targetResolution === '4k' ? 3840 : 1920) : undefined,
+      targetHeight: body.mode === 'search' ? (body.targetResolution === '4k' ? 2160 : 1080) : undefined,
       status: 'awaiting',
       total: prompts.length,
       completed: 0,
@@ -386,11 +512,19 @@ export async function POST(req: NextRequest) {
     const chunks = body.chunks.slice(0, MAX_IMAGES)
     const visualDirection =
       typeof body.visualDirection === 'string' ? body.visualDirection.slice(0, 500) : undefined
+    const mode: 'flow' | 'search' = body.mode === 'search' ? 'search' : 'flow'
+    // Search mode: EXACT target size for every fetched photo — the standard
+    // HD 1920×1080 (most common) or 4K Ultra HD 3840×2160, always 16:9.
+    const targetWidth = mode === 'search' ? (body.targetResolution === '4k' ? 3840 : 1920) : undefined
+    const targetHeight = mode === 'search' ? (body.targetResolution === '4k' ? 2160 : 1080) : undefined
     const targetCount = chunks.length
     const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const job: ImageJob = {
       id: jobId,
-      status: 'styling', // starts with Style DNA generation
+      mode,
+      targetWidth,
+      targetHeight,
+      status: 'styling', // flow: Style DNA first; search: straight to keywords
       total: targetCount,
       completed: 0,
       waiting: 0,
@@ -399,7 +533,10 @@ export async function POST(req: NextRequest) {
       prompts: [],
       chunks,
       createdAt: Date.now(),
-      currentLabel: 'Designing visual style for the video'
+      currentLabel:
+        mode === 'search'
+          ? 'Preparing Google search keywords'
+          : 'Designing visual style for the video'
     }
     jobs.set(jobId, job)
     processJob(job, { chunks, visualDirection }).catch((err) => {
@@ -408,9 +545,9 @@ export async function POST(req: NextRequest) {
       console.error(`[images] Job ${jobId} crashed:`, job.error)
     })
     console.log(
-      `[images] Job ${jobId} started (chunk-based): ${targetCount} chunks, prompt-gen runs in background${visualDirection ? `, visualDirection="${visualDirection.slice(0, 80)}"` : ''}`
+      `[images] Job ${jobId} started (chunk-based, mode=${mode}): ${targetCount} chunks${mode === 'search' ? `, exact target ${targetWidth}×${targetHeight}` : ', prompt-gen runs in background'}${visualDirection && mode === 'flow' ? `, visualDirection="${visualDirection.slice(0, 80)}"` : ''}`
     )
-    return NextResponse.json({ jobId, total: targetCount, prompts: [], chunks })
+    return NextResponse.json({ jobId, total: targetCount, mode, prompts: [], chunks })
   }
 
   // ── Branch B (LEGACY FALLBACK): caller passes text + durationSeconds ──
@@ -428,9 +565,13 @@ export async function POST(req: NextRequest) {
   }
   const legacyChunks = splitTextIntoChunksLocal(body.text, 80).map((text) => ({ text }))
   const targetCount = Math.min(MAX_IMAGES, legacyChunks.length)
+  const mode: 'flow' | 'search' = body.mode === 'search' ? 'search' : 'flow'
   const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const job: ImageJob = {
     id: jobId,
+    mode,
+    targetWidth: mode === 'search' ? (body.targetResolution === '4k' ? 3840 : 1920) : undefined,
+    targetHeight: mode === 'search' ? (body.targetResolution === '4k' ? 2160 : 1080) : undefined,
     status: 'styling',
     total: targetCount,
     completed: 0,
@@ -477,6 +618,9 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({
     jobId: job.id,
     status: job.status,
+    mode: job.mode,
+    targetWidth: job.targetWidth ?? null,
+    targetHeight: job.targetHeight ?? null,
     total: job.total,
     completed: job.completed,
     waiting: 0,
@@ -506,6 +650,51 @@ async function processJob(
   promptRequest?: { chunks: ImageChunk[]; visualDirection?: string }
 ): Promise<void> {
   fs.mkdirSync(path.join(IMAGE_DIR_ROOT, job.id), { recursive: true })
+
+  // ═══ SEARCH MODE — real Google photos by keyword ═════════════════════════
+  // No Style DNA, no image-generation prompts: the agent writes short
+  // search KEYWORDS (one per chunk), then the run pauses in 'awaiting' and
+  // the Google-search fetch engine (src/lib/autopilot/search-auto.ts) fills
+  // every slot with a real downloaded photo, normalized to the EXACT target
+  // size (1920×1080 / 3840×2160). The manual upload fallback still works.
+  if (job.mode === 'search' && job.status === 'styling' && promptRequest) {
+    const totalBatches = Math.ceil(promptRequest.chunks.length / PROMPT_BATCH_SIZE)
+    job.promptBatchesTotal = totalBatches
+    job.promptBatchesDone = 0
+    job.status = 'prompting'
+    job.currentLabel = `Writing Google search keywords (batch 0/${totalBatches})`
+    console.log(`[images] Job ${job.id} (search mode) — writing ${totalBatches} keyword batch(es), target ${job.targetWidth}×${job.targetHeight}`)
+  }
+
+  if (job.mode === 'search' && job.status === 'prompting' && promptRequest) {
+    try {
+      const keywords = await generateKeywordBatches(promptRequest.chunks, (done, total) => {
+        job.promptBatchesDone = done
+        job.promptBatchesTotal = total
+        job.currentLabel = `Writing Google search keywords (batch ${done}/${total})`
+      })
+      job.prompts = keywords
+      job.total = keywords.length
+      job.slots = keywords.map((_, i) => ({
+        index: i,
+        status: 'pending' as const,
+        chunkText: promptRequest.chunks[i]?.text ?? ''
+      }))
+      job.status = 'awaiting'
+      job.currentLabel = `${keywords.length} search keywords ready — fetching real Google images (${job.targetWidth}×${job.targetHeight})`
+      console.log(
+        `[images] Job ${job.id} keywords ready: ${keywords.length} queries — GOOGLE SEARCH FETCH (real photos, no generation)`
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      job.status = 'error'
+      job.error = `Keyword generation failed: ${msg.slice(0, 200)}`
+      console.error(`[images] Job ${job.id} keyword-gen failed:`, msg)
+    }
+    return
+  }
+
+  // ═══ FLOW MODE — AI-generated images via Google Flow handoff ═════════════
 
   // ── Phase 0: Style DNA generation (one LLM call, ~3s) ──
   if (job.status === 'styling' && promptRequest) {
@@ -573,16 +762,13 @@ async function processJob(
     }
   }
 
-  // ── Phase 2: FLOW HANDOFF — no automatic image generation ─────────────────
+  // ── Phase 2: HANDOFF — no automatic image generation in 'flow' mode ──────
   //
-  // The 3-tier automatic chain (Pexels → Unsplash → Z.ai) was REMOVED at the
-  // user's request — Google Flow (https://labs.google/fx/tools/flow) is now the
-  // ONLY image source. Flow has no public API, so after the prompts are
-  // written the job simply parks in 'awaiting': the user generates the images
-  // in Flow with their own account and uploads them via
-  // POST /api/autopilot/flow-upload. Video assembly then resumes via
-  // POST /api/autopilot/flow-finish. Everything else below this point is the
-  // server-side machinery for those uploads.
+  // 'flow' mode: after the prompts are written the job parks in 'awaiting':
+  // images are AI-generated in Google Flow (bridge automation or the manual
+  // copy-paste-upload handoff). 'search' mode parked above — its slots are
+  // filled by the Google-search fetch engine. Everything below this point is
+  // the shared server-side machinery for uploaded/engine-saved images.
 }
 
 // ─── Flow upload helpers (exported for /api/autopilot/flow-upload) ────────────
@@ -599,17 +785,58 @@ export function emptyFlowSlots(jobId: string): number[] {
   return job.slots.filter((s) => s.status === 'pending').map((s) => s.index)
 }
 
+/** Mark a slot failed (e.g. the search engine could not find/download a
+ *  photo for it) and refresh the aggregate counters. Used by the Google
+ *  search fetch engine — keeps live.images honest about failed slots. */
+export function markFlowSlotError(jobId: string, slotIndex: number, error: string): void {
+  const job = jobs.get(jobId)
+  if (!job) return
+  const slot = job.slots[slotIndex]
+  if (!slot) return
+  slot.status = 'error'
+  slot.error = error.slice(0, 200)
+  recomputeFlowCounters(job)
+}
+
+/** Reset every ERROR slot back to pending (search-engine restart: the user
+ *  explicitly asks to retry the slots that failed — usually transient
+ *  upstream hiccups that recover on a second pass). Returns the count. */
+export function resetFlowSlotErrors(jobId: string): number {
+  const job = jobs.get(jobId)
+  if (!job) return 0
+  let n = 0
+  for (const slot of job.slots) {
+    if (slot.status === 'error') {
+      slot.status = 'pending'
+      slot.error = undefined
+      n++
+    }
+  }
+  if (n > 0) recomputeFlowCounters(job)
+  return n
+}
+
 /** Recompute the aggregate counters on an image job after slot changes. */
 function recomputeFlowCounters(job: ImageJob): void {
   job.completed = job.slots.filter((s) => s.status === 'done').length
   job.failed = job.slots.filter((s) => s.status === 'error').length
-  job.currentLabel = `${job.completed}/${job.total} images received from Google Flow`
+  job.currentLabel =
+    job.mode === 'search'
+      ? `${job.completed}/${job.total} real images fetched from Google search (${job.targetWidth}×${job.targetHeight})`
+      : `${job.completed}/${job.total} images received from Google Flow`
 }
 
 /**
- * Save ONE uploaded image into its slot. The buffer is normalized to JPEG via
- * FFmpeg (any input format Flow exports — PNG/JPG/WebP — becomes ${index}.jpg,
- * which the video pipeline reads). Rejects on invalid/corrupt images.
+ * Save ONE image into its slot. The buffer is normalized to JPEG via
+ * FFmpeg (any input format — PNG/JPG/WebP — becomes ${index}.jpg, which the
+ * video pipeline reads).
+ *
+ * FLOW-mode jobs keep the native resolution (the video pipeline's Pass-1
+ * does its own scale/crop).
+ * SEARCH-mode jobs normalize to the EXACT target size (1920×1080 Full HD or
+ * 3840×2160 4K, 16:9): scale to cover + center-crop, so every photo lands
+ * at precisely the size the user asked for.
+ * Rejects on invalid/corrupt images.
  */
 export async function saveFlowImage(
   jobId: string,
@@ -631,12 +858,24 @@ export async function saveFlowImage(
   const tmpPath = path.join(dir, `upload-${slotIndex}-${Date.now()}.${ext}`)
   fs.writeFileSync(tmpPath, buf)
 
+  // Search mode → exact-size cover-crop; Flow mode → native resolution.
+  const targetSize =
+    job.mode === 'search' && job.targetWidth && job.targetHeight
+      ? { w: job.targetWidth, h: job.targetHeight }
+      : null
+  const ffArgs = ['-y', '-i', tmpPath]
+  if (targetSize) {
+    // Scale to COVER the target (never smaller, AR preserved) + center-crop
+    // to EXACTLY WxH — e.g. 1920×1080 / 3840×2160, always 16:9.
+    ffArgs.push(
+      '-vf',
+      `scale=${targetSize.w}:${targetSize.h}:force_original_aspect_ratio=increase,crop=${targetSize.w}:${targetSize.h}`
+    )
+  }
+  ffArgs.push('-frames:v', '1', '-q:v', '2', outPath)
+
   try {
-    // -frames:v 1 + -q:v 2 → single-frame, high-quality JPEG. The pipeline's
-    // Pass-1 does its own scale/crop, so native resolution is preserved here.
-    await execFileAsync('ffmpeg', ['-y', '-i', tmpPath, '-frames:v', '1', '-q:v', '2', outPath], {
-      timeout: 30_000
-    })
+    await execFileAsync('ffmpeg', ffArgs, { timeout: 60_000 })
     if (!fs.existsSync(outPath) || fs.statSync(outPath).size < 1000) {
       throw new Error('FFmpeg produced no usable output.')
     }
@@ -709,8 +948,13 @@ export function finalizeFlowImages(jobId: string): { ok: boolean; total?: number
   }))
   job.status = 'done'
   job.doneAt = Date.now()
-  job.currentLabel = `${n} images received from Google Flow — video assembly starting`
-  console.log(`[images] Job ${jobId} FLOW HANDOFF COMPLETE — ${n} images compacted to slots 0..${n - 1}`)
+  job.currentLabel =
+    job.mode === 'search'
+      ? `${n} real Google images ready (${job.targetWidth}×${job.targetHeight}) — video assembly starting`
+      : `${n} images received from Google Flow — video assembly starting`
+  console.log(
+    `[images] Job ${jobId} HANDOFF COMPLETE (${job.mode}) — ${n} images compacted to slots 0..${n - 1}`
+  )
   return { ok: true, total: n }
 }
 

@@ -1,16 +1,26 @@
 // ── AutoTube Autopilot — shared types ─────────────────────────────────────────
 //
-// The Autopilot pipeline (Flow-only image mode):
-//   user script → rewrite → voiceover → Flow-Studio image prompts →
-//   [PAUSE: user generates images in Google Flow and uploads them] →
-//   video assembly → finished MP4
+// The Autopilot pipeline (two image sources):
 //
-// Google Flow (https://labs.google/fx/tools/flow) has NO public API, so the
-// image stage is a compliant handoff: the autopilot writes every prompt,
-// the user generates the images in Flow with their own account, then
-// batch-uploads them here. Video assembly then resumes automatically.
-// The previous automatic image providers (Pexels / Unsplash / Z.ai) were
-// REMOVED at the user's request — Flow is now the only image source.
+//   user script → rewrite → voiceover → [IMAGE SOURCE] → video assembly → MP4
+//
+// IMAGE SOURCE 'flow'   — Flow Prompt Studio writes full image prompts; the run
+//                         pauses ('awaiting_images') and images are AI-generated
+//                         in Google Flow (labs.google/fx/tools/flow — no public
+//                         API): via the Flow Bridge automation or the manual
+//                         copy-paste-upload handoff.
+// IMAGE SOURCE 'search' — the agent writes short Google search KEYWORDS (no
+//                         image prompts, no generation): a server-side engine
+//                         searches the web (ZAI in-house image-search service),
+//                         picks REAL PHOTOS matching each narration chunk,
+//                         downloads them and normalizes every image to the EXACT
+//                         target size (1920×1080 Full HD / 3840×2160 4K, 16:9)
+//                         before video assembly. No Google login, no generation
+//                         → the fastest hands-off path.
+//
+// The previous automatic image providers (Pexels / Unsplash / Z.ai) were REMOVED
+// at the user's request — Flow (AI) and Google image search (real photos) are
+// the only two image sources.
 
 /** The five pipeline stages, in execution order. */
 export type AutopilotStageKey = 'rewrite' | 'voiceover' | 'prompts' | 'images' | 'video'
@@ -30,8 +40,15 @@ export interface AutopilotStage {
 export type MusicChoice = 'none' | 'calm' | 'ambient' | 'upbeat'
 export type ResolutionChoice = '1080p' | '4k'
 
+/** Which source fills the image slots of a run. */
+export type ImageSource = 'flow' | 'search'
+
 /** User-facing production settings for one autopilot run. */
 export interface AutopilotSettings {
+  /** Where the images come from: 'flow' = AI-generated in Google Flow
+   *  (needs the one-time Google sign-in), 'search' = real photos fetched
+   *  from Google search by keyword (no sign-in, no generation — fastest). */
+  imageSource: ImageSource
   /** Edge-TTS neural voice id (validated by /api/voiceover). */
   voice: string
   /** Narration speed multiplier. */
@@ -86,8 +103,12 @@ export interface ImageSlotLive {
 
 export interface ImagesLive {
   jobId: string | null
-  /** 'awaiting' = prompts written, waiting for the user's Google Flow uploads. */
+  /** 'awaiting' = prompts/keywords ready, waiting for images (generation in
+   *  Google Flow for the 'flow' source, or the server-side Google-search
+   *  fetch engine for the 'search' source). */
   status: 'idle' | 'styling' | 'prompting' | 'awaiting' | 'done' | 'error'
+  /** Which image source this run uses ('search' = real Google photos). */
+  source?: ImageSource
   total: number
   completed: number
   failed: number
@@ -98,7 +119,8 @@ export interface ImagesLive {
   /** The Flow-Prompt-Studio-derived Style DNA steering every image. */
   styleDna: string | null
   slots: ImageSlotLive[]
-  /** Full prompt list — present once prompts are ready (Flow handoff UI). */
+  /** Full prompt list ('flow' source) or search-keyword list ('search'
+   *  source) — present once ready (handoff / keyword UI). */
   prompts?: string[]
   error?: string
 }
@@ -189,5 +211,15 @@ export const STAGE_LABELS: Record<AutopilotStageKey, string> = {
   voiceover: 'Generating voiceover',
   prompts: 'Flow Studio · writing image prompts',
   images: 'Google Flow · image handoff',
+  video: 'Assembling final video'
+}
+
+/** Search-mode overrides for STAGE_LABELS (keywords instead of prompts,
+ *  real Google photos instead of AI generation). Applied per-job at creation. */
+export const STAGE_LABELS_SEARCH: Record<AutopilotStageKey, string> = {
+  rewrite: 'Rewriting script',
+  voiceover: 'Generating voiceover',
+  prompts: 'Google Images · writing search keywords',
+  images: 'Google Images · fetching real photos',
   video: 'Assembling final video'
 }

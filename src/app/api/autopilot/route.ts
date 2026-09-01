@@ -18,8 +18,14 @@ import {
   LIGHTING_OPTIONS,
   COMPOSITION_OPTIONS
 } from '@/lib/flow-studio/types'
-import { type AutopilotSettings, type AutopilotSnapshot } from '@/lib/autopilot/types'
+import {
+  STAGE_LABELS_SEARCH,
+  type AutopilotSettings,
+  type AutopilotSnapshot,
+  type ImageSource
+} from '@/lib/autopilot/types'
 import { startFlowAuto } from '@/lib/autopilot/flow-auto'
+import { startSearchAuto } from '@/lib/autopilot/search-auto'
 import {
   autopilotJobs,
   beginStage,
@@ -57,6 +63,7 @@ const ALLOWED_VOICES = new Set([
 const ALLOWED_SPEEDS = new Set([0.85, 1.0, 1.15, 1.3])
 const ALLOWED_MUSIC = new Set(['none', 'calm', 'ambient', 'upbeat'])
 const ALLOWED_RESOLUTIONS = new Set(['1080p', '4k'])
+const ALLOWED_SOURCES = new Set(['flow', 'search'])
 
 // Per-stage poll cadence + hard deadlines. Stages 1-3 only — the video stage
 // (and its deadline) live in the store's runVideoStage, resumed after the
@@ -332,28 +339,34 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
 
     // ═══ Stage 3 + 4 — FLOW STUDIO PROMPTS → GOOGLE FLOW HANDOFF ═══════════
     //
-    // One image job covers the prompt-writing UI stage:
-    //   'styling'/'prompting' → stage 3 active (Flow Studio engine writes the
-    //                            Style DNA + per-chunk prompts, batched 20/20)
+    // One image job covers the keyword/prompt-writing UI stage:
+    //   'styling'/'prompting' → stage 3 active (Flow mode: Style DNA +
+    //                            per-chunk prompts; Search mode: short Google
+    //                            search keywords — no Style DNA, much faster)
     //   'awaiting'            → stage 3 done, stage 4 active. The pipeline
-    //                            PAUSES: the user generates the images in
-    //                            Google Flow (labs.google/fx/tools/flow — no
-    //                            public API exists, this handoff is the only
-    //                            compliant path) and uploads them via
-    //                            POST /api/autopilot/flow-upload. Video
-    //                            assembly resumes via
-    //                            POST /api/autopilot/flow-finish.
+    //                            PAUSES:
+    //   • flow   — images are AI-generated in Google Flow (no public API):
+    //              via the Flow Bridge automation or the manual handoff.
+    //   • search — the Google Images fetch engine fills every slot with REAL
+    //              photos (exact 1920×1080 / 3840×2160, 16:9) — no login, no
+    //              generation; it auto-starts the moment the run pauses.
+    // Video assembly then resumes via POST /api/autopilot/flow-finish.
+    const isSearch = job.settings.imageSource === 'search'
     beginStage(
       job,
       'prompts',
-      'Flow Studio is designing the visual direction (Style DNA)…'
+      isSearch
+        ? 'Writing Google search keywords (one real-photo query per chunk)…'
+        : 'Flow Studio is designing the visual direction (Style DNA)…'
     )
-    const visualDirection = buildVisualDirection(job.settings)
+    const visualDirection = isSearch ? undefined : buildVisualDirection(job.settings)
     const imgStart = await callRoute(
       imagesPOST,
       jsonPOST(`${INTERNAL_BASE}/api/images`, {
         chunks: voiceover.chunks,
-        visualDirection
+        visualDirection,
+        mode: isSearch ? 'search' : 'flow',
+        targetResolution: job.settings.resolution
       })
     )
     const imgStartData = imgStart.json as unknown as ImagesStartData | undefined
@@ -435,9 +448,11 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           updateStage(
             job,
             'prompts',
-            visualDirection
-              ? `Flow Studio is blending your visual direction (${visualDirection}) into the Style DNA…`
-              : 'Flow Studio is designing the visual style (Style DNA)…'
+            isSearch
+              ? 'Preparing Google search keywords…'
+              : visualDirection
+                ? `Flow Studio is blending your visual direction (${visualDirection}) into the Style DNA…`
+                : 'Flow Studio is designing the visual style (Style DNA)…'
           )
         } else if (data.status === 'prompting') {
           const done = data.promptBatchesDone ?? 0
@@ -445,26 +460,43 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           updateStage(
             job,
             'prompts',
-            `Writing image prompts — batch ${Math.min(done + 1, total || 1)}/${total || '?'} (20 chunks per batch)`,
+            isSearch
+              ? `Writing Google search keywords — batch ${Math.min(done + 1, total || 1)}/${total || '?'}`
+              : `Writing image prompts — batch ${Math.min(done + 1, total || 1)}/${total || '?'} (20 chunks per batch)`,
             total > 0 ? Math.round((done / total) * 100) : null
           )
         } else if (data.status === 'awaiting' || data.status === 'done') {
-          // Prompts are ready → finish stage 3, pause stage 4 at the handoff.
+          // Keywords/prompts are ready → finish stage 3, pause stage 4.
           if (data.prompts?.length) {
             job.artifacts.promptsSample = data.prompts.slice(0, 3)
             job.live.images.prompts = data.prompts
           }
-          finishStage(
-            job,
-            'prompts',
-            `${data.total} Flow-Studio prompts ready — every image anchored to its exact narration chunk.`
-          )
-          beginStage(
-            job,
-            'images',
-            `Waiting for your Google Flow images — ${data.total} prompts are ready to copy.`
-          )
-          job.live.images.currentLabel = 'Prompts ready — generate images in Google Flow, then upload them here'
+          if (isSearch) {
+            const size = job.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'
+            finishStage(
+              job,
+              'prompts',
+              `${data.total} Google search keywords ready — the engine now fetches real matching photos (${size}).`
+            )
+            beginStage(
+              job,
+              'images',
+              `Fetching real Google images — ${data.total} keywords, exact ${size}, no sign-in needed.`
+            )
+            job.live.images.currentLabel = `Keywords ready — fetching ${data.total} real photos from Google search (${size})`
+          } else {
+            finishStage(
+              job,
+              'prompts',
+              `${data.total} Flow-Studio prompts ready — every image anchored to its exact narration chunk.`
+            )
+            beginStage(
+              job,
+              'images',
+              `Waiting for your Google Flow images — ${data.total} prompts are ready to copy.`
+            )
+            job.live.images.currentLabel = 'Prompts ready — generate images in Google Flow, then upload them here'
+          }
 
           // Store the resume context (server-side only) and pause the run.
           job.resume = {
@@ -477,18 +509,28 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           job.status = 'awaiting_images'
           job.artifacts.imageCount = 0
           console.log(
-            `[autopilot ${job.id}] AWAITING FLOW IMAGES — ${data.total} prompts ready (image job ${imgStartData.jobId}); run paused until uploads finish`
+            `[autopilot ${job.id}] AWAITING IMAGES (${isSearch ? 'google-search' : 'flow'}) — ${data.total} ${isSearch ? 'keywords' : 'prompts'} ready (image job ${imgStartData.jobId}); run paused`
           )
-          // SERVER-SIDE AUTOPILOT: try to start the Flow-auto engine right
-          // here — no browser round-trip needed. If the bridge is ready +
-          // logged in, every image slot fills by itself (works for every
-          // concurrent user too — engines are keyed per run). If the bridge
-          // is offline or needs login, this returns not-ok silently and the
-          // run waits for the panel / manual handoff as before.
+          // SERVER-SIDE AUTOPILOT — start the right engine the moment the run
+          // pauses, no browser round-trip needed (works for every concurrent
+          // user too — engines are keyed per run):
+          //   • search mode → the Google Images fetch engine ALWAYS can run
+          //     (plain service call — no bridge, no Google login). This is the
+          //     fully hands-off fast path.
+          //   • flow mode → the Flow Bridge engine, which only works when the
+          //     bridge is online + logged in; otherwise the run waits for the
+          //     panel / manual handoff as before (best-effort, silent).
           try {
-            const auto = await startFlowAuto(job.id)
-            if (auto.ok) {
-              console.log(`[autopilot ${job.id}] Flow-auto engine started server-side`)
+            if (isSearch) {
+              const auto = await startSearchAuto(job.id)
+              if (auto.ok) {
+                console.log(`[autopilot ${job.id}] Google Images fetch engine started server-side`)
+              }
+            } else {
+              const auto = await startFlowAuto(job.id)
+              if (auto.ok) {
+                console.log(`[autopilot ${job.id}] Flow-auto engine started server-side`)
+              }
             }
           } catch {
             /* engine start is best-effort — the pause UI remains the fallback */
@@ -572,6 +614,10 @@ export async function POST(req: NextRequest) {
     (STYLE_OPTIONS.some((o) => o.id === raw.visualStyle) || raw.visualStyle === 'custom')
       ? raw.visualStyle
       : 'cinematic'
+  const imageSource: ImageSource =
+    typeof raw.imageSource === 'string' && ALLOWED_SOURCES.has(raw.imageSource)
+      ? (raw.imageSource as ImageSource)
+      : 'flow'
   const lighting =
     typeof raw.lighting === 'string' && LIGHTING_OPTIONS.some((o) => o.id === raw.lighting)
       ? raw.lighting
@@ -583,6 +629,7 @@ export async function POST(req: NextRequest) {
       : 'medium-shot'
 
   const settings: AutopilotSettings = {
+    imageSource,
     voice,
     speed,
     visualStyle,
@@ -645,6 +692,7 @@ export async function POST(req: NextRequest) {
       },
       images: {
         jobId: null,
+        source: imageSource,
         status: 'idle',
         total: 0,
         completed: 0,
@@ -667,11 +715,17 @@ export async function POST(req: NextRequest) {
   }
   autopilotJobs.set(job.id, job)
 
+  // Search mode: relabel the prompts/images stages — keywords instead of
+  // prompts, real Google photos instead of Flow AI generation.
+  if (imageSource === 'search') {
+    for (const s of job.stages) s.label = STAGE_LABELS_SEARCH[s.key]
+  }
+
   // Fire-and-forget — the browser polls GET /api/autopilot?id=
   void runAutopilot(job, transcript)
 
   console.log(
-    `[autopilot ${job.id}] STARTED (Flow mode) — ${transcript.length} chars, voice=${settings.voice}, style=${settings.visualStyle}/${settings.lighting}/${settings.composition}, music=${settings.music}`
+    `[autopilot ${job.id}] STARTED (${imageSource === 'search' ? 'Google Images mode — real photos, no sign-in' : 'Flow mode'}) — ${transcript.length} chars, voice=${settings.voice}${imageSource === 'search' ? `, resolution=${settings.resolution}` : `, style=${settings.visualStyle}/${settings.lighting}/${settings.composition}`}, music=${settings.music}`
   )
 
   return NextResponse.json({ autopilotId: job.id })

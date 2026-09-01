@@ -33,10 +33,14 @@ export const dynamic = 'force-dynamic'
 const MAX_FILE_BYTES = 25 * 1024 * 1024 // 25 MB per image — Imagen exports are far smaller
 
 /** Mirror the image job's state onto the autopilot job's live.images.
- *  Shared by the manual upload path AND the Flow Bridge auto-generation
- *  engine (src/lib/autopilot/flow-auto.ts) so both keep live.images in
+ *  Shared by the manual upload path, the Flow Bridge auto-generation engine
+ *  (src/lib/autopilot/flow-auto.ts) AND the Google Images fetch engine
+ *  (src/lib/autopilot/search-auto.ts) so all three keep live.images in
  *  lockstep. */
-export function mirrorToAutopilot(job: AutopilotJobInternal, via: 'manual' | 'bridge' = 'manual'): void {
+export function mirrorToAutopilot(
+  job: AutopilotJobInternal,
+  via: 'manual' | 'bridge' | 'search' = 'manual'
+): void {
   const imageJob = job.live.images.jobId ? getFlowImageJob(job.live.images.jobId) : undefined
   if (!imageJob) return
   job.live.images.status = imageJob.status
@@ -53,10 +57,18 @@ export function mirrorToAutopilot(job: AutopilotJobInternal, via: 'manual' | 'br
     error: s.error
   }))
   job.artifacts.imageCount = imageJob.completed
-  const detail =
-    via === 'bridge'
-      ? `Flow Bridge auto-generation — ${imageJob.completed}/${imageJob.total} images generated in the real Google Flow.`
-      : `Google Flow handoff — ${imageJob.completed}/${imageJob.total} images received. Upload more, or press “Assemble video” when ready.`
+  let detail: string
+  if (via === 'search') {
+    const size =
+      imageJob.targetWidth && imageJob.targetHeight
+        ? ` (${imageJob.targetWidth}×${imageJob.targetHeight})`
+        : ''
+    detail = `Google Images fetch — ${imageJob.completed}/${imageJob.total} real photos downloaded & normalized${size}.`
+  } else if (via === 'bridge') {
+    detail = `Flow Bridge auto-generation — ${imageJob.completed}/${imageJob.total} images generated in the real Google Flow.`
+  } else {
+    detail = `Image handoff — ${imageJob.completed}/${imageJob.total} images received. Upload more, or press “Assemble video” when ready.`
+  }
   updateStage(
     job,
     'images',
