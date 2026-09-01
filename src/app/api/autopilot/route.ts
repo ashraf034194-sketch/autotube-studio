@@ -22,7 +22,8 @@ import {
   STAGE_LABELS_SEARCH,
   type AutopilotSettings,
   type AutopilotSnapshot,
-  type ImageSource
+  type ImageSource,
+  type ScriptMode
 } from '@/lib/autopilot/types'
 import { startFlowAuto } from '@/lib/autopilot/flow-auto'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
@@ -64,6 +65,7 @@ const ALLOWED_SPEEDS = new Set([0.85, 1.0, 1.15, 1.3])
 const ALLOWED_MUSIC = new Set(['none', 'calm', 'ambient', 'upbeat'])
 const ALLOWED_RESOLUTIONS = new Set(['1080p', '4k'])
 const ALLOWED_SOURCES = new Set(['flow', 'search'])
+const ALLOWED_SCRIPT_MODES = new Set(['rewrite', 'asis'])
 
 // Per-stage poll cadence + hard deadlines. Stages 1-3 only — the video stage
 // (and its deadline) live in the store's runVideoStage, resumed after the
@@ -164,12 +166,31 @@ interface ImagesStartData { jobId: string; total: number }
 
 async function runAutopilot(job: AutopilotJobInternal, transcript: string): Promise<void> {
   try {
-    // ═══ Stage 1 — REWRITE ══════════════════════════════════════════════════
-    beginStage(job, 'rewrite', 'Starting the script doctor…')
+    // ═══ Stage 1 — REWRITE (or SKIP) ════════════════════════════════════════
     const originalWordCount = transcript.trim().split(/\s+/).length
     job.artifacts.originalWordCount = originalWordCount
 
-    const rewriteStart = await callRoute(
+    // The narration script the voiceover will read — either the LLM-polished
+    // rewrite or, when the user chose "Skip rewrite", the VERBATIM pasted
+    // script (zero LLM rewrite calls: no script-doctor latency, no provider
+    // rate-limit waits at this stage).
+    let finalScript: string
+
+    if (job.settings.scriptMode === 'asis') {
+      beginStage(job, 'rewrite', 'Skipping the script doctor — using your script as-is…')
+      job.artifacts.rewrittenScript = transcript
+      job.artifacts.rewrittenWordCount = originalWordCount
+      job.artifacts.vocabularyOverlap = 100
+      finishStage(
+        job,
+        'rewrite',
+        `Your script is being used as-is — ${originalWordCount.toLocaleString()} words, zero LLM rewrite calls.`
+      )
+      finalScript = transcript
+    } else {
+      beginStage(job, 'rewrite', 'Starting the script doctor…')
+
+      const rewriteStart = await callRoute(
       rewritePOST,
       jsonPOST(`${INTERNAL_BASE}/api/rewrite`, { transcript })
     )
@@ -251,13 +272,15 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
       'rewrite',
       `Fresh script ready — ${rewritten.rewrittenWordCount.toLocaleString()} words, ${rewritten.vocabularyOverlap}% vocabulary overlap with the source.`
     )
+      finalScript = rewritten.rewritten
+    }
 
     // ═══ Stage 2 — VOICEOVER ════════════════════════════════════════════════
     beginStage(job, 'voiceover', 'Starting neural narration…')
     const voStart = await callRoute(
       voiceoverPOST,
       jsonPOST(`${INTERNAL_BASE}/api/voiceover`, {
-        text: rewritten.rewritten,
+        text: finalScript,
         voice: job.settings.voice,
         speed: job.settings.speed
       })
@@ -509,7 +532,7 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
             audioBase64: voiceover.audioBase64,
             mimeType: voiceover.mimeType,
             audioDuration: voiceover.durationSeconds,
-            script: rewritten.rewritten,
+            script: finalScript,
             // WORD-SYNCED TRIPLE-LOCK: the voiceover's own chunk timings +
             // per-word timings flow into the video stage (exact durations +
             // word-by-word karaoke captions).
@@ -628,6 +651,10 @@ export async function POST(req: NextRequest) {
     typeof raw.imageSource === 'string' && ALLOWED_SOURCES.has(raw.imageSource)
       ? (raw.imageSource as ImageSource)
       : 'flow'
+  const scriptMode: ScriptMode =
+    typeof raw.scriptMode === 'string' && ALLOWED_SCRIPT_MODES.has(raw.scriptMode)
+      ? (raw.scriptMode as ScriptMode)
+      : 'rewrite'
   const lighting =
     typeof raw.lighting === 'string' && LIGHTING_OPTIONS.some((o) => o.id === raw.lighting)
       ? raw.lighting
@@ -640,6 +667,7 @@ export async function POST(req: NextRequest) {
 
   const settings: AutopilotSettings = {
     imageSource,
+    scriptMode,
     voice,
     speed,
     visualStyle,
@@ -730,12 +758,17 @@ export async function POST(req: NextRequest) {
   if (imageSource === 'search') {
     for (const s of job.stages) s.label = STAGE_LABELS_SEARCH[s.key]
   }
+  // Skip-rewrite mode: honest stage-1 label — no "Rewriting script" claim.
+  if (scriptMode === 'asis') {
+    const rewriteStage = job.stages.find((s) => s.key === 'rewrite')
+    if (rewriteStage) rewriteStage.label = 'Script (as-is — rewrite skipped)'
+  }
 
   // Fire-and-forget — the browser polls GET /api/autopilot?id=
   void runAutopilot(job, transcript)
 
   console.log(
-    `[autopilot ${job.id}] STARTED (${imageSource === 'search' ? 'Google Images mode — real photos, no sign-in' : 'Flow mode'}) — ${transcript.length} chars, voice=${settings.voice}${imageSource === 'search' ? `, resolution=${settings.resolution}` : `, style=${settings.visualStyle}/${settings.lighting}/${settings.composition}`}, music=${settings.music}`
+    `[autopilot ${job.id}] STARTED (${imageSource === 'search' ? 'Google Images mode — real photos, no sign-in' : 'Flow mode'}${scriptMode === 'asis' ? ', script as-is (rewrite skipped)' : ''}) — ${transcript.length} chars, voice=${settings.voice}${imageSource === 'search' ? `, resolution=${settings.resolution}` : `, style=${settings.visualStyle}/${settings.lighting}/${settings.composition}`}, music=${settings.music}`
   )
 
   return NextResponse.json({ autopilotId: job.id })

@@ -43,12 +43,24 @@ export type ResolutionChoice = '1080p' | '4k'
 /** Which source fills the image slots of a run. */
 export type ImageSource = 'flow' | 'search'
 
+/** How the narration script is prepared before the voiceover.
+ *  'rewrite' = the script doctor LLM polishes the pasted script (default —
+ *  hooks, pacing, YouTube-style narration).
+ *  'asis'    = "Skip rewrite" — the pasted script is used VERBATIM: zero LLM
+ *  rewrite calls, the run starts at the voiceover instantly (also immune to
+ *  provider rate-limits at this stage). */
+export type ScriptMode = 'rewrite' | 'asis'
+
 /** User-facing production settings for one autopilot run. */
 export interface AutopilotSettings {
   /** Where the images come from: 'flow' = AI-generated in Google Flow
    *  (needs the one-time Google sign-in), 'search' = real photos fetched
    *  from Google search by keyword (no sign-in, no generation — fastest). */
   imageSource: ImageSource
+  /** How the script is prepared: 'rewrite' = LLM script doctor polishes it,
+   *  'asis' = "Skip rewrite" — use the pasted script verbatim (no LLM calls,
+   *  instant voiceover start). */
+  scriptMode: ScriptMode
   /** Edge-TTS neural voice id (validated by /api/voiceover). */
   voice: string
   /** Narration speed multiplier. */

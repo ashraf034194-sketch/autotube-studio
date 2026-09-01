@@ -42,7 +42,9 @@ import {
   RefreshCw,
   Mail,
   Smartphone,
-  QrCode
+  QrCode,
+  PenLine,
+  SkipForward
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -124,6 +126,40 @@ const RESOLUTION_OPTIONS = [
   { value: '4k', label: '4K · Ultra HD (slow)' }
 ]
 
+/** The two script-preparation modes — the user's requested choice:
+ *  1. AI Rewrite (default) — the script doctor LLM polishes the pasted
+ *     script (hooks, pacing, YouTube-style narration).
+ *  2. Skip Rewrite — the pasted script is used VERBATIM: zero LLM rewrite
+ *     calls, the voiceover starts instantly, immune to provider
+ *     rate-limits at this stage. */
+const SCRIPT_MODE_OPTIONS: {
+  value: 'rewrite' | 'asis'
+  title: string
+  tagline: string
+  bullets: string[]
+}[] = [
+  {
+    value: 'rewrite',
+    title: 'AI Rewrite · Script Doctor',
+    tagline: 'LLM polishes your script — hooks & pacing',
+    bullets: [
+      'YouTube-style narration + strong hooks',
+      'Vocabulary refreshed, meaning preserved',
+      'Uses LLM capacity (waits if providers are busy)'
+    ]
+  },
+  {
+    value: 'asis',
+    title: 'Skip Rewrite · My Script As-Is',
+    tagline: 'Use my script verbatim — zero LLM calls',
+    bullets: [
+      'Narration = exactly what you pasted',
+      'Voiceover starts instantly',
+      'No rewrite rate-limit waits ever'
+    ]
+  }
+]
+
 /** The two image sources — the user's requested choice:
  *  1. AI Images (Google Flow) — generated in the user's own Flow account
  *     (needs the one-time Google sign-in).
@@ -160,6 +196,7 @@ const IMAGE_SOURCE_OPTIONS: {
 
 const DEFAULT_SETTINGS: AutopilotSettings = {
   imageSource: 'flow',
+  scriptMode: 'rewrite',
   voice: 'en-US-ChristopherNeural',
   speed: 1.0,
   visualStyle: 'cinematic',
@@ -619,6 +656,75 @@ export default function Home() {
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-5">
+                  {/* Script preparation — rewrite (LLM) vs skip (verbatim) */}
+                  <fieldset className="space-y-3" disabled={busy}>
+                    <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                      <PenLine className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                      Script Preparation — pick one
+                    </legend>
+                    <div className="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Script preparation">
+                      {SCRIPT_MODE_OPTIONS.map((opt) => {
+                        const selected = settings.scriptMode === opt.value
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() => update('scriptMode', opt.value)}
+                            className={`min-w-0 rounded-lg border p-3 text-left transition-colors ${
+                              selected
+                                ? opt.value === 'asis'
+                                  ? 'border-emerald-500/60 bg-emerald-500/10'
+                                  : 'border-amber-500/60 bg-amber-500/10'
+                                : 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700 hover:bg-zinc-900/60'
+                            }`}
+                          >
+                            <p className="flex items-center gap-2 text-sm font-semibold">
+                              {opt.value === 'rewrite' ? (
+                                <WandSparkles
+                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-amber-400' : 'text-zinc-500'}`}
+                                  aria-hidden="true"
+                                />
+                              ) : (
+                                <SkipForward
+                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-emerald-400' : 'text-zinc-500'}`}
+                                  aria-hidden="true"
+                                />
+                              )}
+                              {opt.title}
+                              {selected && (
+                                <Check className={`ml-auto h-4 w-4 shrink-0 ${opt.value === 'asis' ? 'text-emerald-400' : 'text-amber-400'}`} aria-hidden="true" />
+                              )}
+                            </p>
+                            <p className={`mt-0.5 text-[11px] ${selected ? (opt.value === 'asis' ? 'text-emerald-200/80' : 'text-amber-200/80') : 'text-zinc-500'}`}>
+                              {opt.tagline}
+                            </p>
+                            <ul className="mt-2 space-y-1">
+                              {opt.bullets.map((b) => (
+                                <li
+                                  key={b}
+                                  className="flex items-start gap-1.5 text-[11px] leading-relaxed text-zinc-400"
+                                >
+                                  <Check
+                                    className={`mt-0.5 h-3 w-3 shrink-0 ${opt.value === 'asis' ? 'text-emerald-500' : 'text-amber-500/70'}`}
+                                    aria-hidden="true"
+                                  />
+                                  {b}
+                                </li>
+                              ))}
+                            </ul>
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-zinc-600">
+                      {settings.scriptMode === 'asis'
+                        ? 'Skip rewrite: your pasted script becomes the narration VERBATIM — the voiceover stage starts immediately with zero LLM rewrite calls (no rate-limit waits at this stage).'
+                        : 'AI rewrite: the script doctor tightens hooks and pacing while preserving your meaning (it can wait for provider capacity when providers are busy).'}
+                    </p>
+                  </fieldset>
+
                   {/* Image source — the two options (AI Flow vs Google Search) */}
                   <fieldset className="space-y-3" disabled={busy}>
                     <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
