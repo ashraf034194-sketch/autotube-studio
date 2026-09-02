@@ -80,7 +80,11 @@ const PLAYGROUND_STEPS: [string, string][] = [
   ],
   [
     'Exchange & copy the key',
-    'Press "Exchange authorization code for tokens", then copy the long value next to refresh_token — it starts with "1//".'
+    'Press "Exchange authorization code for tokens" (Playground step 2, left side). The right panel then shows JSON. Copy ONLY the value next to refresh_token — it starts with "1//". Do NOT copy access_token (starts with "ya29.") — that one expires in 1 hour.'
+  ],
+  [
+    'Come back here & paste it',
+    "Ignore Playground's own Step 3 (Configure request) — you don't need it. Switch back to this tab, paste the key in the box below and press \"Connect my channel\"."
   ]
 ]
 
@@ -539,6 +543,28 @@ export function YoutubeView() {
                   </li>
                 ))}
               </ol>
+              <div className="rounded-lg border bg-background/60 p-3">
+                <p className="mb-2 text-xs font-semibold text-emerald-500">
+                  What you&apos;ll see after step 4 — copy the highlighted line&apos;s value:
+                </p>
+                <pre className="scrollbar-thin overflow-x-auto rounded-md bg-black/40 p-3 font-mono text-[11px] leading-relaxed">
+                  <code>
+                    <span className="text-muted-foreground">{`{
+  "access_token": `}</span>
+                    <span className="text-red-400/80">{`"ya29.a0AdMD6…"`}</span>
+                    <span className="text-red-400/60">{`  ← DON'T copy (expires in 1 hour)`}</span>
+                    {`
+`}
+                    <span className="text-muted-foreground">{`  "refresh_token": `}</span>
+                    <span className="rounded bg-emerald-500/20 px-0.5 font-bold text-emerald-400">{`"1//04Er9pkK390UYCgYIARAAGAQ…"`}</span>
+                    <span className="font-bold text-emerald-500">{`  ← COPY THIS ONE ✋`}</span>
+                    <span className="text-muted-foreground">{`
+  "token_type": "Bearer",
+  "scope": "https://www.googleapis.com/auth/youtube.upload"
+}`}</span>
+                  </code>
+                </pre>
+              </div>
               <div className="space-y-1.5">
                 <Label htmlFor="yt-playground-key" className="text-xs text-muted-foreground">
                   Paste the key (starts with &quot;1//&quot;)
