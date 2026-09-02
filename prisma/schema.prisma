@@ -30,3 +30,50 @@ model Post {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }
+
+// ── AutoTube: scheduled YouTube auto-upload ─────────────────────────────────
+// Both models live in the on-disk SQLite db (db/custom.db) so scheduled
+// uploads and channel credentials SURVIVE a dev-server restart — the
+// scheduler (src/lib/youtube/scheduler.ts) re-reads them on every tick.
+
+/** Singleton row (id = "singleton"): the connected YouTube channel's OAuth
+ *  credentials. Obtained ONE time by the user (Client ID + Client Secret +
+ *  Refresh Token from Google), then uploads are fully headless. */
+model YoutubeSettings {
+  id             String   @id @default("singleton")
+  clientId       String
+  clientSecret   String
+  refreshToken   String
+  channelId      String?
+  channelTitle   String?
+  defaultPrivacy String   @default("public")
+  connectedAt    DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+/** One planned / completed upload of a finished AutoTube video.
+ *  status: pending → uploading → done | error | canceled */
+model ScheduledUpload {
+  id             String    @id @default(cuid())
+  videoJobId     String
+  filePath       String
+  /** Which file variant to upload: "original" | "compressed" */
+  variant        String    @default("original")
+  title          String
+  description    String?
+  /** Comma-separated tags (SQLite has no list type). */
+  tags           String?
+  /** public | unlisted | private */
+  privacy        String    @default("public")
+  categoryId     String    @default("27")
+  scheduledAt    DateTime
+  status         String    @default("pending")
+  youtubeVideoId String?
+  youtubeUrl     String?
+  error          String?
+  attempts       Int       @default(0)
+  lastAttemptAt  DateTime?
+  uploadedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+}

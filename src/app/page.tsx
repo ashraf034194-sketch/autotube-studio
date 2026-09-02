@@ -67,6 +67,7 @@ import { Switch } from '@/components/ui/switch'
 import { Input } from '@/components/ui/input'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { VideoDownloadButtons, formatMb } from '@/components/video-download-buttons'
+import { YoutubePublish } from '@/components/youtube-publish'
 import { useToast } from '@/hooks/use-toast'
 import {
   STYLE_OPTIONS,
@@ -3500,6 +3501,22 @@ function CompletionPanel({
       <VideoDownloadButtons
         jobId={video.jobId}
         originalDownloadUrl={video.downloadUrl}
+        originalSizeBytes={video.fileSize}
+      />
+
+      {/* Scheduled YouTube auto-upload — runs server-side, no laptop needed */}
+      <YoutubePublish
+        videoJobId={video.jobId}
+        suggestedTitle={video.titleCardText || 'My AutoTube video'}
+        suggestedDescription={
+          (a.rewrittenScript ?? '')
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(0, 3)
+            .join(' ')
+            .slice(0, 300)
+        }
         originalSizeBytes={video.fileSize}
       />
 
