@@ -267,15 +267,32 @@ interface GoogleBrowserProbe {
   reason?: string
 }
 
-/** Google's /sorry block is IP-based and lasts a while — probe once per
- *  10 minutes, cached on globalThis (HMR-safe). */
+/** STABILITY (2026-09 crash post-mortem): the browser engine drove a live
+ *  Chromium from inside the fetch path — ~60-90s per query serialized behind
+ *  the engine gate, and the persistent Chromium daemons (~300-500MB each) on
+ *  a 4GB/no-swap box pushed the whole sandbox into a kernel OOM kill that
+ *  murdered next-server mid-run (36/400 images, run state lost). The Bing
+ *  index alone is fast (~1.3s/query) and always reachable, so the browser
+ *  engine is now OPT-IN via AUTOTUBE_BROWSER_ENGINE=1 — without it, this
+ *  engine never spawns a browser at all. */
+const BROWSER_ENGINE_ENABLED = process.env.AUTOTUBE_BROWSER_ENGINE === '1'
+
 const gProbe = globalThis as unknown as { __googleBrowserProbe?: GoogleBrowserProbe }
+/** usable → re-check often; BLOCKED → stay off for 12h (the /sorry block is
+ *  IP-based and long-lived; re-probing every 10 min only re-spawned the
+ *  memory-hungry Chromium and stalled the serialized queue 35s a time). */
 const GOOGLE_PROBE_TTL_MS = 10 * 60 * 1000
+const GOOGLE_PROBE_NEG_TTL_MS = 12 * 60 * 60 * 1000
 
 async function probeGoogleBrowser(ctx: FetchContext): Promise<GoogleBrowserProbe> {
   const now = Date.now()
   const cached = gProbe.__googleBrowserProbe
-  if (cached && now - cached.checkedAt < GOOGLE_PROBE_TTL_MS) return cached
+  if (
+    cached &&
+    now - cached.checkedAt <
+      (cached.usable ? GOOGLE_PROBE_TTL_MS : GOOGLE_PROBE_NEG_TTL_MS)
+  )
+    return cached
 
   let usable = false
   let reason: string | undefined
@@ -319,6 +336,9 @@ async function fetchViaGoogleBrowser(
   query: string,
   ctx: FetchContext
 ): Promise<PhotoCandidate[] | null> {
+  // Default OFF — see the STABILITY note above. Zero browser spawns in the
+  // normal search pipeline; the ladder goes CSE (if key) → Bing directly.
+  if (!BROWSER_ENGINE_ENABLED) return null
   const probe = await probeGoogleBrowser(ctx)
   if (!probe.usable) return null
 
@@ -424,7 +444,7 @@ async function fetchViaBing(
   const url =
     `https://www.bing.com/images/async?q=${q}&first=1&count=35&mmasync=1` +
     `&qft=+filterui:aspect-wide+${sizeFilter}`
-  try {
+  const attempt = async (): Promise<Response> => {
     const res = await fetch(url, {
       headers: {
         'User-Agent': BROWSER_UA,
@@ -432,6 +452,22 @@ async function fetchViaBing(
       },
       signal: AbortSignal.timeout(20_000)
     })
+    // Rate-limited → one polite backoff + retry (the bounded engine gate
+    // keeps us far below aggressive rates; this is a safety valve).
+    if (res.status === 429 || res.status === 503) {
+      await sleep(5_000)
+      return fetch(url, {
+        headers: {
+          'User-Agent': BROWSER_UA,
+          'Accept-Language': 'en-US,en;q=0.9'
+        },
+        signal: AbortSignal.timeout(20_000)
+      })
+    }
+    return res
+  }
+  try {
+    const res = await attempt()
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const html = await res.text()
     const out: PhotoCandidate[] = []
@@ -476,19 +512,43 @@ async function fetchViaBing(
   }
 }
 
-// ── Politeness: don't hammer any engine from parallel workers ────────────────
-const gGate = globalThis as unknown as { __photoFetchChain?: Promise<void> }
-gGate.__photoFetchChain ??= Promise.resolve()
+// ── Politeness: bounded concurrency instead of full serialization ─────────
+//
+// SPEED (2026-09 crash post-mortem): the old gate serialized ALL engine
+// requests through one promise chain — 8 workers × ~400 unique queries ×
+// ~1.5s each ≈ 10+ minutes of pure queueing (and any probe/browser stall
+// froze every worker behind it). Three concurrent engine requests with
+// ≥200ms launch spacing ≈ steady 2 req/s — well within Bing's tolerance —
+// and one slow request no longer parks the whole pool.
+const gGate = globalThis as unknown as {
+  __engineSem?: { active: number; queue: (() => void)[]; lastLaunch: number }
+}
+const engineSem = (gGate.__engineSem ??= { active: 0, queue: [], lastLaunch: 0 })
+const ENGINE_MAX_CONCURRENT = 3
+const ENGINE_LAUNCH_GAP_MS = 200
 
-/** Serialize engine requests (search engines rate-limit aggressive clients).
- *  Each request still completes fast — the gate just spaces them ~250ms. */
+/** Bounded-concurrency engine slot. Permits are TRANSFERRED directly to the
+ *  next queued waiter on release (no over-admission races). */
 function queued<T>(fn: () => Promise<T>): Promise<T> {
-  const run = gGate.__photoFetchChain!.then(fn, fn)
-  gGate.__photoFetchChain = run.then(
-    () => undefined,
-    () => undefined
-  )
-  return run
+  return (async () => {
+    if (engineSem.active >= ENGINE_MAX_CONCURRENT) {
+      // wait for a released permit — it is handed to us, active stays correct
+      await new Promise<void>((resolve) => engineSem.queue.push(resolve))
+    } else {
+      engineSem.active++
+    }
+    try {
+      // space launches ≥200ms apart (search-engine politeness)
+      const since = Date.now() - engineSem.lastLaunch
+      if (since < ENGINE_LAUNCH_GAP_MS) await sleep(ENGINE_LAUNCH_GAP_MS - since)
+      engineSem.lastLaunch = Date.now()
+      return await fn()
+    } finally {
+      const next = engineSem.queue.shift()
+      if (next) next() // permit transferred — active count unchanged
+      else engineSem.active--
+    }
+  })()
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -548,8 +608,8 @@ export async function fetchRealPhotoCandidates(
       return { candidates: gBrowser, engine: 'google-browser' as const }
     }
 
-    // 3 — always-reachable web-photo index
-    await sleep(250) // politeness gap between engines
+    // 3 — always-reachable web-photo index (launch spacing in queued()
+    // already politeness-spaces every engine request)
     const bing = sizeGate(await fetchViaBing(query, targetWidth, ctx))
     return {
       candidates: bing,

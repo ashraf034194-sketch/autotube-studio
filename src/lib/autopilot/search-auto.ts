@@ -32,7 +32,7 @@ import { execFile, spawn } from 'child_process'
 import type { ChildProcess } from 'child_process'
 import { promisify } from 'util'
 import { writeFileSync, unlinkSync } from 'fs'
-import { tmpdir } from 'os'
+import { tmpdir, freemem } from 'os'
 import { randomUUID } from 'crypto'
 import {
   candidateIsLikelyRealPhoto,
@@ -137,8 +137,13 @@ class QaDaemonClient {
   private earlyExits = 0
   private disabled = false
 
-  /** Analyze one image path (20s hard timeout per image). Rejects when the
-   *  daemon is unavailable or timed out — the caller falls back to one-shot. */
+  /** Analyze one image path (75s hard timeout per image). A 24-request burst
+   *  (8 slots × 3 candidates) queues ~15s deep behind the 2-daemon pool at
+   *  ~1.3s/image — the old 20s timeout expired mid-queue, and every expiry
+   *  fell back to a one-shot python: 24 interpreters ≈ 2GB RSS → kernel OOM
+   *  (the 2026-09 crash). 75s lets the queue drain THROUGH the daemons; the
+   *  one-shot fallback is now also bounded (see qaAnalyze). Rejects when the
+   *  daemon is truly dead — the caller falls back. */
   analyze(path: string): Promise<QaDaemonLine> {
     return new Promise<QaDaemonLine>((resolve, reject) => {
       void this.withProc().then(
@@ -152,9 +157,9 @@ class QaDaemonClient {
             const p = this.pending.get(path)
             if (p) {
               this.pending.delete(path)
-              p.reject(new Error('QA daemon timed out after 20s'))
+              p.reject(new Error('QA daemon timed out after 75s'))
             }
-          }, 20_000)
+          }, 75_000)
           this.pending.set(path, { resolve, reject, timer })
           try {
             stdin.write(path + '\n')
@@ -291,22 +296,49 @@ function qaDaemonClient(): QaDaemonClient {
 }
 
 /** QA ONE image path through the warm daemon; on ANY daemon failure, fall
- *  back to a one-shot `image_qa.py <path>` process (the pre-2026-10 path). */
+ *  back to a one-shot `image_qa.py <path>` process — BOUNDED to 2 concurrent
+ *  one-shots (the 2026-09 crash post-mortem: daemon timeouts during request
+ *  bursts cascaded into ~24 simultaneous interpreters ≈ 2GB RSS and a kernel
+ *  OOM kill that destroyed a 36/400-images run). */
+const gOneShot = globalThis as unknown as {
+  __qaOneShotGate?: { active: number; queue: (() => void)[] }
+}
+const oneShotGate = (gOneShot.__qaOneShotGate ??= { active: 0, queue: [] })
+const QA_ONESHOT_MAX = 2
+
+async function withOneShotSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (oneShotGate.active >= QA_ONESHOT_MAX) {
+    // wait for a released permit — it is handed to us, active stays correct
+    await new Promise<void>((resolve) => oneShotGate.queue.push(resolve))
+  } else {
+    oneShotGate.active++
+  }
+  try {
+    return await fn()
+  } finally {
+    const next = oneShotGate.queue.shift()
+    if (next) next() // permit transferred — active count unchanged
+    else oneShotGate.active--
+  }
+}
+
 async function qaAnalyze(path: string): Promise<QaDaemonLine> {
   try {
     return await qaDaemonClient().analyze(path)
   } catch {
-    /* daemon unavailable / timed out — one-shot below */
+    /* daemon unavailable / timed out — bounded one-shot below */
   }
-  const py = await qaPythonBin()
-  const { stdout } = await execFileAsync(py, [QA_SCRIPT, path], {
-    timeout: 70_000,
-    maxBuffer: 4 * 1024 * 1024,
-    cwd: process.cwd()
+  return withOneShotSlot(async () => {
+    const py = await qaPythonBin()
+    const { stdout } = await execFileAsync(py, [QA_SCRIPT, path], {
+      timeout: 70_000,
+      maxBuffer: 4 * 1024 * 1024,
+      cwd: process.cwd()
+    })
+    const m = String(stdout).match(/\{[\s\S]*\}/)
+    if (!m) throw new Error('local QA produced no result')
+    return JSON.parse(m[0]) as QaDaemonLine
   })
-  const m = String(stdout).match(/\{[\s\S]*\}/)
-  if (!m) throw new Error('local QA produced no result')
-  return JSON.parse(m[0]) as QaDaemonLine
 }
 
 interface LocalQaResult {
@@ -643,7 +675,9 @@ export async function startSearchAuto(
   log(
     run,
     `Engine started (Z.ai-FREE) — ${run.total} keyword pairs, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9). ` +
-      `Engine ladder: ${googleApi ? 'official Google Images API' : 'live Google browser (if the network allows it)'} → always-available web-photo index. ` +
+      `Engine ladder: ${googleApi ? 'official Google Images API' : 'always-available web-photo index'}${
+        process.env.AUTOTUBE_BROWSER_ENGINE === '1' ? ' → live Google browser' : ''
+      }. ` +
       `Every photo is verified LOCALLY (clean via OCR · sharp · exact dimensions) — no AI calls, no quota.${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
   )
   void worker(run)
@@ -690,6 +724,15 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   const slot = imageJob.slots[slotIndex]
   // Re-check pending at claim time — a manual upload may have filled it.
   if (!slot || slot.status !== 'pending') return
+
+  // ── MEMORY GUARD (2026-09 crash post-mortem): the box has 4GB / no swap;
+  // a kernel OOM kill mid-run destroys ALL job state (a 36/400 run was lost
+  // that way). When free RAM drops below ~350MB, park this slot a moment
+  // (max 30s) so in-flight buffers drain before we add another 3-candidate
+  // download+QA batch. Slow beats dead. ──
+  for (let guard = 0; freemem() < 350 * 1024 * 1024 && guard < 15; guard++) {
+    await sleep(2_000)
+  }
 
   let primary = imageJob.prompts[slotIndex]
   if (!primary) {

@@ -116,7 +116,7 @@ def analyze(path: str) -> dict:
         try:
             proc = subprocess.run(
                 ['tesseract', tmp_png, 'stdout', '--psm', '11', 'tsv'],
-                capture_output=True, timeout=45,
+                capture_output=True, timeout=20,
             )
             lines = proc.stdout.decode('utf-8', 'ignore').splitlines()
             h_px = small.size[1]
