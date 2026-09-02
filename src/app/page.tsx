@@ -24,7 +24,6 @@ import {
   Zap,
   ShieldCheck,
   Palette,
-  Music,
   Settings2,
   ChevronDown,
   ExternalLink,
@@ -40,12 +39,9 @@ import {
   Keyboard,
   Power,
   RefreshCw,
-  Mail,
-  Smartphone,
-  QrCode,
-  PenLine,
   SkipForward,
-  Key
+  Key,
+  ChevronRight
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -70,6 +66,7 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { Input } from '@/components/ui/input'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import { VideoDownloadButtons, formatMb } from '@/components/video-download-buttons'
 import { useToast } from '@/hooks/use-toast'
 import {
   STYLE_OPTIONS,
@@ -127,71 +124,57 @@ const RESOLUTION_OPTIONS = [
   { value: '4k', label: '4K · Ultra HD (slow)' }
 ]
 
-/** The two script-preparation modes — the user's requested choice:
- *  1. AI Rewrite (default) — the script doctor LLM polishes the pasted
- *     script (hooks, pacing, YouTube-style narration).
- *  2. Skip Rewrite — the pasted script is used VERBATIM: zero LLM rewrite
- *     calls, the voiceover starts instantly, immune to provider
- *     rate-limits at this stage. */
+/** Script-preparation modes: 1. AI Rewrite (default, LLM script doctor)
+ *  2. Skip Rewrite — verbatim, zero LLM calls. */
 const SCRIPT_MODE_OPTIONS: {
   value: 'rewrite' | 'asis'
   title: string
   tagline: string
   bullets: string[]
+  detail: string
 }[] = [
   {
     value: 'rewrite',
-    title: 'AI Rewrite · Script Doctor',
-    tagline: 'LLM polishes your script — hooks & pacing',
-    bullets: [
-      'YouTube-style narration + strong hooks',
-      'Vocabulary refreshed, meaning preserved',
-      'Uses LLM capacity (waits if providers are busy)'
-    ]
+    title: 'AI Rewrite',
+    tagline: 'Polished hooks and pacing',
+    bullets: ['Stronger narration', 'Meaning preserved', 'Uses shared AI capacity'],
+    detail:
+      'The script doctor LLM rewrites your script into YouTube-style narration — new wording, same message. When providers are busy it waits for capacity.'
   },
   {
     value: 'asis',
-    title: 'Skip Rewrite · My Script As-Is',
-    tagline: 'Use my script verbatim — zero LLM calls',
-    bullets: [
-      'Narration = exactly what you pasted',
-      'Voiceover starts instantly',
-      'No rewrite rate-limit waits ever'
-    ]
+    title: 'Use As-Is',
+    tagline: 'Verbatim — zero AI calls',
+    bullets: ['Exact narration', 'Voiceover starts instantly', 'No AI waits ever'],
+    detail:
+      'Your pasted script becomes the narration word-for-word. The voiceover starts immediately with zero LLM rewrite calls.'
   }
 ]
 
-/** The two image sources — the user's requested choice:
- *  1. AI Images (Google Flow) — generated in the user's own Flow account
- *     (needs the one-time Google sign-in).
- *  2. Fast Real Images (Google Search) — the agent searches Google with
- *     KEYWORDS and uses exact real photos (1920×1080 HD / 3840×2160 4K,
- *     16:9). No sign-in, no generation — the fastest path. */
+/** Image sources: 1. AI Images (Google Flow, one-time sign-in)
+ *  2. Real Images (Google Search — no sign-in, fastest). */
 const IMAGE_SOURCE_OPTIONS: {
   value: 'flow' | 'search'
   title: string
   tagline: string
   bullets: string[]
+  detail: string
 }[] = [
   {
     value: 'flow',
     title: 'AI Images · Google Flow',
-    tagline: 'Generated art — your own Flow account',
-    bullets: [
-      'Full image prompts written for you',
-      'Needs the one-time Google sign-in',
-      'Consistent style (Style DNA)'
-    ]
+    tagline: 'Generated art — your Flow account',
+    bullets: ['Prompts written for you', 'One-time Google sign-in', 'Consistent Style DNA'],
+    detail:
+      'The agent writes full image prompts and the Flow Bridge generates them inside the real Google Flow with your own logged-in account (one-time Google sign-in).'
   },
   {
     value: 'search',
-    title: 'Fast Real Images · Google Search',
-    tagline: 'Real photos — no sign-in, no Z.ai, fastest',
-    bullets: [
-      'Keywords built locally — instant, no AI calls',
-      'Direct web-photo search (Google-first ladder)',
-      'Exact 1920×1080 HD / 4K 3840×2160 · 16:9 · OCR-clean-check'
-    ]
+    title: 'Real Images · Google Search',
+    tagline: 'Real photos — no sign-in, fastest',
+    bullets: ['Local keywords — instant', 'Exact HD / 4K · 16:9', 'Verified — clean and sharp'],
+    detail:
+      'Keywords are extracted locally in milliseconds (zero AI calls), then real photos are fetched via a Google-first engine ladder (official Google Images API if a key is set → live Google browser → web-photo index). Every photo passes a local OCR clean-check + sharpness gate and lands at the exact 1920×1080 / 3840×2160 16:9 size. Zero Z.ai in this path.'
   }
 ]
 
@@ -222,13 +205,23 @@ const STAGE_ICONS: Record<string, typeof WandSparkles> = {
   video: Clapperboard
 }
 
+/** One-line stage microcopy (technical detail lives in stage.detail). */
 const STAGE_TAGLINES: Record<string, string> = {
-  rewrite: 'The script doctor rewrites your transcript into a fresh, original narration script.',
-  voiceover: 'A neural voice narrates the rewritten script, split into perfectly timed segments.',
-  prompts: 'AI mode: Flow Prompt Studio writes one image prompt per chunk. Search mode: keyword pairs extracted LOCALLY (instant, zero AI calls — abstract concepts are translated into concrete visual scenes).',
-  images: 'AI mode: the Flow Bridge drives the real Google Flow page. Search mode: the engine fetches real web photos via the Google-first ladder and verifies each one locally (OCR clean · sharp · exact size) — no Z.ai.',
-  video: 'FFmpeg locks every clip to the narration\'s exact timing — word-by-word karaoke captions, Ken Burns motion, transitions, title/outro cards and music.'
+  rewrite: 'Polishing hooks, pacing, and flow.',
+  voiceover: 'Neural narration with word-level timing.',
+  prompts: 'One prompt or keyword per scene.',
+  images: 'Filling every image slot.',
+  video: 'Encoding the final MP4.'
 }
+
+/** The pipeline rail — five steps, always rendered in execution order. */
+const RAIL_STEPS: { key: 'rewrite' | 'voiceover' | 'prompts' | 'images' | 'video'; label: string }[] = [
+  { key: 'rewrite', label: 'Rewrite' },
+  { key: 'voiceover', label: 'Voiceover' },
+  { key: 'prompts', label: 'Prompts' },
+  { key: 'images', label: 'Images' },
+  { key: 'video', label: 'Video' }
+]
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -323,7 +316,7 @@ export default function Home() {
           if (res.status === 404) {
             if (!cancelled) {
               setSnap(null)
-              setStartError('The autopilot run was lost (it may have expired). Please start again.')
+              setStartError('This run expired — please start again.')
               setRunId(null)
             }
             return
@@ -359,27 +352,24 @@ export default function Home() {
         const total = snap?.live.images.total ?? 0
         if (snap?.settings.imageSource === 'search') {
           toast({
-            title: 'Keywords ready — fetching real photos',
-            description: `${total} keyword pairs were extracted LOCALLY (instant, zero AI calls). The engine is now downloading real matching photos (${snap.settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'}) via the Google-first ladder — no sign-in, no Z.ai.`
+            title: 'Fetching real photos',
+            description: `${total} keywords ready — downloading matching photos.`
           })
         } else {
           toast({
             title: 'Prompts ready',
-            description: `${total} image prompts are written — the Flow Bridge is generating them from your connected Google Flow now (manual handoff available as fallback).`
+            description: `${total} image prompts written — generation is starting.`
           })
         }
       } else if (s === 'completed' && prev === 'awaiting_images') {
         toast({
           title: 'Video ready',
-          description:
-            snap?.settings.imageSource === 'search'
-              ? 'Your real Google photos are edited into the finished video — scroll to the player and download it.'
-              : 'Your Flow images are edited into the finished video — scroll to the player and download it.'
+          description: 'Scroll to the player and download it.'
         })
       } else if (s === 'completed') {
         toast({
           title: 'Video ready',
-          description: 'The autopilot finished your video — scroll to the player and download it.'
+          description: 'The autopilot finished — scroll to the player.'
         })
       } else if (s === 'failed') {
         toast({
@@ -419,15 +409,15 @@ export default function Home() {
       })
       const autopilotId = json.autopilotId as string | undefined
       if (!ok || !autopilotId) {
-        throw new Error((json.error as string) || 'The autopilot could not be started.')
+        throw new Error((json.error as string) || 'Could not start the autopilot.')
       }
       setRunId(autopilotId)
       toast({
         title: 'Autopilot engaged',
-        description: 'Script received. The pipeline now runs end-to-end by itself — sit back.'
+        description: 'Script received — the pipeline runs on its own.'
       })
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'The autopilot could not be started.'
+      const message = err instanceof Error ? err.message : 'Could not start the autopilot.'
       setStartError(message)
       toast({ variant: 'destructive', title: 'Could not start', description: message })
     } finally {
@@ -452,35 +442,31 @@ export default function Home() {
   const elapsedSec = snap ? Math.max(0, Math.round(((snap.doneAt ?? nowTick) - snap.createdAt) / 1000)) : 0
 
   return (
-    <div className="flex min-h-screen flex-col bg-zinc-950 text-zinc-100">
+    // `dark` keeps the studio aesthetic while every class uses theme
+    // variables (bg-background, bg-card, text-muted-foreground…) — the page
+    // stays theme-safe if a global ThemeProvider is wired in later.
+    <div className="dark flex min-h-screen flex-col bg-background text-foreground">
       {/* ── Header ── */}
-      <header className="border-b border-zinc-800/70 bg-zinc-950/80 backdrop-blur-sm">
+      <header className="border-b bg-background/80 backdrop-blur-sm">
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500/15 border border-amber-500/30">
-              <Youtube className="h-5 w-5 text-amber-400" aria-hidden="true" />
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg border bg-card">
+              <Youtube className="h-5 w-5 text-amber-500" aria-hidden="true" />
             </div>
             <div>
-              <h1 className="text-base font-semibold leading-tight">AutoTube Studio</h1>
-              <p className="text-[11px] text-zinc-500">Autopilot · end-to-end video pipeline</p>
+              <h1 className="text-base font-semibold leading-tight">AutoTube</h1>
+              <p className="text-xs text-muted-foreground">
+                Script to finished video — automatically.
+              </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <Badge
-              variant="outline"
-              className="hidden border-emerald-500/30 bg-emerald-500/10 text-emerald-400 sm:inline-flex"
-            >
-              <ShieldCheck className="mr-1 h-3 w-3" aria-hidden="true" />
-              Zero API keys
-            </Badge>
-            <Badge
-              variant="outline"
-              className="border-amber-500/30 bg-amber-500/10 text-amber-400"
-            >
-              <Zap className="mr-1 h-3 w-3" aria-hidden="true" />
-              Flow AI + Google Images
-            </Badge>
-          </div>
+          <Badge
+            variant="outline"
+            className="hidden text-muted-foreground sm:inline-flex"
+          >
+            <ShieldCheck className="mr-1 h-3 w-3" aria-hidden="true" />
+            Zero API keys
+          </Badge>
         </div>
       </header>
 
@@ -498,28 +484,11 @@ export default function Home() {
             id="hero-heading"
             className="text-2xl font-bold tracking-tight sm:text-3xl"
           >
-            Paste a script. <span className="text-amber-400">Get a finished video.</span>
+            Paste a script. <span className="text-amber-500">Get a finished video.</span>
           </h2>
-          <p className="mt-2 max-w-2xl text-sm leading-relaxed text-zinc-400">
-            Your only job is the script (up to ~5,000 words ≈ 20 minutes) — and one choice: <span className="text-amber-300">AI
-            Images</span> (generated in Google&nbsp;Flow with your logged-in account, prompts
-            written for you) or <span className="text-emerald-300">Fast Real Images</span>
-            (the agent searches Google with keywords, vision-checks every photo for watermarks
-            and script match, and uses them at the exact
-            1920×1080 / 4K size — no sign-in, no generation). Either way the agent rewrites,
-            narrates and edits everything into a finished MP4 — captions write themselves
-            word-by-word exactly as each word is spoken.
+          <p className="mt-2 max-w-xl text-sm text-muted-foreground">
+            Rewrite, narration, visuals, and editing — one automated pipeline.
           </p>
-          <ol className="mt-4 flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-zinc-400" aria-label="Pipeline stages">
-            {['Script', 'Rewrite', 'Voiceover', 'Keywords / Prompts', 'Images', 'Video'].map((step, i) => (
-              <li key={step} className="flex items-center gap-1.5">
-                <span className="rounded-full border border-zinc-700 bg-zinc-900 px-2.5 py-1">
-                  {step}
-                </span>
-                {i < 5 && <ChevronDown className="h-3 w-3 text-zinc-600" aria-hidden="true" />}
-              </li>
-            ))}
-          </ol>
           {!runId && !guideOpen && (
             <button
               type="button"
@@ -533,7 +502,7 @@ export default function Home() {
                 }
                 setGuideOpen(true)
               }}
-              className="mt-3 text-[11px] font-medium text-amber-400/80 underline-offset-2 transition-colors hover:text-amber-300 hover:underline"
+              className="mt-3 text-xs font-medium text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline"
             >
               New here? Show the 3-step guide
             </button>
@@ -570,12 +539,12 @@ export default function Home() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.4, delay: 0.1 }}
             >
-              <Card className="border-zinc-800/60 bg-zinc-900/40 text-zinc-100 backdrop-blur-sm">
-                <CardHeader className="pb-3">
+              <Card className="backdrop-blur-sm">
+                <CardHeader className="pb-4">
                   <div className="flex items-center justify-between gap-2">
                     <CardTitle className="flex items-center gap-2 text-base">
-                      <FileText className="h-4 w-4 text-zinc-400" aria-hidden="true" />
-                      Your Script
+                      <FileText className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+                      Script
                     </CardTitle>
                     <div className="flex gap-1.5">
                       <Button
@@ -584,7 +553,7 @@ export default function Home() {
                         size="sm"
                         onClick={() => setTranscript(SAMPLE_SCRIPT)}
                         disabled={busy}
-                        className="h-9 border-zinc-700 bg-transparent text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                        className="h-9"
                       >
                         Load sample
                       </Button>
@@ -595,7 +564,7 @@ export default function Home() {
                         onClick={() => setTranscript('')}
                         disabled={!transcript || busy}
                         aria-label="Clear script"
-                        className="h-9 border-zinc-700 bg-transparent text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                        className="h-9"
                       >
                         <Eraser className="h-4 w-4" aria-hidden="true" />
                         <span className="hidden sm:inline">Clear</span>
@@ -603,26 +572,26 @@ export default function Home() {
                     </div>
                   </div>
                   <CardDescription>
-                    The ONLY thing you do. Everything after this runs by itself.
+                    Your only input — everything else is automated.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
                   <Textarea
                     value={transcript}
                     onChange={(e) => setTranscript(e.target.value)}
-                    placeholder="Paste your video script or transcript here… (or click “Load sample” to try it instantly)"
+                    placeholder="Paste your script here…"
                     aria-label="Video script input"
                     disabled={busy}
-                    className="min-h-[220px] resize-y border-zinc-800 bg-zinc-950/70 text-zinc-100 caret-amber-400 text-sm leading-relaxed placeholder:text-zinc-600 focus-visible:ring-amber-500/60 sm:min-h-[260px]"
+                    className="min-h-[220px] resize-y text-sm leading-relaxed caret-amber-500 sm:min-h-[260px]"
                   />
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-zinc-500">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
                     <span className="inline-flex items-center gap-1.5">
                       <Type className="h-3.5 w-3.5" aria-hidden="true" />
                       {inputWords.toLocaleString()} words
                     </span>
                     <span>{inputChars.toLocaleString()} characters</span>
                     {inputWords > 5000 && (
-                      <span className="text-amber-500">Up to ~5,000 words is supported (≈20-min videos)</span>
+                      <span className="text-amber-500">Max ~5,000 words (≈ 20 min)</span>
                     )}
                     <span className="inline-flex items-center gap-1.5">
                       <Clock3 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -633,7 +602,7 @@ export default function Home() {
                       ~{estImages} images
                     </span>
                     {tooShort && (
-                      <span className="text-amber-500">Minimum {MIN_CHARS} characters required</span>
+                      <span className="text-amber-500">Minimum {MIN_CHARS} characters</span>
                     )}
                   </div>
                 </CardContent>
@@ -646,22 +615,21 @@ export default function Home() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.4, delay: 0.15 }}
             >
-              <Card className="border-zinc-800/60 bg-zinc-900/40 text-zinc-100 backdrop-blur-sm">
-                <CardHeader className="pb-3">
+              <Card className="backdrop-blur-sm">
+                <CardHeader className="pb-4">
                   <CardTitle className="flex items-center gap-2 text-base">
-                    <Settings2 className="h-4 w-4 text-zinc-400" aria-hidden="true" />
-                    Production Settings
+                    <Settings2 className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
+                    Settings
                   </CardTitle>
                   <CardDescription>
-                    Sensible defaults — tweak only if you want. The agent honors every choice.
+                    Tuned defaults — adjust only what you need.
                   </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-5">
+                <CardContent className="space-y-6">
                   {/* Script preparation — rewrite (LLM) vs skip (verbatim) */}
                   <fieldset className="space-y-3" disabled={busy}>
-                    <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-                      <PenLine className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                      Script Preparation — pick one
+                    <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Script preparation
                     </legend>
                     <div className="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Script preparation">
                       {SCRIPT_MODE_OPTIONS.map((opt) => {
@@ -675,40 +643,38 @@ export default function Home() {
                             onClick={() => update('scriptMode', opt.value)}
                             className={`min-w-0 rounded-lg border p-3 text-left transition-colors ${
                               selected
-                                ? opt.value === 'asis'
-                                  ? 'border-emerald-500/60 bg-emerald-500/10'
-                                  : 'border-amber-500/60 bg-amber-500/10'
-                                : 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700 hover:bg-zinc-900/60'
+                                ? 'border-primary/40 bg-primary/10'
+                                : 'border-border bg-background/60 hover:border-muted-foreground/40 hover:bg-accent/60'
                             }`}
                           >
-                            <p className="flex items-center gap-2 text-sm font-semibold">
+                            <p className="flex min-h-6 items-center gap-2 text-sm font-semibold">
                               {opt.value === 'rewrite' ? (
                                 <WandSparkles
-                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-amber-400' : 'text-zinc-500'}`}
+                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-amber-500' : 'text-muted-foreground'}`}
                                   aria-hidden="true"
                                 />
                               ) : (
                                 <SkipForward
-                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-emerald-400' : 'text-zinc-500'}`}
+                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-amber-500' : 'text-muted-foreground'}`}
                                   aria-hidden="true"
                                 />
                               )}
                               {opt.title}
                               {selected && (
-                                <Check className={`ml-auto h-4 w-4 shrink-0 ${opt.value === 'asis' ? 'text-emerald-400' : 'text-amber-400'}`} aria-hidden="true" />
+                                <Check className="ml-auto h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
                               )}
                             </p>
-                            <p className={`mt-0.5 text-[11px] ${selected ? (opt.value === 'asis' ? 'text-emerald-200/80' : 'text-amber-200/80') : 'text-zinc-500'}`}>
+                            <p className={`mt-0.5 text-xs ${selected ? 'text-foreground/80' : 'text-muted-foreground'}`}>
                               {opt.tagline}
                             </p>
                             <ul className="mt-2 space-y-1">
                               {opt.bullets.map((b) => (
                                 <li
                                   key={b}
-                                  className="flex items-start gap-1.5 text-[11px] leading-relaxed text-zinc-400"
+                                  className="flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground"
                                 >
                                   <Check
-                                    className={`mt-0.5 h-3 w-3 shrink-0 ${opt.value === 'asis' ? 'text-emerald-500' : 'text-amber-500/70'}`}
+                                    className="mt-0.5 h-3 w-3 shrink-0 text-emerald-500"
                                     aria-hidden="true"
                                   />
                                   {b}
@@ -719,18 +685,20 @@ export default function Home() {
                         )
                       })}
                     </div>
-                    <p className="text-[11px] leading-relaxed text-zinc-600">
-                      {settings.scriptMode === 'asis'
-                        ? 'Skip rewrite: your pasted script becomes the narration VERBATIM — the voiceover stage starts immediately with zero LLM rewrite calls (no rate-limit waits at this stage).'
-                        : 'AI rewrite: the script doctor tightens hooks and pacing while preserving your meaning (it can wait for provider capacity when providers are busy).'}
-                    </p>
+                    <ModeDetails
+                      id="script-mode-details"
+                      label="Details"
+                      text={
+                        SCRIPT_MODE_OPTIONS.find((o) => o.value === settings.scriptMode)
+                          ?.detail ?? ''
+                      }
+                    />
                   </fieldset>
 
                   {/* Image source — the two options (AI Flow vs Google Search) */}
                   <fieldset className="space-y-3" disabled={busy}>
-                    <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-                      <ImageIcon className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                      Image Source — pick one
+                    <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Image source
                     </legend>
                     <div className="grid gap-2.5 sm:grid-cols-2" role="radiogroup" aria-label="Image source">
                       {IMAGE_SOURCE_OPTIONS.map((opt) => {
@@ -744,38 +712,38 @@ export default function Home() {
                             onClick={() => update('imageSource', opt.value)}
                             className={`min-w-0 rounded-lg border p-3 text-left transition-colors ${
                               selected
-                                ? 'border-amber-500/60 bg-amber-500/10'
-                                : 'border-zinc-800 bg-zinc-950/50 hover:border-zinc-700 hover:bg-zinc-900/60'
+                                ? 'border-primary/40 bg-primary/10'
+                                : 'border-border bg-background/60 hover:border-muted-foreground/40 hover:bg-accent/60'
                             }`}
                           >
-                            <p className="flex items-center gap-2 text-sm font-semibold">
+                            <p className="flex min-h-6 items-center gap-2 text-sm font-semibold">
                               {opt.value === 'flow' ? (
                                 <WandSparkles
-                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-amber-400' : 'text-zinc-500'}`}
+                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-amber-500' : 'text-muted-foreground'}`}
                                   aria-hidden="true"
                                 />
                               ) : (
                                 <Zap
-                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-emerald-400' : 'text-zinc-500'}`}
+                                  className={`h-4 w-4 shrink-0 ${selected ? 'text-amber-500' : 'text-muted-foreground'}`}
                                   aria-hidden="true"
                                 />
                               )}
                               {opt.title}
                               {selected && (
-                                <Check className="ml-auto h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
+                                <Check className="ml-auto h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
                               )}
                             </p>
-                            <p className={`mt-0.5 text-[11px] ${selected ? 'text-amber-200/80' : 'text-zinc-500'}`}>
+                            <p className={`mt-0.5 text-xs ${selected ? 'text-foreground/80' : 'text-muted-foreground'}`}>
                               {opt.tagline}
                             </p>
                             <ul className="mt-2 space-y-1">
                               {opt.bullets.map((b) => (
                                 <li
                                   key={b}
-                                  className="flex items-start gap-1.5 text-[11px] leading-relaxed text-zinc-400"
+                                  className="flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground"
                                 >
                                   <Check
-                                    className={`mt-0.5 h-3 w-3 shrink-0 ${opt.value === 'search' ? 'text-emerald-500' : 'text-amber-500/70'}`}
+                                    className="mt-0.5 h-3 w-3 shrink-0 text-emerald-500"
                                     aria-hidden="true"
                                   />
                                   {b}
@@ -786,31 +754,32 @@ export default function Home() {
                         )
                       })}
                     </div>
-                    <p className="text-[11px] leading-relaxed text-zinc-600">
-                      {settings.imageSource === 'search'
-                        ? 'Search mode: keywords are extracted locally in milliseconds (zero AI calls — never waits on AI capacity), then real photos are fetched via a Google-first engine ladder: official Google Images API (optional key below) → live Google browser tab → always-available web-photo index. Every photo passes a local OCR clean-check + sharpness gate, lands at the exact 1920×1080 / 3840×2160 16:9 size, and assembly starts by itself. ZERO Z.ai anywhere in this path.'
-                        : 'Flow mode: the agent writes full image prompts and the Flow Bridge generates them inside the real Google Flow with your own logged-in account (one-time Google sign-in).'}
-                    </p>
+                    <ModeDetails
+                      id="image-source-details"
+                      label="Details"
+                      text={
+                        IMAGE_SOURCE_OPTIONS.find((o) => o.value === settings.imageSource)
+                          ?.detail ?? ''
+                      }
+                    />
 
                     {/* Optional direct-Google API credentials (search mode only) */}
                     {settings.imageSource === 'search' && (
-                      <details className="group rounded-lg border border-zinc-800 bg-zinc-950/50">
-                        <summary className="cursor-pointer list-none px-3 py-2 text-[11px] font-medium text-zinc-400 transition-colors hover:text-zinc-200">
-                          <span className="inline-flex items-center gap-1.5">
-                            <Key className="h-3 w-3 text-zinc-500" aria-hidden="true" />
-                            Direct Google Images API — optional (already works without it)
-                            <ChevronDown className="h-3 w-3 text-zinc-600 transition-transform group-open:rotate-180" aria-hidden="true" />
-                          </span>
+                      <details className="group rounded-lg border bg-background/60">
+                        <summary className="flex min-h-9 cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+                          <Key className="h-3 w-3" aria-hidden="true" />
+                          Optional — Google Images API key
+                          <ChevronDown className="ml-auto h-3 w-3 transition-transform group-open:rotate-180" aria-hidden="true" />
                         </summary>
-                        <div className="space-y-2 border-t border-zinc-800/70 p-3">
-                          <p className="text-[10px] leading-relaxed text-zinc-500">
-                            Paste a Google Custom Search JSON API key + engine id (cx) to fetch photos
-                            straight from Google&rsquo;s official Images API. Optional — without it the
-                            engine ladder still runs (live Google browser → web-photo index).
+                        <div className="space-y-2 border-t p-3">
+                          <p className="text-xs leading-relaxed text-muted-foreground">
+                            Add a Google Custom Search JSON API key + engine id (cx) to fetch
+                            photos straight from Google&rsquo;s official Images API. Without it the
+                            engine ladder still runs.
                           </p>
                           <div className="grid gap-2 sm:grid-cols-2">
                             <div className="space-y-1">
-                              <Label htmlFor="googleApiKey" className="text-[10px] text-zinc-500">API key</Label>
+                              <Label htmlFor="googleApiKey" className="text-xs text-muted-foreground">API key</Label>
                               <Input
                                 id="googleApiKey"
                                 type="password"
@@ -818,11 +787,11 @@ export default function Home() {
                                 value={settings.googleApiKey ?? ''}
                                 onChange={(e) => update('googleApiKey', e.target.value)}
                                 placeholder="AIza…"
-                                className="h-8 border-zinc-800 bg-zinc-950/70 text-[11px]"
+                                className="h-9"
                               />
                             </div>
                             <div className="space-y-1">
-                              <Label htmlFor="googleCx" className="text-[10px] text-zinc-500">Engine id (cx)</Label>
+                              <Label htmlFor="googleCx" className="text-xs text-muted-foreground">Engine id (cx)</Label>
                               <Input
                                 id="googleCx"
                                 type="text"
@@ -830,7 +799,7 @@ export default function Home() {
                                 value={settings.googleCx ?? ''}
                                 onChange={(e) => update('googleCx', e.target.value)}
                                 placeholder="a1b2c3d4e5f6g7h8i9"
-                                className="h-8 border-zinc-800 bg-zinc-950/70 text-[11px]"
+                                className="h-9"
                               />
                             </div>
                           </div>
@@ -841,20 +810,20 @@ export default function Home() {
 
                   {/* Narration */}
                   <fieldset className="space-y-3" disabled={busy}>
-                    <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-zinc-500">
+                    <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                       Narration
                     </legend>
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
-                        <Label htmlFor="voice" className="text-xs text-zinc-400">Voice</Label>
+                        <Label htmlFor="voice" className="text-xs text-muted-foreground">Voice</Label>
                         <Select
                           value={settings.voice}
                           onValueChange={(v) => update('voice', v)}
                         >
-                          <SelectTrigger id="voice" className="h-10 border-zinc-800 bg-zinc-950/70">
+                          <SelectTrigger id="voice" className="h-11">
                             <SelectValue placeholder="Voice" />
                           </SelectTrigger>
-                          <SelectContent className="border-zinc-800 bg-zinc-900">
+                          <SelectContent>
                             {VOICE_OPTIONS.map((v) => (
                               <SelectItem key={v.value} value={v.value}>{v.label}</SelectItem>
                             ))}
@@ -862,15 +831,15 @@ export default function Home() {
                         </Select>
                       </div>
                       <div className="space-y-1.5">
-                        <Label htmlFor="speed" className="text-xs text-zinc-400">Speed</Label>
+                        <Label htmlFor="speed" className="text-xs text-muted-foreground">Speed</Label>
                         <Select
                           value={String(settings.speed)}
                           onValueChange={(v) => update('speed', Number(v))}
                         >
-                          <SelectTrigger id="speed" className="h-10 border-zinc-800 bg-zinc-950/70">
+                          <SelectTrigger id="speed" className="h-11">
                             <SelectValue placeholder="Speed" />
                           </SelectTrigger>
-                          <SelectContent className="border-zinc-800 bg-zinc-900">
+                          <SelectContent>
                             {SPEED_OPTIONS.map((v) => (
                               <SelectItem key={v.value} value={v.value}>{v.label}</SelectItem>
                             ))}
@@ -883,31 +852,25 @@ export default function Home() {
                   {/* Visual direction (Flow Studio) — AI/Flow mode only;
                       search mode uses real photos (no style engine) */}
                   {settings.imageSource === 'search' ? (
-                    <div className="rounded-lg border border-zinc-800 bg-zinc-950/50 px-3 py-2.5 text-[11px] leading-relaxed text-zinc-500">
-                      <span className="font-semibold text-zinc-300">
-                        Real photos don&rsquo;t need a style engine.
-                      </span>{' '}
-                      In Google Search mode the agent uses keywords, not style prompts — every
-                      image is a real photo at the exact target size (1920×1080 / 3840×2160, 16:9).
-                      Switch to AI Images for the Flow Studio style controls.
+                    <div className="rounded-lg border bg-background/60 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                      Real photos — visual style controls apply to AI mode only.
                     </div>
                   ) : (
                   <fieldset className="space-y-3" disabled={busy}>
-                    <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-                      <Palette className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-                      Visual Direction · Flow Prompt Studio
+                    <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      Visual direction
                     </legend>
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
-                        <Label htmlFor="style" className="text-xs text-zinc-400">Visual style</Label>
+                        <Label htmlFor="style" className="text-xs text-muted-foreground">Visual style</Label>
                         <Select
                           value={settings.visualStyle}
                           onValueChange={(v) => update('visualStyle', v)}
                         >
-                          <SelectTrigger id="style" className="h-10 border-zinc-800 bg-zinc-950/70">
+                          <SelectTrigger id="style" className="h-11">
                             <SelectValue placeholder="Style" />
                           </SelectTrigger>
-                          <SelectContent className="border-zinc-800 bg-zinc-900">
+                          <SelectContent>
                             {STYLE_OPTIONS.filter((o) => o.id !== 'custom').map((o) => (
                               <SelectItem key={o.id} value={o.id}>{o.label}</SelectItem>
                             ))}
@@ -917,7 +880,7 @@ export default function Home() {
                       </div>
                       {settings.visualStyle === 'custom' ? (
                         <div className="space-y-1.5">
-                          <Label htmlFor="custom-style" className="text-xs text-zinc-400">
+                          <Label htmlFor="custom-style" className="text-xs text-muted-foreground">
                             Describe the look
                           </Label>
                           <Input
@@ -925,20 +888,20 @@ export default function Home() {
                             value={settings.customStyle}
                             onChange={(e) => update('customStyle', e.target.value)}
                             placeholder="e.g. dark moody documentary, muted colors"
-                            className="h-10 border-zinc-800 bg-zinc-950/70 text-zinc-100"
+                            className="h-11"
                           />
                         </div>
                       ) : (
                         <div className="space-y-1.5">
-                          <Label htmlFor="lighting" className="text-xs text-zinc-400">Lighting</Label>
+                          <Label htmlFor="lighting" className="text-xs text-muted-foreground">Lighting</Label>
                           <Select
                             value={settings.lighting}
                             onValueChange={(v) => update('lighting', v)}
                           >
-                            <SelectTrigger id="lighting" className="h-10 border-zinc-800 bg-zinc-950/70">
+                            <SelectTrigger id="lighting" className="h-11">
                               <SelectValue placeholder="Lighting" />
                             </SelectTrigger>
-                            <SelectContent className="border-zinc-800 bg-zinc-900">
+                            <SelectContent>
                               {LIGHTING_OPTIONS.map((o) => (
                                 <SelectItem key={o.id} value={o.id}>{o.label}</SelectItem>
                               ))}
@@ -947,15 +910,15 @@ export default function Home() {
                         </div>
                       )}
                       <div className="space-y-1.5">
-                        <Label htmlFor="composition" className="text-xs text-zinc-400">Composition</Label>
+                        <Label htmlFor="composition" className="text-xs text-muted-foreground">Composition</Label>
                         <Select
                           value={settings.composition}
                           onValueChange={(v) => update('composition', v)}
                         >
-                          <SelectTrigger id="composition" className="h-10 border-zinc-800 bg-zinc-950/70">
+                          <SelectTrigger id="composition" className="h-11">
                             <SelectValue placeholder="Composition" />
                           </SelectTrigger>
-                          <SelectContent className="border-zinc-800 bg-zinc-900">
+                          <SelectContent>
                             {COMPOSITION_OPTIONS.filter((o) => o.id !== 'custom').map((o) => (
                               <SelectItem key={o.id} value={o.id}>{o.label}</SelectItem>
                             ))}
@@ -965,7 +928,7 @@ export default function Home() {
                       </div>
                       {settings.composition === 'custom' ? (
                         <div className="space-y-1.5">
-                          <Label htmlFor="custom-comp" className="text-xs text-zinc-400">
+                          <Label htmlFor="custom-comp" className="text-xs text-muted-foreground">
                             Describe the framing
                           </Label>
                           <Input
@@ -973,44 +936,42 @@ export default function Home() {
                             value={settings.customComposition}
                             onChange={(e) => update('customComposition', e.target.value)}
                             placeholder="e.g. over-the-shoulder shots, centered hero framing"
-                            className="h-10 border-zinc-800 bg-zinc-950/70 text-zinc-100"
+                            className="h-11"
                           />
                         </div>
                       ) : (
                         <div className="space-y-1.5">
-                          <Label className="text-xs text-zinc-400">Aspect ratio</Label>
-                          <div className="flex h-10 items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950/70 px-3 text-sm text-zinc-400">
+                          <Label className="text-xs text-muted-foreground">Aspect ratio</Label>
+                          <div className="flex h-11 items-center gap-2 rounded-md border bg-background/60 px-3 text-sm text-muted-foreground">
                             <Film className="h-3.5 w-3.5" aria-hidden="true" />
                             16:9
-                            <span className="text-[11px] text-zinc-600">· locked for the video</span>
+                            <span className="text-xs text-muted-foreground/70">· locked</span>
                           </div>
                         </div>
                       )}
                     </div>
-                    <p className="text-[11px] leading-relaxed text-zinc-600">
-                      These options come straight from the Flow Prompt Studio catalogs — the agent
-                      blends them into the Style DNA that steers every image of the batch.
+                    <p className="text-xs text-muted-foreground">
+                      These steer the Style DNA for every image.
                     </p>
                   </fieldset>
                   )}
 
                   {/* Post-production */}
                   <fieldset className="space-y-3" disabled={busy}>
-                    <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-zinc-500">
-                      <Music className="h-3.5 w-3.5" aria-hidden="true" />
+                    <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                       Post-production
                     </legend>
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
-                        <Label htmlFor="music" className="text-xs text-zinc-400">Background music</Label>
+                        <Label htmlFor="music" className="text-xs text-muted-foreground">Background music</Label>
                         <Select
                           value={settings.music}
                           onValueChange={(v) => update('music', v as AutopilotSettings['music'])}
                         >
-                          <SelectTrigger id="music" className="h-10 border-zinc-800 bg-zinc-950/70">
+                          <SelectTrigger id="music" className="h-11">
                             <SelectValue placeholder="Music" />
                           </SelectTrigger>
-                          <SelectContent className="border-zinc-800 bg-zinc-900">
+                          <SelectContent>
                             {MUSIC_OPTIONS.map((m) => (
                               <SelectItem key={m.value} value={m.value}>{m.label}</SelectItem>
                             ))}
@@ -1018,15 +979,15 @@ export default function Home() {
                         </Select>
                       </div>
                       <div className="space-y-1.5">
-                        <Label htmlFor="resolution" className="text-xs text-zinc-400">Resolution</Label>
+                        <Label htmlFor="resolution" className="text-xs text-muted-foreground">Resolution</Label>
                         <Select
                           value={settings.resolution}
                           onValueChange={(v) => update('resolution', v as AutopilotSettings['resolution'])}
                         >
-                          <SelectTrigger id="resolution" className="h-10 border-zinc-800 bg-zinc-950/70">
+                          <SelectTrigger id="resolution" className="h-11">
                             <SelectValue placeholder="Resolution" />
                           </SelectTrigger>
-                          <SelectContent className="border-zinc-800 bg-zinc-900">
+                          <SelectContent>
                             {RESOLUTION_OPTIONS.map((r) => (
                               <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
                             ))}
@@ -1037,18 +998,18 @@ export default function Home() {
                     <div className="grid gap-2 sm:grid-cols-2">
                       {(
                         [
-                          ['captions', 'Word-synced captions'],
-                          ['transitions', 'Smart transitions'],
+                          ['captions', 'Captions · word-synced'],
+                          ['transitions', 'Transitions'],
                           ['titleCard', 'Title card'],
-                          ['highlights', 'Key-moment highlights'],
-                          ['outro', 'Outro end card']
+                          ['highlights', 'Highlights'],
+                          ['outro', 'Outro card']
                         ] as [keyof AutopilotSettings, string][]
                       ).map(([key, label]) => (
                         <label
                           key={key}
-                          className="flex items-center justify-between gap-3 rounded-lg border border-zinc-800/70 bg-zinc-950/50 px-3 py-2.5"
+                          className="flex min-h-11 items-center justify-between gap-3 rounded-lg border bg-background/60 px-3 py-2.5 transition-colors hover:border-muted-foreground/40"
                         >
-                          <span className="text-xs text-zinc-300">{label}</span>
+                          <span className="text-xs">{label}</span>
                           <Switch
                             checked={Boolean(settings[key])}
                             onCheckedChange={(checked) => update(key, checked as never)}
@@ -1069,36 +1030,36 @@ export default function Home() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.4, delay: 0.2 }}
             >
-              <Card className="border-amber-500/25 bg-gradient-to-b from-amber-500/10 to-zinc-900/40 text-zinc-100 backdrop-blur-sm">
+              <Card className="backdrop-blur-sm">
                 <CardContent className="space-y-3 p-4 sm:p-6">
                   {startError && (
                     <Alert variant="destructive" role="alert">
                       <AlertCircle className="h-4 w-4" aria-hidden="true" />
-                      <AlertTitle>Could not start the autopilot</AlertTitle>
+                      <AlertTitle>Could not start</AlertTitle>
                       <AlertDescription>{startError}</AlertDescription>
                     </Alert>
                   )}
                   {busy ? (
-                    <div className="flex items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3">
-                      <Loader2 className="h-5 w-5 animate-spin text-amber-400" aria-hidden="true" />
-                      <div className="text-sm">
-                        <p className="font-medium text-amber-300">
+                    <div className="flex min-h-12 items-center gap-3 rounded-lg border bg-muted/50 px-4 py-3" aria-live="polite">
+                      <Loader2 className="h-5 w-5 animate-spin text-amber-500" aria-hidden="true" />
+                      <div className="min-w-0 text-sm">
+                        <p className="font-medium">
                           {starting
-                            ? 'Engaging autopilot…'
+                            ? 'Starting…'
                             : isAwaiting
                               ? settings.imageSource === 'search'
-                                ? 'Fetching real Google images'
-                                : 'Flow Bridge is generating your images'
-                              : 'Autopilot is running'}
+                                ? 'Fetching real photos'
+                                : 'Generating images'
+                              : 'Autopilot running'}
                         </p>
-                        <p className="text-xs text-amber-200/70">
+                        <p className="mt-0.5 truncate text-xs text-muted-foreground">
                           {starting
-                            ? 'Creating the pipeline run…'
+                            ? 'Creating the run.'
                             : isAwaiting
                               ? settings.imageSource === 'search'
-                                ? `Keywords are ready — the engine downloads real matching photos (${settings.resolution === '4k' ? '3840×2160 4K' : '1920×1080 Full HD'}) with no sign-in (elapsed ${formatDuration(elapsedSec)}).`
-                                : `Prompts are ready — the Flow Bridge fills the slots below automatically when connected (elapsed ${formatDuration(elapsedSec)}).`
-                              : `Elapsed ${formatDuration(elapsedSec)} — the agent works on its own; this page updates live.`}
+                                ? `Keywords ready · ${settings.resolution === '4k' ? '3840×2160' : '1920×1080'} · ${formatDuration(elapsedSec)} elapsed`
+                                : `Prompts ready · slots fill below · ${formatDuration(elapsedSec)} elapsed`
+                              : `${formatDuration(elapsedSec)} elapsed · live updates`}
                         </p>
                       </div>
                     </div>
@@ -1108,17 +1069,14 @@ export default function Home() {
                       size="lg"
                       onClick={startAutopilot}
                       disabled={inputChars < MIN_CHARS}
-                      className="h-12 w-full bg-amber-500 text-zinc-950 text-base font-semibold hover:bg-amber-400 focus-visible:ring-amber-500/60"
+                      className="h-12 w-full bg-primary text-base font-semibold text-primary-foreground hover:bg-primary/90"
                     >
-                      <Play className="mr-2 h-5 w-5" aria-hidden="true" />
-                      Start Full Autopilot
+                      <Play className="h-5 w-5" aria-hidden="true" />
+                      Start Autopilot
                     </Button>
                   )}
-                  <p className="text-center text-[11px] leading-relaxed text-zinc-500">
-                    One click = rewrite → voiceover → {settings.imageSource === 'search'
-                      ? 'Google search keywords → real photos at the exact HD/4K size'
-                      : 'Flow-Studio prompts → Google Flow image generation'} → edited video.
-                    Multiple people can run this at the same time — every user gets their own pipeline.
+                  <p className="text-center text-xs text-muted-foreground">
+                    One click: rewrite → voiceover → images → final cut.
                   </p>
                 </CardContent>
               </Card>
@@ -1132,12 +1090,12 @@ export default function Home() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.4, delay: 0.12 }}
             >
-              <Card className="border-zinc-800/60 bg-zinc-900/40 text-zinc-100 backdrop-blur-sm">
-                <CardHeader className="pb-3">
+              <Card className="backdrop-blur-sm">
+                <CardHeader className="pb-4">
                   <div className="flex items-center justify-between gap-2">
                     <CardTitle className="flex items-center gap-2 text-base">
-                      <Sparkles className="h-4 w-4 text-amber-400" aria-hidden="true" />
-                      Live Pipeline
+                      <Sparkles className="h-4 w-4 text-amber-500" aria-hidden="true" />
+                      Pipeline
                     </CardTitle>
                     {snap && (
                       <div className="flex items-center gap-2">
@@ -1145,10 +1103,10 @@ export default function Home() {
                           variant="outline"
                           className={
                             snap.status === 'completed'
-                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
                               : snap.status === 'failed'
-                                ? 'border-red-500/30 bg-red-500/10 text-red-400'
-                                : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+                                ? 'border-destructive/40 bg-destructive/10 text-destructive'
+                                : 'border-amber-500/40 bg-amber-500/10 text-amber-500'
                           }
                         >
                           {snap.status === 'running' && (
@@ -1161,94 +1119,74 @@ export default function Home() {
                             <Check className="mr-1 h-3 w-3" aria-hidden="true" />
                           )}
                           {snap.status === 'awaiting_images'
-                            ? 'AWAITING FLOW IMAGES'
+                            ? 'AWAITING IMAGES'
                             : snap.status.toUpperCase()}
                         </Badge>
-                        <span className="text-xs tabular-nums text-zinc-500">
+                        <span className="text-xs tabular-nums text-muted-foreground">
                           {formatDuration(elapsedSec)}
                         </span>
                       </div>
                     )}
                   </div>
                   <CardDescription>
-                    Every stage runs by itself. Search mode: keywords are built locally (zero AI
-                    calls) and the engine fetches real photos via the Google-first ladder — no
-                    sign-in, no Z.ai. Flow mode: the Flow Bridge automates the Google Flow image
-                    stage while it stays connected — manual handoff is the fallback.
+                    Runs end-to-end — updates live.
                   </CardDescription>
                 </CardHeader>
                 <CardContent>
+                  {/* ── Stage progress rail (numbered · current highlighted · done = check) ── */}
+                  <StageRail snap={snap} />
+
                   {!snap ? (
-                    <div className="space-y-4 py-4" aria-live="polite">
-                      <p className="flex items-center gap-2 text-sm text-zinc-400">
-                        <WandSparkles className="h-4 w-4 text-zinc-500" aria-hidden="true" />
-                        Waiting for your script…
+                    <div className="space-y-3 pt-4" aria-live="polite">
+                      <p className="flex items-center gap-2 text-sm text-muted-foreground">
+                        <WandSparkles className="h-4 w-4" aria-hidden="true" />
+                        Waiting for your script.
                       </p>
-                      <ol className="space-y-2">
-                        {(['rewrite', 'voiceover', 'prompts', 'images', 'video'] as const).map(
-                          (key, i) => {
-                            const Icon = STAGE_ICONS[key]
-                            return (
-                              <li
-                                key={key}
-                                className="flex items-start gap-3 rounded-lg border border-zinc-800/60 bg-zinc-950/40 p-3"
-                              >
-                                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-xs font-mono text-zinc-400">
-                                  {i + 1}
-                                </span>
-                                <div className="min-w-0">
-                                  <p className="flex items-center gap-1.5 text-sm font-medium text-zinc-300">
-                                    <Icon className="h-3.5 w-3.5 text-zinc-500" aria-hidden="true" />
-                                    {STAGE_LABELS_LOCAL[key]}
-                                  </p>
-                                  <p className="mt-0.5 text-xs leading-relaxed text-zinc-500">
-                                    {STAGE_TAGLINES[key]}
-                                  </p>
-                                </div>
-                              </li>
-                            )
-                          }
-                        )}
-                      </ol>
+                      <ModeDetails
+                        id="pipeline-stages-details"
+                        label="What each stage does"
+                        text={RAIL_STEPS.map(
+                          (s) => `${s.label} — ${STAGE_TAGLINES[s.key]}`
+                        ).join('\n')}
+                      />
                     </div>
                   ) : (
-                    <div className="space-y-4" aria-live="polite">
+                    <div className="space-y-3 pt-4" aria-live="polite">
                       {snap.stages.map((stage) => {
-                        const Icon = STAGE_ICONS[stage.key]
                         const border =
                           stage.status === 'done'
                             ? 'border-emerald-500/25'
                             : stage.status === 'active'
                               ? 'border-amber-500/40'
                               : stage.status === 'error'
-                                ? 'border-red-500/40'
-                                : 'border-zinc-800/60'
+                                ? 'border-destructive/40'
+                                : 'border-border'
                         return (
-                          <div key={stage.key} className={`rounded-lg border ${border} bg-zinc-950/40 p-3`}>
+                          <div key={stage.key} className={`rounded-lg border ${border} bg-background/50 p-3`}>
                             <div className="flex items-start justify-between gap-3">
                               <div className="flex min-w-0 items-start gap-2.5">
-                                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-zinc-900">
+                                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-muted">
                                   {stage.status === 'done' ? (
-                                    <Check className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                                    <Check className="h-4 w-4 text-emerald-500" aria-hidden="true" />
                                   ) : stage.status === 'active' ? (
-                                    <Loader2 className="h-4 w-4 animate-spin text-amber-400" aria-hidden="true" />
+                                    <Loader2 className="h-4 w-4 animate-spin text-amber-500" aria-hidden="true" />
                                   ) : stage.status === 'error' ? (
-                                    <AlertCircle className="h-4 w-4 text-red-400" aria-hidden="true" />
+                                    <AlertCircle className="h-4 w-4 text-destructive" aria-hidden="true" />
                                   ) : (
-                                    <Lock className="h-3.5 w-3.5 text-zinc-600" aria-hidden="true" />
+                                    <Lock className="h-3.5 w-3.5 text-muted-foreground/70" aria-hidden="true" />
                                   )}
                                 </span>
                                 <div className="min-w-0">
-                                  <p className="text-sm font-medium text-zinc-200">
+                                  <p className="text-sm font-medium">
                                     {stage.label}
                                   </p>
-                                  <p className="mt-0.5 truncate text-xs text-zinc-500" title={stage.detail ?? undefined}>
+                                  <p className="mt-0.5 truncate text-xs text-muted-foreground" title={stage.detail ?? undefined}>
                                     {stage.detail ?? STAGE_TAGLINES[stage.key]}
                                   </p>
                                 </div>
                               </div>
                               {stage.progress !== null && stage.status === 'active' && (
-                                <span className="shrink-0 text-xs tabular-nums text-amber-400">
+                                <span className="shrink-0 text-xs font-medium tabular-nums text-amber-500">
                                   {stage.progress}%
                                 </span>
                               )}
@@ -1256,7 +1194,7 @@ export default function Home() {
                             {stage.status === 'active' && (
                               <Progress
                                 value={stage.progress ?? 15}
-                                className="mt-2.5 h-1.5 bg-zinc-800 [&>div]:bg-amber-500"
+                                className="mt-2.5 h-1.5"
                                 aria-label={`${stage.label} progress`}
                               />
                             )}
@@ -1268,14 +1206,14 @@ export default function Home() {
                                   <Button
                                     variant="ghost"
                                     size="sm"
-                                    className="h-8 px-2 text-xs text-zinc-400 hover:text-zinc-200"
+                                    className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
                                   >
                                     <ChevronDown className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
-                                    View rewritten script ({snap.artifacts.rewrittenWordCount?.toLocaleString()} words)
+                                    Rewritten script · {snap.artifacts.rewrittenWordCount?.toLocaleString()} words
                                   </Button>
                                 </CollapsibleTrigger>
                                 <CollapsibleContent>
-                                  <div className="mt-2 max-h-72 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-3 text-xs leading-relaxed text-zinc-300 scroll-smooth">
+                                  <div className="scrollbar-thin mt-2 max-h-72 overflow-y-auto rounded-md border bg-background/60 p-3 text-xs leading-relaxed text-muted-foreground">
                                     {snap.artifacts.rewrittenScript}
                                   </div>
                                 </CollapsibleContent>
@@ -1283,7 +1221,7 @@ export default function Home() {
                             )}
 
                             {stage.key === 'voiceover' && stage.status === 'done' && snap.artifacts.voiceover && (
-                              <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-zinc-500">
+                              <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                                 <span>Voice: {snap.artifacts.voiceover.voice}</span>
                                 <span>{snap.artifacts.voiceover.chunkCount} segments</span>
                                 <span>{formatDuration(snap.artifacts.voiceover.durationSeconds)}</span>
@@ -1292,11 +1230,11 @@ export default function Home() {
                             )}
 
                             {stage.key === 'prompts' && (stage.status === 'active' || stage.status === 'done') && snap.live.images.styleDna && (
-                              <div className="mt-2 rounded-md border border-zinc-800 bg-zinc-950/70 p-2.5">
-                                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-amber-500/80">
+                              <div className="mt-2 rounded-md border bg-background/60 p-2.5">
+                                <p className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-amber-500">
                                   Style DNA
                                 </p>
-                                <p className="text-[11px] leading-relaxed text-zinc-400">
+                                <p className="text-xs leading-relaxed text-muted-foreground">
                                   {snap.live.images.styleDna}
                                 </p>
                               </div>
@@ -1329,7 +1267,7 @@ export default function Home() {
                         <Alert variant="destructive" role="alert">
                           <AlertCircle className="h-4 w-4" aria-hidden="true" />
                           <AlertTitle>
-                            Autopilot stopped at “{snap.stages.find((s) => s.key === snap.failedStage)?.label ?? 'unknown stage'}”
+                            Failed at “{snap.stages.find((s) => s.key === snap.failedStage)?.label ?? 'unknown stage'}”
                           </AlertTitle>
                           <AlertDescription className="space-y-2">
                             <p>{snap.error}</p>
@@ -1341,10 +1279,10 @@ export default function Home() {
                                 resetRun()
                                 await startAutopilot()
                               }}
-                              className="h-9 border-red-500/40 bg-transparent text-red-300 hover:bg-red-500/10 hover:text-red-200"
+                              className="h-9"
                             >
                               <RotateCcw className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                              Retry from the top
+                              Retry run
                             </Button>
                           </AlertDescription>
                         </Alert>
@@ -1371,46 +1309,46 @@ export default function Home() {
           aria-labelledby="how-heading"
         >
           <h3 id="how-heading" className="mb-3 text-lg font-semibold">
-            How the agent works
+            How it works
           </h3>
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {[
               {
                 icon: WandSparkles,
                 title: 'Script doctor rewrite',
-                body: 'The LLM rewrites your transcript into a fresh, original narration — same message, new wording (quarantined vocabulary-overlap check included).'
+                body: 'Fresh, original narration — same message, new wording.'
               },
               {
                 icon: Mic,
                 title: 'Timed neural voiceover',
-                body: 'Edge-TTS narrates the rewrite and reports the EXACT timing of every spoken WORD — so captions write themselves word-by-word and every image lands on the exact words it visualizes.'
+                body: 'Word-level timing — captions sync perfectly.'
               },
               {
                 icon: Palette,
-                title: 'Prompt Studio + keyword engine',
-                body: 'AI mode: the Flow Prompt Studio engine writes Style DNA + one fidelity-guarded prompt per narration chunk. Search mode: one short Google keyword per chunk — real-photo queries, no generation needed.'
+                title: 'Prompts & keywords',
+                body: 'One image prompt or search keyword per scene.'
               },
               {
                 icon: ImageIcon,
-                title: 'Two image sources — your choice',
-                body: 'AI Images: Google Flow (Imagen) generates every image in your own account via the Flow Bridge (manual fallback included). Fast Real Images: the agent searches Google with keywords and uses real photos at the exact 1920×1080 HD / 3840×2160 4K size, 16:9 — every photo is vision-checked to be clean (no watermark, no text, no logo) and to actually match the narration — no sign-in, fastest.'
+                title: 'Two image sources',
+                body: 'AI-generated Flow art, or real Google photos at exact HD/4K.'
               },
               {
                 icon: Clapperboard,
-                title: 'Automatic video editing',
-                body: 'FFmpeg cuts clips to the narration\'s exact per-chunk timing — word-by-word captions, Ken Burns motion, transitions, title/outro cards and music — then encodes the final MP4.'
+                title: 'Automatic editing',
+                body: 'Captions, cards, music — cut to the narration.'
               },
               {
                 icon: ShieldCheck,
                 title: 'Zero API keys',
-                body: 'Every AI call runs on the platform’s bundled text models. You never enter a key, and the pipeline never bypasses a quota or rate limit. Google Flow has no API — that’s why the handoff is manual by design.'
+                body: 'Bundled models — no keys, no quotas bypassed.'
               }
             ].map((f) => (
-              <Card key={f.title} className="border-zinc-800/60 bg-zinc-900/40">
+              <Card key={f.title}>
                 <CardContent className="p-4">
-                  <f.icon className="mb-2 h-5 w-5 text-amber-400" aria-hidden="true" />
-                  <h4 className="text-sm font-semibold text-zinc-200">{f.title}</h4>
-                  <p className="mt-1 text-xs leading-relaxed text-zinc-500">{f.body}</p>
+                  <f.icon className="mb-2 h-5 w-5 text-amber-500" aria-hidden="true" />
+                  <h4 className="text-sm font-semibold">{f.title}</h4>
+                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{f.body}</p>
                 </CardContent>
               </Card>
             ))}
@@ -1419,18 +1357,90 @@ export default function Home() {
       </main>
 
       {/* ── Sticky footer ── */}
-      <footer className="mt-auto border-t border-zinc-800/70 bg-zinc-950">
-        <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-2 px-4 py-4 text-center text-xs text-zinc-500 sm:flex-row sm:px-6 sm:text-left">
-          <p>
-            AutoTube Studio · Autopilot — script to finished video. Text AI runs on the
-            platform’s bundled models. Images come from your choice of source: your own Google
-            Flow account (driven by the Flow Bridge) or real Google-search photos at the exact
-            HD/4K size. No API keys.
-          </p>
-          <p className="text-zinc-600">Runs are kept 4 hours after finishing (Flow handoffs 12 hours).</p>
+      <footer className="mt-auto border-t bg-background">
+        <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-2 px-4 py-4 text-center text-xs text-muted-foreground sm:flex-row sm:px-6 sm:text-left">
+          <p>AutoTube — script to finished video, automatically.</p>
+          <p className="text-muted-foreground/70">Runs kept 4 hours · Flow handoffs 12 hours.</p>
         </div>
       </footer>
     </div>
+  )
+}
+
+// ─── Shared presentation helpers ────────────────────────────────────────────
+
+/** Default-collapsed “Details” row — keeps technical depth out of the
+ *  critical path while still one click away. */
+function ModeDetails({ id, label, text }: { id: string; label: string; text: string }) {
+  if (!text) return null
+  return (
+    <Collapsible id={id}>
+      <CollapsibleTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-8 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+        >
+          <ChevronDown className="mr-1 h-3.5 w-3.5 transition-transform [[data-state=open]>&]:rotate-180" aria-hidden="true" />
+          {label}
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <p className="whitespace-pre-line rounded-md border bg-background/60 p-3 text-xs leading-relaxed text-muted-foreground">
+          {text}
+        </p>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+/** Compact horizontal stage rail: numbered steps with icons, current step
+ *  highlighted, done = check. Mirrors snap.stages when a run is live. */
+function StageRail({ snap }: { snap: AutopilotSnapshot | null }) {
+  return (
+    <ol
+      className="flex flex-wrap items-center gap-x-1.5 gap-y-2"
+      aria-label="Pipeline stages"
+    >
+      {RAIL_STEPS.map((step, i) => {
+        const Icon = STAGE_ICONS[step.key]
+        const stage = snap?.stages.find((s) => s.key === step.key)
+        const st = snap ? (stage?.status ?? 'pending') : 'pending'
+        return (
+          <li key={step.key} className="flex items-center gap-1.5">
+            <span
+              className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors ${
+                st === 'done'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+                  : st === 'active'
+                    ? 'border-amber-500/50 bg-amber-500/10 text-foreground'
+                    : st === 'error'
+                      ? 'border-destructive/40 bg-destructive/10 text-destructive'
+                      : 'border-border bg-muted/50 text-muted-foreground'
+              }`}
+            >
+              {st === 'done' ? (
+                <Check className="h-3.5 w-3.5" aria-hidden="true" />
+              ) : st === 'active' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" aria-hidden="true" />
+              ) : (
+                <span className="text-[10px] font-semibold tabular-nums text-muted-foreground/80">
+                  {i + 1}
+                </span>
+              )}
+              <Icon className="hidden h-3.5 w-3.5 sm:block" aria-hidden="true" />
+              {step.label}
+            </span>
+            {i < RAIL_STEPS.length - 1 && (
+              <ChevronRight
+                className="h-3 w-3 shrink-0 text-muted-foreground/40"
+                aria-hidden="true"
+              />
+            )}
+          </li>
+        )
+      })}
+    </ol>
   )
 }
 
@@ -1480,20 +1490,25 @@ function OnboardingGuide({ transcript, onDismiss }: OnboardingGuideProps) {
   const needsLogin = !bridgeOffline && !simMode && bridge?.loginState === 'needs-login'
 
   const loginChip = bridgeOffline
-    ? 'Bridge offline — manual fallback'
+    ? 'Bridge offline'
     : simMode
-      ? 'Simulation — no login needed'
+      ? 'Test mode'
       : loginReady
-        ? 'Google signed in'
+        ? 'Signed in'
         : needsLogin
-          ? 'Sign-in needed (once)'
-          : 'Checked during first run'
+          ? 'Sign-in needed'
+          : 'Checking…'
 
   const step2Body = bridgeOffline
-    ? 'Prefer NOT to sign in? Pick “Fast Real Images · Google Search” as the Image Source in Production Settings below — that mode needs no Google connection at all. (For AI images: the Flow Bridge service is not connected right now. Your run will pause at the image stage and switch to the manual handoff — everything else stays automatic.)'
+    ? 'AI images need the Flow Bridge, which is offline. Real Images mode needs no connection at all.'
     : simMode
-      ? 'Simulation mode is ON: runs would use placeholder frames, NOT real Flow images. Turn it off (run panel → “testing tools”) before making a real video. Or pick “Fast Real Images · Google Search” as the Image Source — no login needed there either.'
-      : 'Skip the sign-in entirely by picking “Fast Real Images · Google Search” as the Image Source below — real photos, zero setup. For AI images instead: use the “Google Flow Connect” card below, press “Sign in with Google”, then log into your Google account in the live view — ONE time only (if email is blocked, Google’s page offers the phone-tap and QR-code methods — scan the QR with your phone, no password needed). The bridge remembers you for every future run.'
+      ? 'Test mode is on — runs use placeholders. Turn it off before a real video.'
+      : 'Only needed for AI images. Using Real Images? Skip this step entirely.'
+  const step2Details = bridgeOffline
+    ? 'Runs will pause at the image stage and switch to the manual handoff — everything else stays automatic. Start the bridge on this machine with `bun run dev` inside `mini-services/flow-bridge`.'
+    : simMode
+      ? 'Turn simulation off via the run panel → “testing tools” before making a real video. Or switch the Image Source to Real Images — no login needed.'
+      : 'Press “Sign in with Google” in the Google Flow Connect card below, then sign in once in the live view (email, phone tap, or QR code). The bridge remembers you for every future run.'
 
   const allSet = scriptReady && loginReady
 
@@ -1504,14 +1519,14 @@ function OnboardingGuide({ transcript, onDismiss }: OnboardingGuideProps) {
       transition={{ duration: 0.35 }}
     >
       <Card
-        className="border-emerald-500/25 bg-emerald-500/[0.04] text-zinc-100 backdrop-blur-sm"
+        className="border-emerald-500/25 bg-emerald-500/[0.04] backdrop-blur-sm"
         aria-label="New user guide — 3 steps"
       >
         <CardHeader className="pb-2">
           <div className="flex items-start justify-between gap-2">
             <CardTitle className="flex items-center gap-2 text-base">
-              <Zap className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
-              New here? 3 steps — then it&rsquo;s fully automatic
+              <Zap className="h-4 w-4 shrink-0 text-emerald-500" aria-hidden="true" />
+              Get started — 3 steps
             </CardTitle>
             <Button
               type="button"
@@ -1519,68 +1534,68 @@ function OnboardingGuide({ transcript, onDismiss }: OnboardingGuideProps) {
               size="sm"
               onClick={onDismiss}
               aria-label="Hide the 3-step guide"
-              className="h-8 w-8 shrink-0 p-0 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300"
+              className="h-8 w-8 shrink-0 p-0"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </Button>
           </div>
-          <CardDescription className="text-xs text-zinc-400">
-            One-time setup. After this, every video is: paste script → one click → finished MP4.
+          <CardDescription className="text-xs">
+            One-time setup — after this, one click per video.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3 pt-2">
           <ol className="space-y-2.5">
-            <li className="flex gap-3 rounded-lg border border-zinc-800/70 bg-zinc-900/50 p-3">
+            <li className="flex gap-3 rounded-lg border bg-background/60 p-3">
               <span
                 aria-hidden="true"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-[11px] font-semibold text-zinc-300"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-semibold"
               >
                 1
               </span>
               <div className="min-w-0 flex-1">
-                <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-zinc-100">
+                <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
                   Paste your script
-                  <StatusLight done={scriptReady} label={scriptReady ? 'Ready' : 'Waiting for script'} />
+                  <StatusLight done={scriptReady} label={scriptReady ? 'Ready' : 'Waiting'} />
                 </p>
-                <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  Any topic, 50+ characters. Tip: press{' '}
-                  <span className="font-medium text-zinc-200">Load sample</span> below to try it right
-                  now.
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  Any topic, 50+ characters.
                 </p>
               </div>
             </li>
 
-            <li className="flex gap-3 rounded-lg border border-zinc-800/70 bg-zinc-900/50 p-3">
+            <li className="flex gap-3 rounded-lg border bg-background/60 p-3">
               <span
                 aria-hidden="true"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-[11px] font-semibold text-zinc-300"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-semibold"
               >
                 2
               </span>
               <div className="min-w-0 flex-1">
-                <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-zinc-100">
-                  Sign in to Google — one time
+                <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                  Connect Google Flow — once
                   <StatusLight done={loginReady} label={loginChip} />
                 </p>
-                <p className="mt-1 text-xs leading-relaxed text-zinc-400">{step2Body}</p>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  {step2Body}
+                </p>
+                <ModeDetails id="onboard-step2-details" label="Details" text={step2Details} />
               </div>
             </li>
 
-            <li className="flex gap-3 rounded-lg border border-zinc-800/70 bg-zinc-900/50 p-3">
+            <li className="flex gap-3 rounded-lg border bg-background/60 p-3">
               <span
                 aria-hidden="true"
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-[11px] font-semibold text-zinc-300"
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-semibold"
               >
                 3
               </span>
               <div className="min-w-0 flex-1">
-                <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-zinc-100">
-                  Walk away — that&rsquo;s it
+                <p className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                  Press Start
                   <StatusLight done label="Automatic" pulse={false} />
                 </p>
-                <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-                  Rewrite, voiceover, Flow images and final video assembly all run by themselves.
-                  Your MP4 appears with a download button at the end.
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  The pipeline runs to a finished MP4.
                 </p>
               </div>
             </li>
@@ -1589,10 +1604,10 @@ function OnboardingGuide({ transcript, onDismiss }: OnboardingGuideProps) {
           {allSet && (
             <div
               role="status"
-              className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300"
+              className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-500"
             >
               <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-              You&rsquo;re all set — press &ldquo;Start Autopilot&rdquo; below. That&rsquo;s your only click.
+              You&rsquo;re set — press Start Autopilot.
             </div>
           )}
         </CardContent>
@@ -1615,8 +1630,8 @@ function StatusLight({
     <span
       className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
         done
-          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-          : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+          : 'border-amber-500/30 bg-amber-500/10 text-amber-500'
       }`}
     >
       {done ? (
@@ -1624,7 +1639,7 @@ function StatusLight({
       ) : (
         <span
           aria-hidden="true"
-          className={`h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400${pulse ? ' animate-pulse' : ''}`}
+          className={`h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500${pulse ? ' animate-pulse' : ''}`}
         />
       )}
       {label}
@@ -1647,44 +1662,35 @@ function SearchReadyCard() {
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.35, delay: 0.05 }}
     >
-      <Card className="border-emerald-500/25 bg-emerald-500/[0.04] text-zinc-100 backdrop-blur-sm">
+      <Card className="border-emerald-500/25 bg-emerald-500/[0.04] backdrop-blur-sm">
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Zap className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
-            Google Search mode — no sign-in needed
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+            <Zap className="h-4 w-4 shrink-0 text-emerald-500" aria-hidden="true" />
+            Real Images — ready
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
               ready now
             </span>
           </CardTitle>
-          <CardDescription className="text-xs text-zinc-400">
-            Real photos, fetched automatically — the fastest path to a finished video.
+          <CardDescription className="text-xs">
+            Real photos, fetched automatically — no setup.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-2.5 pt-2">
           <div
             role="status"
-            className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs leading-relaxed text-emerald-300"
+            className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs font-medium text-emerald-500"
           >
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <p>
-              <span className="font-semibold">Nothing to connect, nothing rate-limited.</span> Keyword
-              pairs are extracted <span className="font-semibold">locally</span> (instant — zero AI
-              calls, so this stage can never wait on AI capacity), then the fetch engine downloads{' '}
-              <span className="font-semibold">real photos that match your script</span> via a
-              Google-first ladder (official Google Images API if you add a key → live Google browser
-              tab → always-available web-photo index). Every photo is verified locally (OCR
-              clean-check · sharpness) and normalized to the{' '}
-              <span className="font-semibold">exact size</span> (1920×1080 Full HD, or 3840×2160 4K
-              if you pick 4K — always 16:9). Video assembly starts by itself when the last photo
-              lands. <span className="font-semibold">Zero Z.ai anywhere in this path.</span>
-            </p>
+            <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+            Nothing to connect — no sign-in, no AI calls.
           </div>
-          <p className="text-[11px] leading-relaxed text-zinc-500">
-            Prefer AI-generated images instead? Switch the Image Source to{' '}
-            <span className="text-zinc-300">AI Images · Google Flow</span> and connect your Google
-            account once (the Google sign-in rate-limit from earlier testing also doesn&rsquo;t apply
-            here — search mode never touches Google login).
+          <ModeDetails
+            id="search-ready-details"
+            label="Details"
+            text="Keywords are extracted locally (instant — zero AI calls), then real matching photos are fetched via a Google-first ladder (official Google Images API if a key is set → live Google browser → web-photo index). Every photo is verified locally (OCR clean-check · sharpness) and normalized to the exact 1920×1080 / 3840×2160 16:9 size. Assembly starts by itself when the last photo lands — zero Z.ai in this path."
+          />
+          <p className="text-xs text-muted-foreground">
+            Prefer AI-generated images? Switch the Image Source above.
           </p>
         </CardContent>
       </Card>
@@ -1734,39 +1740,11 @@ function GoogleG({ className }: { className?: string }) {
  */
 function GoogleSigninMethods() {
   return (
-    <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5">
-      <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-        email sign-in not working? — google&rsquo;s own alternatives
-      </p>
-      <ul className="space-y-1.5">
-        <li className="flex gap-2">
-          <Mail className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden="true" />
-          <span className="text-[11px] leading-relaxed text-zinc-400">
-            <span className="font-semibold text-zinc-300">Email + password:</span> click the page
-            below to focus the field, type your email in the box under the live view, send it, then
-            the password the same way.
-          </span>
-        </li>
-        <li className="flex gap-2">
-          <Smartphone className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden="true" />
-          <span className="text-[11px] leading-relaxed text-zinc-400">
-            <span className="font-semibold text-zinc-300">Phone tap — no password typed here:</span>{' '}
-            after your email, click <span className="font-medium text-zinc-300">&ldquo;Try another way&rdquo;</span>{' '}
-            on the page and approve the prompt on your phone.
-          </span>
-        </li>
-        <li className="flex gap-2">
-          <QrCode className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden="true" />
-          <span className="text-[11px] leading-relaxed text-zinc-400">
-            <span className="font-semibold text-zinc-300">QR code — no email, no password:</span> on
-            the page choose the passkey option / &ldquo;Try another way&rdquo; →{' '}
-            <span className="font-medium text-zinc-300">&ldquo;Sign in with a QR code&rdquo;</span>{' '}
-            → scan the QR shown in the live view with your phone camera → tap Allow. This browser
-            signs straight in.
-          </span>
-        </li>
-      </ul>
-    </div>
+    <ModeDetails
+      id="google-signin-methods"
+      label="Sign-in help — email blocked?"
+      text="Email + password: click the page to focus the field, then type your email in the box under the live view and press Enter; same for the password.\nPhone tap — no password: after your email, click “Try another way” on the page and approve the prompt on your phone.\nQR code — no email, no password: on the page choose the passkey option / “Try another way” → “Sign in with a QR code”, scan the QR shown in the live view with your phone camera, then tap Allow."
+    />
   )
 }
 
@@ -1858,81 +1836,66 @@ function FlowConnectCard() {
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.35, delay: 0.05 }}
     >
-      <Card className="border-zinc-800/60 bg-zinc-900/40 text-zinc-100 backdrop-blur-sm">
+      <Card className="backdrop-blur-sm">
         <CardHeader className="pb-2">
           <CardTitle className="flex items-center gap-2 text-base">
-            <Bot className="h-4 w-4 shrink-0 text-emerald-400" aria-hidden="true" />
+            <Bot className="h-4 w-4 shrink-0 text-emerald-500" aria-hidden="true" />
             Google Flow Connect
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
                 connected
-                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
                   : simOn
-                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-400'
-                    : 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-500'
+                    : 'border-border bg-muted/60 text-muted-foreground'
               }`}
             >
               <span
                 aria-hidden="true"
                 className={`h-1.5 w-1.5 rounded-full ${
-                  connected ? 'bg-emerald-400' : simOn ? 'bg-amber-400' : offline ? 'bg-zinc-500' : 'animate-pulse bg-amber-400'
+                  connected ? 'bg-emerald-500' : simOn ? 'bg-amber-500' : offline ? 'bg-muted-foreground/60' : 'animate-pulse bg-amber-500'
                 }`}
               />
-              {connected ? 'connected' : simOn ? 'test mode' : offline ? 'bridge offline' : needsLogin ? 'sign-in needed' : 'checking…'}
+              {connected ? 'connected' : simOn ? 'test mode' : offline ? 'offline' : needsLogin ? 'sign-in needed' : 'checking…'}
             </span>
           </CardTitle>
-          <CardDescription className="text-xs text-zinc-400">
-            Connect the real Google Flow once — after this, every image in every video is generated
-            inside your own Flow account automatically.
+          <CardDescription className="text-xs">
+            One-time sign-in — every future run is automatic.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3 pt-2">
           {connected ? (
             <div
               role="status"
-              className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs leading-relaxed text-emerald-300"
+              className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-xs font-medium text-emerald-500"
             >
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-              <p>
-                <span className="font-semibold">Google Flow connected.</span> When you press{' '}
-                <span className="font-semibold">Start Full Autopilot</span>, every image will be
-                generated and downloaded from the real Google&nbsp;Flow — no other image source
-                exists in this system. Video assembly starts by itself when the last image lands.
-              </p>
+              <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+              Flow connected — images generate automatically on Start.
             </div>
           ) : simOn ? (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-300">
-              <FlaskConical className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-xs leading-relaxed text-amber-500">
+              <FlaskConical className="h-4 w-4 shrink-0" aria-hidden="true" />
               <p>
-                <span className="font-semibold">Simulation mode is ON.</span> Runs would use
-                clearly-labelled placeholder frames, NOT real Flow images. Turn it off in the
-                run panel&rsquo;s &ldquo;testing tools&rdquo; before starting a real video.
+                <span className="font-semibold">Test mode is on.</span> Runs use placeholder
+                frames — turn it off before a real video.
               </p>
             </div>
           ) : offline ? (
-            <div className="rounded-lg border border-zinc-800 bg-zinc-950/50 px-3 py-2.5 text-xs leading-relaxed text-zinc-400">
+            <div className="rounded-lg border bg-background/60 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
               <p>
-                <span className="font-semibold text-zinc-300">Flow Bridge is offline.</span> The
-                autopilot can still start — it will pause at the image stage with the manual
-                handoff (copy prompts → generate in Flow → upload). Start the bridge on this
-                machine with{' '}
-                <code className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-amber-300">
-                  bun run dev
-                </code>{' '}
-                inside{' '}
-                <code className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-amber-300">
-                  mini-services/flow-bridge
-                </code>
-                .
+                <span className="font-semibold text-foreground">Bridge offline.</span> Runs fall
+                back to the manual handoff — everything else stays automatic.
               </p>
+              <ModeDetails
+                id="flow-offline-details"
+                label="How to start it"
+                text="Run `bun run dev` inside `mini-services/flow-bridge` on this machine. The panel turns into the live second tab once it is up."
+              />
             </div>
           ) : (
             <>
-              <p className="text-xs leading-relaxed text-zinc-400">
-                Press <span className="font-semibold text-zinc-200">Sign in with Google</span> —
-                Google&rsquo;s own sign-in page opens in the bridge browser below. Sign in ONE time
-                (email, phone tap, or QR code — whatever Google allows); the bridge remembers you
-                for every future run.
+              <p className="text-xs text-muted-foreground">
+                Sign in once — email, phone tap, or QR code.
               </p>
               <div className="flex flex-wrap gap-2">
                 <Button
@@ -1953,7 +1916,7 @@ function FlowConnectCard() {
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-9 border-zinc-700 bg-transparent text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                  className="h-9"
                   onClick={() => void control('open-app')}
                   disabled={busy === 'open-app'}
                 >
@@ -1962,19 +1925,18 @@ function FlowConnectCard() {
                 </Button>
               </div>
               {needsLogin && <GoogleSigninMethods />}
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-zinc-600">
-                <span>
-                  The bridge browser is hardened to pass Google&rsquo;s security check, and if
-                  Google&rsquo;s block page ever appears the system resets the browser and reopens
-                  this page automatically — just type your email again. A temporary rate-limit
-                  (rare) lifts by itself in ~15–60 minutes.
-                </span>
+              <ModeDetails
+                id="bridge-block-details"
+                label="If Google blocks the page"
+                text="The bridge browser resets itself and reopens the sign-in page automatically — just type your email again. Or press “reset & retry”. A temporary rate-limit (rare) lifts by itself in ~15–60 minutes."
+              />
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <button
                   type="button"
-                  className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 px-1.5 py-0.5 font-medium text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                  className="inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                   onClick={() => void control('reset-login')}
                   disabled={busy === 'reset-login'}
-                  title="Reset the browser profile and reopen Google's sign-in page (fixes Google's security-block state)"
+                  title="Reset the browser profile and reopen Google's sign-in page"
                 >
                   <RotateCcw className={`h-3 w-3 ${busy === 'reset-login' ? 'animate-spin' : ''}`} aria-hidden="true" />
                   reset &amp; retry
@@ -1986,23 +1948,23 @@ function FlowConnectCard() {
           {/* Live view for the sign-in (collapses away once connected) */}
           {browserRunning && !connected && !simOn && (
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 <span className="flex items-center gap-1">
                   <Monitor className="h-3 w-3" aria-hidden="true" />
                   live view — click to control
                 </span>
                 <button
                   type="button"
-                  className="flex items-center gap-1 normal-case text-zinc-500 hover:text-zinc-300"
+                  className="flex items-center gap-1 normal-case text-muted-foreground transition-colors hover:text-foreground"
                   onClick={() => void control('close-browser')}
-                  title="Stop the background browser to free memory — the login persists and it relaunches when needed"
+                  title="Stop the background browser to free memory — the login persists"
                   aria-label="Stop the background browser to free memory"
                 >
                   <Power className={`h-3 w-3 ${busy === 'close-browser' ? 'animate-pulse' : ''}`} aria-hidden="true" />
                   stop
                 </button>
               </div>
-              <div className="relative overflow-hidden rounded-md border border-zinc-800 bg-zinc-950">
+              <div className="relative overflow-hidden rounded-md border bg-background">
                 <img
                   src={`/api/flow-bridge/frame?v=${frameTs}`}
                   alt="Live view of the bridge browser (Google sign-in page or the real Google Flow)"
@@ -2012,7 +1974,7 @@ function FlowConnectCard() {
                   draggable={false}
                 />
                 {frameBad && (
-                  <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/80 text-[11px] text-zinc-400">
+                  <div className="absolute inset-0 flex items-center justify-center bg-background/80 text-xs text-muted-foreground">
                     live view unavailable — retrying…
                   </div>
                 )}
@@ -2027,8 +1989,8 @@ function FlowConnectCard() {
                       sendTyped()
                     }
                   }}
-                  placeholder="type your email / password here, then press Enter…"
-                  className="h-8 border-zinc-700 bg-zinc-950 text-[11px] placeholder:text-zinc-600"
+                  placeholder="Type here, press Enter…"
+                  className="h-9"
                   aria-label="Text to type into the live page (Google sign-in or Flow)"
                   maxLength={500}
                 />
@@ -2036,23 +1998,23 @@ function FlowConnectCard() {
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-8 border-zinc-700 bg-transparent px-2 text-[10px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                  className="h-9 w-9 px-0"
                   onClick={sendTyped}
                   disabled={!typed.trim() || busy === 'type'}
                   aria-label="Send the typed text to the live page"
                 >
-                  <Send className="h-3 w-3" aria-hidden="true" />
+                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-8 border-zinc-700 bg-transparent px-2 text-[10px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                  className="h-9 w-9 px-0"
                   onClick={() => void control('key', { key: 'Enter' })}
                   title="Press Enter on the live page"
                   aria-label="Press Enter on the live page"
                 >
-                  <Keyboard className="h-3 w-3" aria-hidden="true" />
+                  <Keyboard className="h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
               </div>
             </div>
@@ -2081,16 +2043,16 @@ function ImageBatchPanel({
   const showThumbs = slots.length > 0
   return (
     <div className="mt-2 space-y-2">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <span className="tabular-nums">
           {source === 'search'
-            ? `${completed}/${total} real photos from Google search`
-            : `${completed}/${total} images from Google Flow`}
+            ? `${completed}/${total} real photos fetched`
+            : `${completed}/${total} images generated`}
         </span>
       </div>
       {showThumbs && (
         <div
-          className="grid max-h-96 grid-cols-3 gap-1.5 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-1.5 sm:grid-cols-4 md:grid-cols-6 scroll-smooth [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700"
+          className="scrollbar-thin grid max-h-96 grid-cols-3 gap-1.5 overflow-y-auto rounded-md border bg-background/60 p-1.5 sm:grid-cols-4 md:grid-cols-6"
           role="img"
           aria-label={`Image grid — ${completed} of ${total} complete`}
         >
@@ -2110,10 +2072,10 @@ function FlowThumbCell({ slot, jobId }: { slot: ImageSlotLive; jobId: string }) 
   const [imgBad, setImgBad] = useState(false)
   if (slot.status === 'done') {
     return (
-      <div className="group relative aspect-video overflow-hidden rounded-md border border-zinc-800 bg-zinc-900">
+      <div className="group relative aspect-video overflow-hidden rounded-md border bg-card">
         {imgBad ? (
           <div className="flex h-full w-full items-center justify-center" title="Image file not readable">
-            <ImageIcon className="h-4 w-4 text-zinc-600" aria-hidden="true" />
+            <ImageIcon className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
           </div>
         ) : (
           <img
@@ -2124,7 +2086,7 @@ function FlowThumbCell({ slot, jobId }: { slot: ImageSlotLive; jobId: string }) 
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
           />
         )}
-        <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/60 px-1 py-0.5 text-[10px] font-mono text-zinc-200 backdrop-blur-sm">
+        <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/60 px-1 py-0.5 font-mono text-[10px] text-white backdrop-blur-sm">
           #{slot.index + 1}
         </span>
       </div>
@@ -2133,10 +2095,10 @@ function FlowThumbCell({ slot, jobId }: { slot: ImageSlotLive; jobId: string }) 
   if (slot.status === 'error') {
     return (
       <div
-        className="relative flex aspect-video items-center justify-center overflow-hidden rounded-md border border-red-500/30 bg-red-500/5"
+        className="relative flex aspect-video items-center justify-center overflow-hidden rounded-md border border-destructive/30 bg-destructive/5"
         title={slot.error ?? 'This image could not be processed'}
       >
-        <AlertCircle className="h-4 w-4 text-red-400/70" aria-hidden="true" />
+        <AlertCircle className="h-4 w-4 text-destructive/70" aria-hidden="true" />
       </div>
     )
   }
@@ -2144,10 +2106,10 @@ function FlowThumbCell({ slot, jobId }: { slot: ImageSlotLive; jobId: string }) 
   // Google Flow session, not from a server-side generator).
   return (
     <div
-      className="relative flex aspect-video items-center justify-center overflow-hidden rounded-md border border-dashed border-zinc-800 bg-zinc-900/40"
-      title="Waiting for its Google Flow image"
+      className="relative flex aspect-video items-center justify-center overflow-hidden rounded-md border border-dashed bg-muted/30"
+      title="Waiting for its image"
     >
-      <span className="font-mono text-[10px] text-zinc-600">#{slot.index + 1}</span>
+      <span className="font-mono text-[10px] text-muted-foreground">#{slot.index + 1}</span>
     </div>
   )
 }
@@ -2389,12 +2351,12 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
   }
 
   const statusColor = offline
-    ? 'bg-zinc-500'
+    ? 'bg-muted-foreground/60'
     : simOn
-      ? 'bg-amber-400'
+      ? 'bg-amber-500'
       : needsLogin
-        ? 'bg-amber-400'
-        : 'bg-emerald-400'
+        ? 'bg-amber-500'
+        : 'bg-emerald-500'
   const statusText = offline
     ? 'offline'
     : simOn
@@ -2405,25 +2367,25 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
 
   return (
     <section
-      className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3"
+      className="rounded-lg border bg-card p-3"
       aria-label="Flow Bridge — automatic generation from the real Google Flow"
     >
       {/* ── header ── */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-emerald-300">
+        <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
           <Bot className="h-4 w-4" aria-hidden="true" />
           Flow Bridge — automatic generation
-          <span className="flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-normal text-zinc-300">
+          <span className="flex items-center gap-1.5 rounded-full border bg-background px-2 py-0.5 text-[10px] font-normal text-muted-foreground">
             <span className={`h-1.5 w-1.5 rounded-full ${statusColor}`} aria-hidden="true" />
             {statusText}
           </span>
           {simOn && (
-            <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-400">
-              placeholders, not real Flow
+            <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-500">
+              placeholders — not real Flow
             </span>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-400">
+        <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
           <label
             className="flex cursor-pointer items-center gap-1.5"
             title="Start the engine automatically as soon as the REAL bridge is connected and logged in (never in simulation)"
@@ -2441,50 +2403,41 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
         {/* ── left: engine ── */}
         <div className="min-w-0 space-y-2.5">
           {offline ? (
-            <div className="flex items-start gap-2 rounded-md border border-zinc-800 bg-zinc-950/60 px-3 py-2.5 text-[11px] leading-relaxed text-zinc-400">
-              <Power className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" aria-hidden="true" />
+            <div className="flex items-start gap-2 rounded-md border bg-background/60 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
+              <Power className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <p>
-                <span className="font-semibold text-zinc-300">Flow Bridge is offline.</span> Start
-                it on this machine with{' '}
-                <code className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-amber-300">
+                <span className="font-semibold text-foreground">Bridge offline.</span> Start it
+                on this machine with{' '}
+                <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-amber-500">
                   bun run dev
                 </code>{' '}
                 inside{' '}
-                <code className="rounded bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-amber-300">
+                <code className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-amber-500">
                   mini-services/flow-bridge
                 </code>{' '}
-                — then this panel turns into the live second tab and generation goes hands-off. The
-                manual handoff below works meanwhile.
+                — the manual handoff below works meanwhile.
               </p>
             </div>
           ) : needsLogin ? (
             <div className="space-y-2">
-              <div className="flex items-start gap-2 rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2.5 text-[11px] leading-relaxed text-amber-200/80">
-                <LogIn className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" aria-hidden="true" />
+              <div className="flex items-start gap-2 rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2.5 text-xs leading-relaxed text-amber-500">
+                <LogIn className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <p>
-                  <span className="font-semibold text-amber-300">One-time Google login.</span> Press{' '}
-                  <span className="font-semibold">Sign in with Google</span> next to the live view
-                  (email — or, if that is blocked, Google’s own alternatives: approve on your phone,
-                  or scan the QR code with your phone — no password typed here). The login persists
-                  in the bridge’s profile. If every method is blocked, the bridge must run on your
-                  own machine instead.
+                  <span className="font-semibold">One-time Google login.</span> Press{' '}
+                  <span className="font-semibold">Sign in with Google</span> next to the live
+                  view — email, phone tap, or QR code. The login persists in the bridge&rsquo;s
+                  profile.
                 </p>
               </div>
               <GoogleSigninMethods />
-              <p className="text-[10px] leading-relaxed text-zinc-600">
-                If Google&rsquo;s &ldquo;browser may not be secure&rdquo; page appears, the bridge resets the
-                browser and reopens this page automatically (type your email once more) — or press
-                the &ldquo;reset &amp; retry&rdquo; button below. Temporary rate-limits lift by themselves in
-                ~15–60 minutes.
-              </p>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-7 border-zinc-700 bg-transparent px-2 text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+                className="h-7 px-2 text-[11px]"
                 onClick={() => void control('reset-login')}
                 disabled={busy === 'reset-login'}
-                title="Reset the browser profile and reopen Google's sign-in page (fixes Google's security-block state)"
+                title="Reset the browser profile and reopen Google's sign-in page"
               >
                 <RotateCcw className={`mr-1 h-3 w-3 ${busy === 'reset-login' ? 'animate-spin' : ''}`} aria-hidden="true" />
                 reset &amp; retry
@@ -2499,7 +2452,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-8 border-red-500/40 bg-transparent text-red-300 hover:bg-red-500/10 hover:text-red-200"
+                className="h-8 border-destructive/40 bg-transparent text-destructive hover:bg-destructive/10 hover:text-destructive"
                 onClick={() => void stopAuto()}
                 disabled={busy === 'stop' || auto?.finishing}
               >
@@ -2512,7 +2465,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 size="sm"
                 className={
                   simOn
-                    ? 'h-8 border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                    ? 'h-8 border border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20'
                     : 'h-8 bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
                 }
                 onClick={() => void startAuto(false)}
@@ -2533,19 +2486,19 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 {autoStatus === 'completed'
                   ? 'Generated'
                   : simOn
-                    ? 'Start TEST generation (placeholders)'
+                    ? 'Start TEST generation'
                     : 'Start auto-generation'}
               </Button>
             )}
             {auto?.finishing && (
-              <span className="flex items-center gap-1.5 text-[11px] text-emerald-300">
+              <span className="flex items-center gap-1.5 text-xs text-emerald-500">
                 <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                resuming video assembly…
+                resuming assembly…
               </span>
             )}
             {engineOn && auto?.currentSlot != null && (
-              <span className="text-[11px] text-zinc-400">
-                generating <span className="font-mono text-emerald-400">#{auto.currentSlot + 1}</span>/{totalSlots} ·{' '}
+              <span className="text-xs text-muted-foreground">
+                generating <span className="font-mono text-emerald-500">#{auto.currentSlot + 1}</span>/{totalSlots} ·{' '}
                 {simOn ? 'placeholder' : 'real Flow'}
               </span>
             )}
@@ -2554,7 +2507,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
           {/* progress */}
           {(engineOn || autoStatus === 'completed' || autoStatus === 'partial') && (
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
                 <span>
                   {doneCount}/{totalSlots} images generated
                   {auto?.failedCount ? ` · ${auto.failedCount} failed` : ''}
@@ -2567,7 +2520,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 aria-label="Flow Bridge generation progress"
               />
               {engineOn && auto?.currentPrompt && (
-                <p className="line-clamp-1 font-mono text-[10px] text-zinc-500" title={auto.currentPrompt}>
+                <p className="line-clamp-1 font-mono text-[10px] text-muted-foreground" title={auto.currentPrompt}>
                   {auto.currentPrompt}
                 </p>
               )}
@@ -2576,19 +2529,19 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
 
           {/* terminal states */}
           {autoStatus === 'completed' && (
-            <p className="flex items-center gap-1.5 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300">
+            <p className="flex items-center gap-1.5 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-500">
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
-              All {doneCount} images generated — video assembly resumed automatically.
+              All {doneCount} generated — assembly resumed.
             </p>
           )}
           {autoStatus === 'partial' && (
-            <p className="rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300">
-              {doneCount}/{totalSlots} generated ({auto?.failedCount ?? 0} failed). Press “Assemble
-              video” below, or start the engine again for the rest.
+            <p className="rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-500">
+              {doneCount}/{totalSlots} generated ({auto?.failedCount ?? 0} failed). Assemble below,
+              or generate the rest.
             </p>
           )}
           {(autoStatus === 'error' || (autoStatus === 'stopped' && auto?.lastError)) && auto?.lastError && (
-            <p className="flex items-start gap-1.5 rounded-md border border-red-500/25 bg-red-500/5 px-3 py-2 text-[11px] leading-relaxed text-red-300">
+            <p className="flex items-start gap-1.5 rounded-md border border-destructive/25 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               {auto.lastError}
             </p>
@@ -2599,7 +2552,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
             <div>
               <button
                 type="button"
-                className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 hover:text-zinc-300"
+                className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
                 onClick={() => setShowLogs((v) => !v)}
                 aria-expanded={showLogs}
               >
@@ -2607,10 +2560,10 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 engine log ({auto.logs.length})
               </button>
               {showLogs && (
-                <div className="mt-1 max-h-32 space-y-0.5 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-2 font-mono text-[10px] leading-relaxed text-zinc-500 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700">
+                <div className="scrollbar-thin mt-1 max-h-40 space-y-0.5 overflow-y-auto rounded-md border bg-background/60 p-2 font-mono text-[10px] leading-relaxed text-muted-foreground">
                   {auto.logs.map((l, i) => (
                     <p key={i}>
-                      <span className="text-zinc-600">
+                      <span className="text-muted-foreground/60">
                         {new Date(l.t).toLocaleTimeString([], { hour12: false })}
                       </span>{' '}
                       {l.msg}
@@ -2621,20 +2574,21 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
             </div>
           )}
 
-          <p className="text-[10px] leading-relaxed text-zinc-600">
-            Google Flow has no public API — the bridge drives its real web UI inside a logged-in
-            Chromium, spending your own Flow credits at Flow’s natural pace. Nothing is bypassed.
-          </p>
+          <ModeDetails
+            id="flow-bridge-credits"
+            label="How credits work"
+            text="Google Flow has no public API — the bridge drives its real web UI inside a logged-in Chromium, spending your own Flow credits at Flow’s natural pace. Nothing is bypassed."
+          />
 
           {/* ── Testing (deliberate, clearly separated) ── */}
-          <Collapsible className="rounded-md border border-zinc-800 bg-zinc-950/40">
-            <CollapsibleTrigger className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-wider text-zinc-500 transition-colors hover:text-zinc-300">
+          <Collapsible className="rounded-md border bg-background/60">
+            <CollapsibleTrigger className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[10px] font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground">
               <FlaskConical className="h-3 w-3" aria-hidden="true" />
               testing tools
               <ChevronDown className="ml-auto h-3 w-3 transition-transform [[data-state=open]>&]:rotate-180" aria-hidden="true" />
             </CollapsibleTrigger>
             <CollapsibleContent className="px-3 pb-3">
-              <label className="flex cursor-pointer items-center gap-2 text-[11px] text-zinc-400">
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
                 <Switch
                   checked={simOn}
                   disabled={offline || busy === 'mode'}
@@ -2643,10 +2597,9 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 />
                 simulation mode
               </label>
-              <p className="mt-1.5 text-[10px] leading-relaxed text-zinc-600">
-                Replaces real generation with clearly-labelled placeholder frames so the whole
-                pipeline can be tested without Google. Never auto-starts — press “Start TEST
-                generation” above deliberately. Turn it OFF before real runs.
+              <p className="mt-1.5 text-[10px] leading-relaxed text-muted-foreground">
+                Placeholder frames instead of real generation — for pipeline testing without
+                Google. Never auto-starts. Turn it OFF before real runs.
               </p>
             </CollapsibleContent>
           </Collapsible>
@@ -2654,7 +2607,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
 
         {/* ── right: live view of the REAL Google Flow tab ── */}
         <div className="min-w-0 space-y-2">
-          <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+          <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             <span className="flex items-center gap-1">
               <Monitor className="h-3 w-3" aria-hidden="true" />
               live Flow tab
@@ -2663,7 +2616,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
               <span className="flex items-center gap-2">
                 <button
                   type="button"
-                  className="flex items-center gap-1 normal-case text-zinc-500 hover:text-zinc-300"
+                  className="flex items-center gap-1 normal-case text-muted-foreground transition-colors hover:text-foreground"
                   onClick={() => void control('reload')}
                   title="Reload the Flow page"
                 >
@@ -2672,9 +2625,9 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 </button>
                 <button
                   type="button"
-                  className="flex items-center gap-1 normal-case text-zinc-500 hover:text-zinc-300"
+                  className="flex items-center gap-1 normal-case text-muted-foreground transition-colors hover:text-foreground"
                   onClick={() => void control('close-browser')}
-                  title="Stop the background browser to free memory — the login persists and it relaunches when needed"
+                  title="Stop the background browser — the login persists"
                   aria-label="Stop the background browser to free memory"
                 >
                   <Power className={`h-3 w-3 ${busy === 'close-browser' ? 'animate-pulse' : ''}`} aria-hidden="true" />
@@ -2683,7 +2636,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
               </span>
             )}
           </div>
-          <div className="relative overflow-hidden rounded-md border border-zinc-800 bg-zinc-950">
+          <div className="relative overflow-hidden rounded-md border bg-background">
             {browserRunning ? (
               <>
                 <img
@@ -2695,20 +2648,20 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                   draggable={false}
                 />
                 {frameBad && (
-                  <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/80 text-[11px] text-zinc-400">
+                  <div className="absolute inset-0 flex items-center justify-center bg-background/80 text-xs text-muted-foreground">
                     live view unavailable — retrying…
                   </div>
                 )}
-                <span className="pointer-events-none absolute left-1.5 top-1.5 flex items-center gap-1 rounded-full bg-zinc-950/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-emerald-400">
-                  <span className="h-1 w-1 animate-pulse rounded-full bg-emerald-400" aria-hidden="true" />
+                <span className="pointer-events-none absolute left-1.5 top-1.5 flex items-center gap-1 rounded-full bg-background/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-emerald-500">
+                  <span className="h-1 w-1 animate-pulse rounded-full bg-emerald-500" aria-hidden="true" />
                   live · click to control
                 </span>
               </>
             ) : (
               <div className="flex aspect-[16/10] w-full flex-col items-center justify-center gap-1 px-4 text-center">
-                <Monitor className="h-5 w-5 text-zinc-700" aria-hidden="true" />
-                <p className="text-[11px] text-zinc-500">the second tab appears here</p>
-                <p className="text-[10px] text-zinc-600">stopped for memory — click “Open Google Flow” to relaunch it</p>
+                <Monitor className="h-5 w-5 text-muted-foreground/60" aria-hidden="true" />
+                <p className="text-xs text-muted-foreground">Live tab appears here.</p>
+                <p className="text-[10px] text-muted-foreground/70">Stopped — press “Open Google Flow” to relaunch.</p>
               </div>
             )}
           </div>
@@ -2720,7 +2673,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 <Button
                   type="button"
                   size="sm"
-                  className="h-7 bg-white px-2 text-[10px] text-zinc-900 hover:bg-zinc-200"
+                  className="h-8 bg-white px-2 text-[11px] text-zinc-900 hover:bg-zinc-200"
                   onClick={() => void control('google-signin')}
                   disabled={busy === 'google-signin'}
                 >
@@ -2735,7 +2688,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 border-zinc-700 bg-transparent px-2 text-[10px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                  className="h-8 px-2 text-[11px]"
                   onClick={() => void control('login')}
                   disabled={busy === 'login'}
                 >
@@ -2746,7 +2699,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 border-zinc-700 bg-transparent px-2 text-[10px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                  className="h-8 px-2 text-[11px]"
                   onClick={() => void control('open-app')}
                   disabled={busy === 'open-app'}
                 >
@@ -2764,8 +2717,8 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                       sendTyped()
                     }
                   }}
-                  placeholder="type email / text into the live page…"
-                  className="h-7 border-zinc-700 bg-zinc-950 text-[11px] placeholder:text-zinc-600"
+                  placeholder="Type here, press Enter…"
+                  className="h-8 text-xs"
                   aria-label="Text to type into the live page (Google sign-in or Flow)"
                   maxLength={500}
                 />
@@ -2773,7 +2726,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 border-zinc-700 bg-transparent px-2 text-[10px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                  className="h-8 w-8 px-0"
                   onClick={sendTyped}
                   disabled={!typed.trim() || busy === 'type'}
                   aria-label="Send the typed text to the live page"
@@ -2784,7 +2737,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  className="h-7 border-zinc-700 bg-transparent px-2 text-[10px] text-zinc-300 hover:bg-zinc-800 hover:text-white"
+                  className="h-8 w-8 px-0"
                   onClick={() => void control('key', { key: 'Enter' })}
                   title="Press Enter on the live page"
                   aria-label="Press Enter on the live page"
@@ -2855,7 +2808,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
       if (!res.ok || !json.ok) throw new Error(json.error || 'Could not start the fetch engine.')
       toast({
         title: 'Google Images engine running',
-        description: 'Real photos fill the slots below by themselves — assembly resumes when done.'
+        description: 'Real photos fill the slots by themselves.'
       })
     } catch (err) {
       toast({
@@ -2881,7 +2834,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
       if (!res.ok || !json.ok) throw new Error(json.error || 'Could not stop the engine.')
       toast({
         title: 'Engine stopping',
-        description: 'It finishes the searches in flight, then halts. Manual upload stays available.'
+        description: 'Searches in flight finish first. Manual upload stays available.'
       })
     } catch (err) {
       toast({
@@ -2896,24 +2849,24 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
 
   return (
     <section
-      className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3"
+      className="rounded-lg border bg-card p-3"
       aria-label="Google Images — automatic real-photo fetch"
     >
       {/* ── header ── */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-emerald-300">
+        <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
           <Zap className="h-4 w-4" aria-hidden="true" />
           Google Images — real photos, no sign-in
-          <span className="flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[10px] font-normal text-zinc-300">
+          <span className="flex items-center gap-1.5 rounded-full border bg-background px-2 py-0.5 text-[10px] font-normal text-muted-foreground">
             <span
-              className={`h-1.5 w-1.5 rounded-full ${engineOn ? 'animate-pulse bg-emerald-400' : autoStatus === 'completed' ? 'bg-emerald-400' : 'bg-zinc-500'}`}
+              className={`h-1.5 w-1.5 rounded-full ${engineOn ? 'animate-pulse bg-emerald-500' : autoStatus === 'completed' ? 'bg-emerald-500' : 'bg-muted-foreground/60'}`}
               aria-hidden="true"
             />
-            {engineOn ? 'fetching' : autoStatus === 'completed' ? 'all fetched' : 'engine idle'}
+            {engineOn ? 'fetching' : autoStatus === 'completed' ? 'all fetched' : 'idle'}
           </span>
         </div>
-        <span className="text-[10px] font-medium tabular-nums text-zinc-500">
-          exact {size} · 16:9 · locally verified: OCR-clean · sharp · real photos only
+        <span className="text-[10px] font-medium tabular-nums text-muted-foreground">
+          exact {size} · 16:9 · verified locally
         </span>
       </div>
 
@@ -2924,7 +2877,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
             type="button"
             size="sm"
             variant="outline"
-            className="h-8 border-red-500/40 bg-transparent text-red-300 hover:bg-red-500/10 hover:text-red-200"
+            className="h-8 border-destructive/40 bg-transparent text-destructive hover:bg-destructive/10 hover:text-destructive"
             onClick={() => void stopEngine()}
             disabled={busy || auto?.finishing}
           >
@@ -2938,26 +2891,26 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
             className="h-8 bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
             onClick={() => void startEngine()}
             disabled={busy || autoStatus === 'completed'}
-            title="Search every pending keyword through the Google-first ladder (official Google Images API if a key is set → live Google browser → web-photo index), download the best real photo, verify it locally (OCR clean-check / sharpness / exact dimensions) and resume assembly automatically. No Z.ai, no AI quota — this engine can never get stuck waiting for AI capacity."
+            title="Search every pending keyword through the Google-first ladder, download the best real photo, verify it locally and resume assembly automatically — no Z.ai, no AI quota."
           >
             {busy ? (
               <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
             ) : (
               <Zap className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {autoStatus === 'completed' ? 'Fetched' : 'Fetch real photos now'}
+            {autoStatus === 'completed' ? 'Fetched' : 'Fetch real photos'}
           </Button>
         )}
         {auto?.finishing && (
-          <span className="flex items-center gap-1.5 text-[11px] text-emerald-300">
+          <span className="flex items-center gap-1.5 text-xs text-emerald-500">
             <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-            resuming video assembly…
+            resuming assembly…
           </span>
         )}
         {engineOn && auto?.currentKeyword && (
-          <span className="text-[11px] text-zinc-400">
+          <span className="text-xs text-muted-foreground">
             searching{' '}
-            <span className="font-mono text-emerald-400">“{auto.currentKeyword}”</span>
+            <span className="font-mono text-emerald-500">“{auto.currentKeyword}”</span>
           </span>
         )}
       </div>
@@ -2965,9 +2918,9 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
       {/* progress */}
       {(engineOn || autoStatus === 'completed' || autoStatus === 'partial') && (
         <div className="mt-2.5 space-y-1.5">
-          <div className="flex items-center justify-between text-[11px] text-zinc-400">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span>
-              {doneCount}/{totalSlots} real photos fetched
+              {doneCount}/{totalSlots} photos fetched
               {auto?.failedCount ? ` · ${auto.failedCount} failed` : ''}
             </span>
             <span className="tabular-nums">{engineProgress}%</span>
@@ -2982,19 +2935,19 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
 
       {/* terminal states */}
       {autoStatus === 'completed' && (
-        <p className="mt-2 flex items-center gap-1.5 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-300">
+        <p className="mt-2 flex items-center gap-1.5 rounded-md border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-500">
           <Check className="h-3.5 w-3.5" aria-hidden="true" />
-          All {doneCount} real photos fetched — video assembly resumed automatically.
+          All {doneCount} fetched — assembly resumed.
         </p>
       )}
       {autoStatus === 'partial' && (
-        <p className="mt-2 rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300">
-          {doneCount}/{totalSlots} fetched ({auto?.failedCount ?? 0} failed). Press “Assemble video”
-          below, or fetch the rest again.
+        <p className="mt-2 rounded-md border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-500">
+          {doneCount}/{totalSlots} fetched ({auto?.failedCount ?? 0} failed). Assemble below, or fetch
+          the rest again.
         </p>
       )}
       {(autoStatus === 'error' || (autoStatus === 'stopped' && auto?.lastError)) && auto?.lastError && (
-        <p className="mt-2 flex items-start gap-1.5 rounded-md border border-red-500/25 bg-red-500/5 px-3 py-2 text-[11px] leading-relaxed text-red-300">
+        <p className="mt-2 flex items-start gap-1.5 rounded-md border border-destructive/25 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-destructive">
           <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           {auto.lastError}
         </p>
@@ -3005,7 +2958,7 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
         <div className="mt-2">
           <button
             type="button"
-            className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 hover:text-zinc-300"
+            className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground transition-colors hover:text-foreground"
             onClick={() => setShowLogs((v) => !v)}
             aria-expanded={showLogs}
           >
@@ -3013,10 +2966,10 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
             engine log ({auto.logs.length})
           </button>
           {showLogs && (
-            <div className="mt-1 max-h-32 space-y-0.5 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-2 font-mono text-[10px] leading-relaxed text-zinc-500 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700">
+            <div className="scrollbar-thin mt-1 max-h-40 space-y-0.5 overflow-y-auto rounded-md border bg-background/60 p-2 font-mono text-[10px] leading-relaxed text-muted-foreground">
               {auto.logs.map((l, i) => (
                 <p key={i}>
-                  <span className="text-zinc-600">
+                  <span className="text-muted-foreground/60">
                     {new Date(l.t).toLocaleTimeString([], { hour12: false })}
                   </span>{' '}
                   {l.msg}
@@ -3027,11 +2980,11 @@ function GoogleImagesPanel({ snap }: { snap: AutopilotSnapshot }) {
         </div>
       )}
 
-      <p className="mt-2 text-[10px] leading-relaxed text-zinc-600">
-        The agent searches Google with one short keyword per narration chunk, picks the best
-        landscape high-resolution real photo, and downloads + normalizes it to exactly {size} —
-        no prompts, no generation, no Google login.
-      </p>
+      <ModeDetails
+        id="google-images-engine-details"
+        label="How it picks photos"
+        text={`One short keyword per narration chunk — the agent searches Google, picks the best landscape high-resolution real photo, and normalizes it to exactly ${size}. No prompts, no generation, no Google login.`}
+      />
     </section>
   )
 }
@@ -3216,25 +3169,21 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
 
   return (
     <div
-      className={`mt-3 space-y-3 rounded-lg border p-3 ${
-        isSearch ? 'border-emerald-500/25 bg-emerald-500/5' : 'border-amber-500/25 bg-amber-500/5'
-      }`}
+      className="mt-3 space-y-3 rounded-lg border bg-card p-3"
     >
       {/* Header + stats + primary actions */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div
-          className={`flex items-center gap-2 text-sm font-medium ${
-            isSearch ? 'text-emerald-300' : 'text-amber-300'
-          }`}
+          className="flex items-center gap-2 text-sm font-medium"
         >
           <ImageIcon className="h-4 w-4" aria-hidden="true" />
           {isSearch
-            ? `Google Images — ${completed}/${total} real photos fetched`
+            ? `Google Images — ${completed}/${total} photos fetched`
             : `Google Flow handoff — ${completed}/${total} images received`}
         </div>
         <div className="flex flex-wrap gap-1.5">
           {!isSearch && (
-            <Button asChild size="sm" className="h-8 bg-amber-500 text-zinc-950 hover:bg-amber-400">
+            <Button asChild size="sm" className="h-8 bg-primary text-primary-foreground hover:bg-primary/90">
               <a href={FLOW_URL} target="_blank" rel="noopener noreferrer">
                 <ExternalLink className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
                 Open Google Flow
@@ -3245,12 +3194,12 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
             type="button"
             size="sm"
             variant="outline"
-            className="h-8 border-zinc-700 bg-transparent text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            className="h-8"
             onClick={copyAllPrompts}
             disabled={prompts.length === 0}
           >
             {copiedAll ? (
-              <Check className="mr-1.5 h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+              <Check className="mr-1.5 h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
             ) : (
               <ClipboardCopy className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
             )}
@@ -3260,7 +3209,7 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
             type="button"
             size="sm"
             variant="outline"
-            className="h-8 border-zinc-700 bg-transparent text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            className="h-8"
             onClick={downloadPrompts}
             disabled={prompts.length === 0}
           >
@@ -3274,34 +3223,32 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
       {isSearch ? <GoogleImagesPanel snap={snap} /> : <FlowBridgePanel snap={snap} />}
 
       {/* Manual fallback — always available */}
-      <p className="pt-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+      <p className="pt-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
         {isSearch
           ? 'Manual fallback — upload your own photos'
-          : 'Manual handoff — fallback if the bridge is offline'}
+          : 'Manual handoff — if the bridge is offline'}
       </p>
 
       {/* 3-step instructions (flow) / one-liner (search) */}
       {isSearch ? (
-        <div className="rounded-md border border-zinc-800 bg-zinc-950/60 px-2.5 py-2 text-[11px] leading-relaxed text-zinc-400">
-          The engine above fills every slot by itself — nothing to do. If you prefer specific
-          photos, search the keywords below on Google yourself and drop the files into the box:
-          they&rsquo;ll be normalized to the exact target size ({sizeLabel}) automatically. You can
-          also assemble with fewer photos — pacing adapts.
+        <div className="rounded-md border bg-background/60 px-2.5 py-2 text-xs leading-relaxed text-muted-foreground">
+          The engine above fills every slot by itself. Prefer specific photos? Search the
+          keywords below and drop the files into the box — they are normalized to {sizeLabel}
+          automatically. You can also assemble with fewer photos — pacing adapts.
         </div>
       ) : (
-      <ol className="grid gap-1.5 text-[11px] leading-relaxed text-zinc-400 sm:grid-cols-3">
-        <li className="rounded-md border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
-          <span className="font-semibold text-amber-400/90">1. Copy</span> — copy a prompt
-          (or all of them) below. Each one is anchored to its exact narration chunk.
+      <ol className="grid gap-1.5 text-xs leading-relaxed text-muted-foreground sm:grid-cols-3">
+        <li className="rounded-md border bg-background/60 px-2.5 py-2">
+          <span className="font-semibold text-foreground">1. Copy</span> — copy a prompt (or
+          all of them) below.
         </li>
-        <li className="rounded-md border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
-          <span className="font-semibold text-amber-400/90">2. Generate</span> — paste it
-          into Google Flow and generate the image with your Flow account (16:9). Download
-          the result.
+        <li className="rounded-md border bg-background/60 px-2.5 py-2">
+          <span className="font-semibold text-foreground">2. Generate</span> — paste it into
+          Google Flow (16:9) and download.
         </li>
-        <li className="rounded-md border border-zinc-800 bg-zinc-950/60 px-2.5 py-2">
-          <span className="font-semibold text-amber-400/90">3. Upload</span> — drag &amp; drop
-          the exported images into the box below. Press "Assemble video" when ready.
+        <li className="rounded-md border bg-background/60 px-2.5 py-2">
+          <span className="font-semibold text-foreground">3. Upload</span> — drop the images
+          into the box below.
         </li>
       </ol>
       )}
@@ -3310,13 +3257,11 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
       {prompts.length > 0 && (
         <div>
           <p
-            className={`mb-1.5 text-[10px] font-semibold uppercase tracking-wider ${
-              isSearch ? 'text-emerald-500/80' : 'text-amber-500/80'
-            }`}
+            className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
           >
-            {prompts.length} {isSearch ? 'search keywords' : 'prompts'} (slot # = order)
+            {prompts.length} {isSearch ? 'search keywords' : 'prompts'} · slot # = order
           </p>
-          <div className="max-h-64 space-y-1 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-1.5 scroll-smooth [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700">
+          <div className="scrollbar-thin max-h-64 space-y-1 overflow-y-auto rounded-md border bg-background/60 p-1.5">
             {prompts.map((p, i) => {
               const done = slots[i]?.status === 'done'
               const copied = copiedIdx === i
@@ -3327,12 +3272,12 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
                   className={`group flex items-start gap-2 rounded-md border px-2 py-1.5 ${
                     done
                       ? 'border-emerald-500/25 bg-emerald-500/5'
-                      : 'border-zinc-800/70 bg-zinc-900/40'
+                      : 'border-border bg-card/60'
                   }`}
                 >
                   <span
                     className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
-                      done ? 'bg-emerald-500/15 text-emerald-400' : 'bg-zinc-800 text-zinc-400'
+                      done ? 'bg-emerald-500/15 text-emerald-500' : 'bg-muted text-muted-foreground'
                     }`}
                     title={done ? 'Image received' : 'Waiting for its image'}
                   >
@@ -3340,7 +3285,7 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
                   </span>
                   <button
                     type="button"
-                    className="min-w-0 flex-1 text-left text-[11px] leading-relaxed text-zinc-300"
+                    className="min-w-0 flex-1 text-left text-xs leading-relaxed text-foreground/90"
                     onClick={() => setExpandedIdx(expanded ? null : i)}
                     aria-expanded={expanded}
                     title={slots[i]?.chunkText ?? undefined}
@@ -3348,17 +3293,17 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
                     <span className={expanded ? '' : 'line-clamp-2'}>{p}</span>
                   </button>
                   <div className="flex shrink-0 items-center gap-1">
-                    {done && <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />}
+                    {done && <Check className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />}
                     <Button
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-6 px-1.5 text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                      className="h-6 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
                       onClick={() => copyPrompt(p, i)}
                       aria-label={`Copy prompt ${i + 1}`}
                     >
                       {copied ? (
-                        <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                        <Check className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
                       ) : (
                         <ClipboardCopy className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
@@ -3399,36 +3344,36 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
           }
           void uploadFiles(files)
         }}
-        className={`flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-lg border-2 border-dashed px-4 py-6 text-center transition-colors ${
+        className={`flex min-h-24 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-lg border-2 border-dashed px-4 py-6 text-center transition-colors ${
           dragging
-            ? 'border-amber-400 bg-amber-500/10'
-            : 'border-zinc-700 bg-zinc-950/50 hover:border-amber-500/50 hover:bg-amber-500/5'
+            ? 'border-amber-500 bg-amber-500/10'
+            : 'border-input bg-background/60 hover:border-amber-500/50 hover:bg-amber-500/5'
         } ${uploading ? 'pointer-events-none opacity-60' : ''}`}
       >
         {uploading ? (
           <>
-            <Loader2 className="h-5 w-5 animate-spin text-amber-400" aria-hidden="true" />
-            <p className="text-xs font-medium text-amber-300">
-              {isSearch ? 'Receiving your photos…' : 'Receiving your Flow images…'}
+            <Loader2 className="h-5 w-5 animate-spin text-amber-500" aria-hidden="true" />
+            <p className="text-xs font-medium">
+              {isSearch ? 'Receiving your photos…' : 'Receiving your images…'}
             </p>
-            <p className="text-[11px] text-zinc-500">
+            <p className="text-xs text-muted-foreground">
               {isSearch
-                ? `Each photo is normalized to exactly ${sizeLabel} before it lands in its slot.`
-                : 'Each image is normalized to JPEG before it lands in its slot.'}
+                ? `Each photo is normalized to ${sizeLabel} first.`
+                : 'Each image is normalized to JPEG first.'}
             </p>
           </>
         ) : (
           <>
-            <Upload className="h-5 w-5 text-amber-400" aria-hidden="true" />
-            <p className="text-xs font-medium text-zinc-300">
+            <Upload className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+            <p className="text-xs font-medium">
               {isSearch
-                ? 'Drop your own photos here — or click to browse (optional)'
-                : 'Drop your Google Flow images here — or click to browse'}
+                ? 'Drop your own photos — or click to browse (optional)'
+                : 'Drop your Flow images — or click to browse'}
             </p>
-            <p className="text-[11px] text-zinc-500">
+            <p className="text-xs text-muted-foreground">
               {emptyCount > 0
-                ? `${emptyCount} slot${emptyCount === 1 ? '' : 's'} still empty · files fill slots in filename order`
-                : 'All slots are filled — assemble when ready'}
+                ? `${emptyCount} slot${emptyCount === 1 ? '' : 's'} empty · filename order fills slots`
+                : 'All slots filled — assemble when ready'}
             </p>
           </>
         )}
@@ -3447,7 +3392,7 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
       </div>
 
       {error && (
-        <p className="text-[11px] leading-relaxed text-red-400" role="alert">
+        <p className="text-xs leading-relaxed text-destructive" role="alert">
           {error}
         </p>
       )}
@@ -3456,13 +3401,11 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
       {slots.length > 0 && (
         <div>
           <p
-            className={`mb-1.5 text-[10px] font-semibold uppercase tracking-wider ${
-              isSearch ? 'text-emerald-500/80' : 'text-amber-500/80'
-            }`}
+            className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground"
           >
-            {isSearch ? 'Fetched real photos (hover to remove)' : 'Received images (hover to remove)'}
+            {isSearch ? 'Fetched photos (hover to remove)' : 'Received images (hover to remove)'}
           </p>
-          <div className="grid max-h-72 grid-cols-3 gap-1.5 overflow-y-auto rounded-md border border-zinc-800 bg-zinc-950/70 p-1.5 sm:grid-cols-4 md:grid-cols-6 scroll-smooth [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-zinc-700">
+          <div className="scrollbar-thin grid max-h-72 grid-cols-3 gap-1.5 overflow-y-auto rounded-md border bg-background/60 p-1.5 sm:grid-cols-4 md:grid-cols-6">
             {slots.map((slot) => (
               <div key={slot.index} className="group relative">
                 <FlowThumbCell slot={slot} jobId={jobId ?? ''} />
@@ -3471,7 +3414,7 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
                     type="button"
                     aria-label={`Remove image ${slot.index + 1}`}
                     onClick={() => removeSlot(slot.index)}
-                    className="absolute right-1 top-1 hidden h-5 w-5 items-center justify-center rounded bg-red-500/80 text-white shadow group-hover:flex"
+                    className="absolute right-1 top-1 hidden h-5 w-5 items-center justify-center rounded bg-destructive text-white shadow group-hover:flex"
                   >
                     <X className="h-3 w-3" aria-hidden="true" />
                   </button>
@@ -3483,20 +3426,20 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
       )}
 
       {/* Assemble */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/70 pt-2.5">
-        <p className="text-[11px] leading-relaxed text-zinc-500">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2.5">
+        <p className="text-xs text-muted-foreground">
           {completed < total
             ? isSearch
-              ? `You can assemble with fewer photos — pacing adapts (${completed}/${total} fetched).`
-              : `You can assemble with fewer images — pacing adapts (${completed}/${total} received).`
-            : 'All images received — assemble when ready.'}
+              ? `Fewer photos is fine — pacing adapts (${completed}/${total}).`
+              : `Fewer images is fine — pacing adapts (${completed}/${total}).`
+            : 'All images received — ready to assemble.'}
         </p>
         <Button
           type="button"
           size="sm"
           onClick={assemble}
           disabled={completed < 1 || uploading || finishing}
-          className="h-9 bg-amber-500 text-zinc-950 hover:bg-amber-400"
+          className="h-9 bg-primary text-primary-foreground hover:bg-primary/90"
         >
           {finishing ? (
             <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -3504,7 +3447,7 @@ function FlowHandoffPanel({ snap }: { snap: AutopilotSnapshot }) {
             <Clapperboard className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
           )}
           {finishing
-            ? 'Starting assembly…'
+            ? 'Starting…'
             : `Assemble video · ${completed} image${completed === 1 ? '' : 's'}`}
         </Button>
       </div>
@@ -3528,22 +3471,22 @@ function CompletionPanel({
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.4 }}
-      className="space-y-4 rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-4"
+      className="space-y-4 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.04] p-4"
       aria-live="polite"
     >
       <div className="flex items-center gap-2">
         <span className="flex h-8 w-8 items-center justify-center rounded-full bg-emerald-500/15">
-          <Check className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+          <Check className="h-4 w-4 text-emerald-500" aria-hidden="true" />
         </span>
         <div>
-          <h4 className="text-sm font-semibold text-emerald-300">Your video is ready</h4>
-          <p className="text-xs text-emerald-200/60">
-            Fully generated and edited by the agent — no manual steps were needed.
+          <h4 className="text-sm font-semibold">Your video is ready</h4>
+          <p className="text-xs text-muted-foreground">
+            Generated and edited automatically.
           </p>
         </div>
       </div>
 
-      <div className="overflow-hidden rounded-lg border border-zinc-800 bg-black">
+      <div className="overflow-hidden rounded-lg border bg-black">
         <video
           controls
           preload="metadata"
@@ -3553,34 +3496,33 @@ function CompletionPanel({
         />
       </div>
 
-      <div className="flex flex-wrap gap-2">
-        <Button asChild className="bg-emerald-500 text-zinc-950 hover:bg-emerald-400">
-          <a href={video.downloadUrl} download={`autotube-${video.jobId.slice(0, 8)}.mp4`}>
-            <Download className="mr-2 h-4 w-4" aria-hidden="true" />
-            Download MP4
-          </a>
-        </Button>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={onNewVideo}
-          className="border-zinc-700 bg-transparent text-zinc-300 hover:bg-zinc-800 hover:text-white"
-        >
-          <RotateCcw className="mr-2 h-4 w-4" aria-hidden="true" />
-          Make another video
-        </Button>
-      </div>
+      {/* Download options: Original (full quality) + Compressed (smaller) */}
+      <VideoDownloadButtons
+        jobId={video.jobId}
+        originalDownloadUrl={video.downloadUrl}
+        originalSizeBytes={video.fileSize}
+      />
+
+      <Button
+        type="button"
+        variant="outline"
+        onClick={onNewVideo}
+        className="h-11 w-full"
+      >
+        <RotateCcw className="mr-2 h-4 w-4" aria-hidden="true" />
+        Make another video
+      </Button>
 
       <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
         {[
           ['Duration', formatDuration(video.videoDuration ?? a.voiceover?.durationSeconds ?? 0)],
           ['Resolution', video.videoWidth ? `${video.videoWidth}×${video.videoHeight}` : (snap.settings.resolution ?? '—')],
-          ['File size', formatBytes(video.fileSize)],
+          ['File size', formatMb(video.fileSize) || formatBytes(video.fileSize)],
           ['Images used', String(a.imageCount ?? 0)]
         ].map(([label, value]) => (
-          <div key={label} className="rounded-md border border-zinc-800/70 bg-zinc-950/60 px-3 py-2">
-            <p className="text-[10px] uppercase tracking-wider text-zinc-600">{label}</p>
-            <p className="mt-0.5 font-medium tabular-nums text-zinc-300">{value}</p>
+          <div key={label} className="rounded-md border bg-background/60 px-3 py-2">
+            <p className="text-[10px] uppercase tracking-wider text-muted-foreground">{label}</p>
+            <p className="mt-0.5 font-medium tabular-nums">{value}</p>
           </div>
         ))}
       </div>
@@ -3591,7 +3533,7 @@ function CompletionPanel({
             <Badge
               key={f}
               variant="outline"
-              className="border-emerald-500/25 bg-emerald-500/10 text-[10px] text-emerald-300"
+              className="border-emerald-500/25 bg-emerald-500/10 text-[10px] text-emerald-500"
             >
               {f}
             </Badge>
@@ -3600,24 +3542,15 @@ function CompletionPanel({
       )}
 
       {video.titleCardText && (
-        <p className="text-xs text-zinc-500">
-          <span className="text-zinc-400">Title card:</span> “{video.titleCardText}”
+        <p className="text-xs text-muted-foreground">
+          <span>Title:</span> “{video.titleCardText}”
           {video.outroCtaText ? (
             <>
-              {'  '}· <span className="text-zinc-400">Outro CTA:</span> “{video.outroCtaText}”
+              {'  '}· <span>Outro:</span> “{video.outroCtaText}”
             </>
           ) : null}
         </p>
       )}
     </motion.div>
   )
-}
-
-// Local copy of stage labels (keeps this file self-contained for rendering).
-const STAGE_LABELS_LOCAL: Record<string, string> = {
-  rewrite: 'Rewriting script',
-  voiceover: 'Generating voiceover',
-  prompts: 'Flow Studio · writing image prompts',
-  images: 'Google Flow · image handoff',
-  video: 'Assembling final video'
 }

@@ -383,10 +383,15 @@ export function buildKaraokeAss(
     }
   }
 
-  for (const phrase of phrases) {
-    // Clamp the phrase window to the clip duration (last phrase can hold
-    // slightly into the tail; never past the clip end).
-    const phraseEnd = Math.min(phrase.end, clipDurationSeconds)
+  for (let pi = 0; pi < phrases.length; pi++) {
+    const phrase = phrases[pi]
+    // CAPTION CONTINUITY: hold the phrase on screen through pauses — from its
+    // own end (last word + hold) up to the NEXT phrase's first word, or the
+    // clip end for the final phrase. Before this the caption blinked out at
+    // every inter-phrase pause (dead-air gaps the user reported as "captions
+    // missing in some places"); now the narration timeline stays covered.
+    const nextPhraseStart = pi + 1 < phrases.length ? phrases[pi + 1].start : Infinity
+    const phraseEnd = Math.min(Math.max(phrase.end, nextPhraseStart), clipDurationSeconds)
     if (phraseEnd - phrase.start <= 0.04) continue
     for (let k = 0; k < phrase.words.length; k++) {
       const w = phrase.words[k]
@@ -547,8 +552,19 @@ export interface VideoJob {
 
 // ─── In-memory job store (TTL 2 hours) ────────────────────────────────────────
 
-const jobs = new Map<string, VideoJob>()
-const abortControllers = new Map<string, ChildProcess>()
+// Job registry + per-job ffmpeg handles, cached on globalThis so dev HMR can
+// never fork the store across route bundles (video route, compress route and
+// download route must all see the SAME jobs — an in-flight edit to this file
+// used to re-instantiate the module for some routes only, and the compress
+// route would then report "job not found" for a job created seconds earlier).
+const gVideoStore = globalThis as unknown as {
+  __videoJobs?: Map<string, VideoJob>
+  __videoAbortControllers?: Map<string, ChildProcess>
+}
+const jobs = gVideoStore.__videoJobs ?? (gVideoStore.__videoJobs = new Map<string, VideoJob>())
+const abortControllers =
+  gVideoStore.__videoAbortControllers ??
+  (gVideoStore.__videoAbortControllers = new Map<string, ChildProcess>())
 
 function cleanupExpiredJobs(): void {
   const now = Date.now()
@@ -2512,14 +2528,25 @@ function buildFastGlobalAss(opts: FastAssOptions): string {
 
       if (words.length === 0) {
         // No word timings for this chunk → plain whole-segment caption inside
-        // the chunk's window (legacy drawtext-equivalent fallback).
-        const start = clampEnd((opts.audioDelaySec * 1000 + chunk.startMs) / 1000)
-        const end = clampEnd((opts.audioDelaySec * 1000 + chunk.endMs) / 1000)
+        // the chunk's window (legacy drawtext-equivalent fallback). LAST
+        // RESORT only (Task 20-b: the video route now synthesizes word timings
+        // upstream, so this is rare) — but SAFE: the text is wrapped to ≤2
+        // caption lines and a chunk that has text + a positive window ALWAYS
+        // gets an event (never zero events → no missing-caption holes).
         const text = wrapAssText(chunk.text || '')
-        if (text && end - start > 0.4) {
-          events.push(
-            `Dialogue: 0,${assTimestamp(start)},${assTimestamp(end)},Plain,,0,0,0,,{\\fad(150,0)}${text}`
-          )
+        if (text) {
+          const start = clampEnd((opts.audioDelaySec * 1000 + chunk.startMs) / 1000)
+          let end = clampEnd((opts.audioDelaySec * 1000 + chunk.endMs) / 1000)
+          if (end - start < 0.25) {
+            // Degenerate/over-clamped window — still show the caption for a
+            // readable beat instead of dropping it.
+            end = Math.min(opts.totalDurationSec, Math.max(start + 0.25, end))
+          }
+          if (end > start) {
+            events.push(
+              `Dialogue: 0,${assTimestamp(start)},${assTimestamp(end)},Plain,,0,0,0,,{\\fad(150,0)}${text}`
+            )
+          }
         }
         continue
       }
@@ -2548,8 +2575,16 @@ function buildFastGlobalAss(opts: FastAssOptions): string {
         }
       }
 
-      for (const phrase of phrases) {
-        const phraseEnd = clampEnd(phrase.end)
+      // CAPTION CONTINUITY: a phrase's display window extends from its own
+      // end (last word + hold) through any pause up to the NEXT phrase's
+      // first word (and the final phrase holds to the chunk's end). Without
+      // this the caption blinked out during inter-phrase pauses — dead-air
+      // gaps the user reported as "captions missing in some places".
+      const chunkEndAbs = clampEnd((opts.audioDelaySec * 1000 + chunk.endMs) / 1000)
+      for (let pi = 0; pi < phrases.length; pi++) {
+        const phrase = phrases[pi]
+        const nextPhraseStart = pi + 1 < phrases.length ? phrases[pi + 1].start : Infinity
+        const phraseEnd = clampEnd(Math.min(Math.max(phrase.end, nextPhraseStart), chunkEndAbs))
         if (phraseEnd - phrase.start <= 0.04) continue
         for (let k = 0; k < phrase.words.length; k++) {
           const w = phrase.words[k]
@@ -2767,6 +2802,27 @@ async function runFastVideoAssembly(
     }
   }
 
+  // ── WINDOW GUARD (Task 20-b): no image may park on screen > 8s ──
+  // With 1:1 chunk↔image alignment + 60-char chunks every window should be
+  // 3-5s. But if image slots were compacted downstream (fewer images than
+  // chunks → merged windows) or a caller sends degenerate timings, a window
+  // can balloon to the 10-15s the user reported. We LOG the distribution
+  // (min/avg/max) and, as a guard, subdivide any >8s window into ceil(dur/5)
+  // slices in the CONCAT LIST — reusing that chunk's own normalized image for
+  // every slice (static slideshow: the same file repeated is invisible, but
+  // the file/duration structure stays valid). The ASS/captions are untouched.
+  const windowDurs = imageWindows.map((w) => Math.max(0.1, w.endSec - w.startSec))
+  const minWindowSec = Math.min(...windowDurs)
+  const maxWindowSec = Math.max(...windowDurs)
+  const avgWindowSec = windowDurs.reduce((a, b) => a + b, 0) / Math.max(1, windowDurs.length)
+  const oversizedWindows = windowDurs.filter((d) => d > 8).length
+  console.log(
+    `[video] Job ${job.id}: image windows: ${minWindowSec.toFixed(2)}/${avgWindowSec.toFixed(2)}/${maxWindowSec.toFixed(2)}s (min/avg/max)` +
+      (oversizedWindows > 0
+        ? ` — GUARD: ${oversizedWindows} window(s) >8s → subdividing into ~5s slices (same image repeated)`
+        : '')
+  )
+
   console.log(
     `[video] Job ${job.id}: FAST single-pass pipeline — ${N} images, ` +
       `${params.audioDuration.toFixed(1)}s audio, ${geo.label}, ` +
@@ -2876,10 +2932,20 @@ async function runFastVideoAssembly(
     entries.push({ path: path.join(normDir, 'title.jpg'), duration: TITLE_CARD_DURATION })
   }
   for (let i = 0; i < N; i++) {
-    entries.push({
-      path: path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
-      duration: Math.max(0.1, imageWindows[i].endSec - imageWindows[i].startSec)
-    })
+    const win = imageWindows[i]
+    const imgPath = path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`)
+    const winDur = Math.max(0.1, win.endSec - win.startSec)
+    // WINDOW GUARD (Task 20-b): windows >8s are subdivided into ceil(dur/5)
+    // slices of the SAME normalized image — the slideshow is visually static
+    // either way, but no single concat entry parks an image for 10-15s.
+    // Slices are even except the last, which absorbs the rounding residual so
+    // the total (and therefore A/V sync) is unchanged.
+    const slices = winDur > 8 ? Math.ceil(winDur / 5) : 1
+    const sliceDur = winDur / slices
+    for (let s = 0; s < slices; s++) {
+      const dur = s === slices - 1 ? winDur - sliceDur * (slices - 1) : sliceDur
+      entries.push({ path: imgPath, duration: Math.max(0.1, dur) })
+    }
   }
   if (outroEnabled) {
     entries.push({ path: path.join(normDir, 'outro.jpg'), duration: OUTRO_DURATION })
@@ -3872,4 +3938,14 @@ export function stageAudioFromBase64(jobDir: string, base64: string, mime: strin
 
 export function getVideoOutputPath(jobId: string): string {
   return path.join(VIDEO_DIR_ROOT, jobId, 'output.mp4')
+}
+
+/**
+ * Path of the COMPRESSED variant for a job (Task 20-b download option) —
+ * produced on demand by /api/video/compress (libx264 crf 28 + aac 96k) and
+ * streamed by /api/video/download?variant=compressed. May not exist until the
+ * compression job finishes.
+ */
+export function getVideoCompressedOutputPath(jobId: string): string {
+  return path.join(VIDEO_DIR_ROOT, jobId, 'output-compressed.mp4')
 }

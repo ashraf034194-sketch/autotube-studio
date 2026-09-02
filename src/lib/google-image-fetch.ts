@@ -143,10 +143,32 @@ export function queryOverlapCount(c: PhotoCandidate, query: string): number {
   return hits
 }
 
+/** RELEVANCE (2026-10 hard reject): a candidate whose title AND URL slug
+ * have ZERO overlap with the query tokens is EXCLUDED entirely — same hard
+ * reject as the NON_PHOTO_PATTERNS gate. The old -12 demotion still let
+ * off-topic photos through once the in-topic ones were exhausted. Judged
+ * ONLY when there is text evidence (title or slug tokens): with neither, the
+ * metadata can't prove the photo off-topic, so it stays in play (local QA
+ * still gates quality). */
+export function candidateMatchesQuery(c: PhotoCandidate, query: string): boolean {
+  const q = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 2)
+  if (q.length === 0) return true // no comparable tokens — can't judge
+  const title = (c.title ?? '').toLowerCase().trim()
+  const slug = urlSlugTokens(c.url).join(' ')
+  if (!title && !slug) return true // no text evidence at all — can't judge
+  for (const w of q) {
+    if (title.includes(w) || slug.includes(w)) return true
+  }
+  return false
+}
+
 /** Salience ranking of a candidate for the query (title/slug word overlap +
- * domain trust + resolution). A candidate with ZERO query overlap is demoted
- * below ANY candidate with a real overlap — width/domain bonuses can no
- * longer float an off-topic photo to the top. */
+ * domain trust + resolution). Zero-overlap candidates never reach this score
+ * — candidateMatchesQuery hard-rejects them upstream (rankCandidates) — so
+ * width/domain bonuses can no longer float an off-topic photo to the top. */
 export function candidateMatchScore(c: PhotoCandidate, query: string): number {
   let score = 0
   const q = query.toLowerCase().split(/\s+/).filter(Boolean)
@@ -157,8 +179,6 @@ export function candidateMatchScore(c: PhotoCandidate, query: string): number {
     if (title.includes(w)) score += 10
     else if (slug.includes(w)) score += 7
   }
-  // Zero metadata overlap → the photo is likely off-topic for this chunk.
-  if (score <= 0) score -= 12
   // Wallpaper sites = real photos but often desktop-abstract; fine, minor demote.
   if (/wallpaper/i.test(c.source)) score -= 2
   // Known-good photo hosts
@@ -473,9 +493,30 @@ function queued<T>(fn: () => Promise<T>): Promise<T> {
 
 // ── Public API ───────────────────────────────────────────────────────────────
 
+/** PRE-DOWNLOAD metadata size gate. Google CSE (pagemap) and the live
+ *  browser harvest carry real width×height; a candidate whose metadata
+ *  already says it is too small for the target could never pass local QA (or
+ *  would upscale badly in the 16:9 cover-crop) — so DON'T download it.
+ *  Width is the binding dimension for a landscape cover-crop (mirrors the
+ *  local QA gate, which is also width-based): reject when
+ *  width < targetWidth × 0.75 (e.g. < 1440 for a 1920 target). Candidates
+ *  WITHOUT dimensions (0×0, e.g. Bing tiles) pass — verified post-download. */
+export function passesMetadataSizeGate(c: PhotoCandidate, targetWidth: number): boolean {
+  if (c.width <= 0 && c.height <= 0) return true // no metadata — download + verify locally
+  const minWidth = targetWidth * 0.75
+  if (c.width > 0 && c.width < minWidth) return false
+  // Width unknown but a height is present (rare): only reject when the height
+  // itself proves a thumbnail (a tall photo could still be wide).
+  if (c.width <= 0 && c.height > 0 && c.height < minWidth) return false
+  return true
+}
+
 /** Fetch real-photo candidates for one query through the engine ladder:
  *  Google API (if key) → live Google browser (if not blocked) → Bing index.
- *  Google attempts ONCE per query per engine; falls through with honest notes. */
+ *  Google attempts ONCE per query per engine; falls through with honest
+ *  notes. Candidates whose engine metadata already fails the size gate are
+ *  dropped BEFORE any download; if an engine's whole result set is
+ *  undersized the ladder falls through to the next engine. */
 export async function fetchRealPhotoCandidates(
   query: string,
   opts: { targetWidth?: number; ctx: FetchContext }
@@ -484,21 +525,32 @@ export async function fetchRealPhotoCandidates(
   const ctx = opts.ctx
 
   return queued(async () => {
+    const sizeGate = (cands: PhotoCandidate[]): PhotoCandidate[] => {
+      const pass = cands.filter((c) => passesMetadataSizeGate(c, targetWidth))
+      const dropped = cands.length - pass.length
+      if (dropped > 0) {
+        ctx.log?.(
+          `Skipped ${dropped} undersized candidate(s) before download (metadata < ${Math.round(targetWidth * 0.75)}px wide).`
+        )
+      }
+      return pass
+    }
+
     // 1 — official Google Custom Search API (direct Google)
-    const cse = await fetchViaGoogleCse(query, ctx)
-    if (cse && cse.length > 0) {
+    const cse = sizeGate((await fetchViaGoogleCse(query, ctx)) ?? [])
+    if (cse.length > 0) {
       return { candidates: cse, engine: 'google-cse' as const }
     }
 
     // 2 — live Google in the headless browser tab
-    const gBrowser = await fetchViaGoogleBrowser(query, ctx)
-    if (gBrowser && gBrowser.length > 0) {
+    const gBrowser = sizeGate((await fetchViaGoogleBrowser(query, ctx)) ?? [])
+    if (gBrowser.length > 0) {
       return { candidates: gBrowser, engine: 'google-browser' as const }
     }
 
     // 3 — always-reachable web-photo index
     await sleep(250) // politeness gap between engines
-    const bing = await fetchViaBing(query, targetWidth, ctx)
+    const bing = sizeGate(await fetchViaBing(query, targetWidth, ctx))
     return {
       candidates: bing,
       engine: 'bing' as const,
@@ -507,18 +559,46 @@ export async function fetchRealPhotoCandidates(
   })
 }
 
-/** Download one original photo (server-side, browser UA + referer). */
+/** Download one original photo (server-side, browser UA + referer). Hard 8s
+ *  timeout — a stalled host must not hold a parallel worker hostage (the
+ *  next ranked candidate is usually just as good). */
+// GLOBAL DOWNLOAD CONCURRENCY (Task 20-a follow-up): 8 search workers each
+// evaluating a 3-candidate batch in parallel would put ~24 concurrent 4-8MB
+// downloads on the wire at once — every download then slows 3-4× under
+// contention and some hit the 8s hard timeout (wasting the bytes already
+// moved). A shared 12-permit semaphore (globalThis so HMR cannot fork it)
+// keeps each individual download fast enough to finish inside its timeout.
+const gDlSem = globalThis as unknown as { __photoDlQueue?: { active: number; queue: (() => void)[] } }
+const dlGate = gDlSem.__photoDlQueue ?? (gDlSem.__photoDlQueue = { active: 0, queue: [] })
+const DL_MAX = 12
+
+async function withDownloadSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (dlGate.active >= DL_MAX) {
+    await new Promise<void>((resolve) => dlGate.queue.push(resolve))
+  }
+  dlGate.active++
+  try {
+    return await fn()
+  } finally {
+    dlGate.active--
+    const next = dlGate.queue.shift()
+    if (next) next()
+  }
+}
+
 export async function downloadPhoto(url: string): Promise<Buffer> {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': BROWSER_UA,
-      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-      Referer: `https://${domainOf(url)}/`
-    },
-    signal: AbortSignal.timeout(30_000)
+  return withDownloadSlot(async () => {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        Referer: `https://${domainOf(url)}/`
+      },
+      signal: AbortSignal.timeout(8_000)
+    })
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}).`)
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (buf.length < 30_000) throw new Error('The downloaded photo is too small to use.')
+    return buf
   })
-  if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}).`)
-  const buf = Buffer.from(await res.arrayBuffer())
-  if (buf.length < 30_000) throw new Error('The downloaded photo is too small to use.')
-  return buf
 }

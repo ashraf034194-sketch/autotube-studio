@@ -1,8 +1,21 @@
 #!/usr/bin/env python3
 """Local image QA — replaces the former Z.ai VLM verification gate.
 
-Usage:  python3 image_qa.py <image-file>
-Output: one JSON object on stdout:
+Usage:
+  python3 image_qa.py <image-file>        one-shot: one JSON object on stdout
+  python3 image_qa.py --daemon            persistent: read image paths from
+                                         stdin (one per line), write one JSON
+                                         result line per path to stdout,
+                                         flush after every line. The daemon
+                                         imports PIL/numpy ONCE and answers
+                                         thousands of requests — the one-shot
+                                         mode pays ~1.5-2s of interpreter +
+                                         import startup PER image, which made
+                                         the images stage crawl.
+
+Output: one JSON object (one-shot: on stdout; daemon: one JSON line per
+request, with the request path echoed as "path" so the client can match
+responses to requests):
 
   {
     "ok": true/false,          # decoded successfully
@@ -20,7 +33,9 @@ The CALLER (TypeScript) applies the thresholds:
   - clean:  len(ocr_words) <= 2  → accept; >= 3 → reject (text/watermark)
   - sharp:  sharpness >= 45
   - usable: 1200 <= min-dims, aspect 1.05-3.2, brightness sane
-Exit codes: 0 = analysis done (JSON printed), 2 = decode failure.
+Exit codes (one-shot mode): 0 = analysis done (JSON printed), 2 = decode
+failure. Daemon mode always exits 0 at stdin EOF; per-request failures are
+reported as {"ok": false, "error": ...} lines (never a crash).
 """
 import json
 import subprocess
@@ -32,18 +47,17 @@ from PIL import Image, ImageStat
 import numpy as np
 
 
-def main() -> int:
-    path = sys.argv[1] if len(sys.argv) > 1 else ''
+def analyze(path: str) -> dict:
+    """Full QA of ONE image file. Returns the result dict — raises nothing;
+    decode/IO problems come back as {"ok": false, "error": ...}."""
     if not path or not os.path.isfile(path):
-        print(json.dumps({"ok": False, "error": "no input file"}))
-        return 2
+        return {"ok": False, "error": "no input file"}
 
     try:
         im = Image.open(path)
         im.load()
     except Exception as e:
-        print(json.dumps({"ok": False, "error": f"decode failed: {e}"}))
-        return 2
+        return {"ok": False, "error": f"decode failed: {e}"}
 
     width, height = im.size
     out = {
@@ -52,7 +66,6 @@ def main() -> int:
         "height": height,
         "aspect": round(width / height, 3) if height else 0,
     }
-
     # Work on a downscaled copy — speed (QA, not measurement precision).
     scale = 1600.0 / max(width, height)
     if scale < 1:
@@ -143,8 +156,35 @@ def main() -> int:
     # Keep the most confident 12 words (enough signal, compact payload)
     ocr_words.sort(key=lambda w: -w["conf"])
     out["ocr_words"] = ocr_words[:12]
+    return out
 
-    print(json.dumps(out))
+
+def main() -> int:
+    if '--daemon' in sys.argv[1:]:
+        return daemon()
+    path = sys.argv[1] if len(sys.argv) > 1 else ''
+    result = analyze(path)
+    print(json.dumps(result))
+    return 0 if result.get("ok") else 2
+
+
+def daemon() -> int:
+    """Persistent QA worker: one image path per stdin line → one JSON result
+    line (with "path" echoed) on stdout, flushed immediately. Any per-request
+    failure (missing file, decode error, internal error) becomes an error JSON
+    line — the daemon itself never exits on a bad request. EOF on stdin ends
+    the loop cleanly (the client dying kills the daemon automatically)."""
+    for raw in sys.stdin:
+        path = raw.strip()
+        if not path:
+            continue
+        try:
+            out = analyze(path)
+        except Exception as e:  # never let one bad image kill the daemon
+            out = {"ok": False, "error": f"daemon analyze failed: {e}"}
+        out["path"] = path
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
     return 0
 
 

@@ -5,14 +5,16 @@
 // instant), pauses in 'awaiting_images' — and THIS engine takes over with
 // ZERO user interaction and ZERO Z.ai involvement:
 //
-//   1. walks the pending image slots (4 searches in parallel),
+//   1. walks the pending image slots (6 searches in parallel),
 //   2. queries the engine ladder in src/lib/google-image-fetch.ts
 //      (Google Custom Search API → live Google browser → always-reachable
 //      web-photo index — see that file; NO Z.ai service anywhere),
 //   3. downloads the best REAL-PHOTO candidate matching the keyword,
 //   4. verifies it LOCALLY (scripts/image_qa.py: exact dimensions, aspect,
 //      sharpness via Laplacian variance, clean-check via OCR — watermarks,
-//      logos and text overlays are rejected) — NO VLM, no AI quota,
+//      logos and text overlays are rejected) — NO VLM, no AI quota. The
+//      script runs as ONE persistent --daemon process so 387 slots never
+//      pay 387 python interpreter startups,
 //   5. saves it into the slot via saveFlowImage, which normalizes every
 //      image to the EXACT target size — 1920×1080 Full HD or 3840×2160 4K,
 //      always 16:9,
@@ -26,7 +28,8 @@
 // from this option. A slot that truly cannot be filled with a real photo is
 // marked failed and can be retried (engine restart) or uploaded manually.
 
-import { execFile } from 'child_process'
+import { execFile, spawn } from 'child_process'
+import type { ChildProcess } from 'child_process'
 import { promisify } from 'util'
 import { writeFileSync, unlinkSync } from 'fs'
 import { tmpdir } from 'os'
@@ -34,8 +37,10 @@ import { randomUUID } from 'crypto'
 import {
   candidateIsLikelyRealPhoto,
   candidateMatchScore,
+  candidateMatchesQuery,
   downloadPhoto,
   fetchRealPhotoCandidates,
+  type FetchResult,
   type PhotoCandidate
 } from '@/lib/google-image-fetch'
 import { extractKeywordPair } from '@/lib/keywords-local'
@@ -62,7 +67,8 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 //   QUALITY  — sharpness (Laplacian variance) ≥ 45 → blurry/soft photos die.
 //   GEOMETRY — real dimensions ≥ 1200px and landscape aspect 1.05–3.2 (the
 //              cover-crop to exact 16:9 must never look broken).
-// It runs in ~1-2s per photo, offline, with no quota of any kind.
+// It runs in ~1-2s per photo OFFLINE via the persistent --daemon process
+// (see below), with no quota of any kind.
 
 const QA_SCRIPT = 'scripts/image_qa.py'
 
@@ -89,6 +95,220 @@ async function qaPythonBin(): Promise<string> {
   return gQa.__qaPythonBin
 }
 
+// ── Persistent QA daemon (scripts/image_qa.py --daemon) ─────────────────────
+//
+// SPEED (2026-10): the old flow spawned a FRESH python per candidate —
+// interpreter + PIL + numpy import cost ~1.5-2s BEFORE any analysis, × up to
+// 6 candidates × 3 queries × 387 slots ≈ tens of minutes of pure startup
+// (the measured ~32-minute images stage). The daemon imports once and then
+// answers one JSON line per stdin path, so a warm QA call costs only the
+// actual analysis — and the single process serializes the CPU-heavy OCR
+// instead of 6 competing interpreters. Requests are matched to responses by
+// the echoed "path" field. If the daemon cannot start (or dies repeatedly)
+// every call transparently falls back to a one-shot process — behavior is
+// never lost, only the speed. Cached on globalThis: HMR re-evaluation reuses
+// the SAME warm process instead of leaking orphans; when the dev server dies
+// the daemon sees stdin EOF and exits on its own.
+
+/** One daemon response line (same shape as the one-shot output + path echo). */
+interface QaDaemonLine {
+  ok?: boolean
+  error?: string
+  path?: string
+  width?: number
+  height?: number
+  sharpness?: number
+  brightness?: number
+  ahash?: string
+  ocr_words?: { word: string; conf: number }[]
+}
+
+interface QaPending {
+  resolve: (line: QaDaemonLine) => void
+  reject: (err: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+class QaDaemonClient {
+  private proc: ChildProcess | null = null
+  private readonly pending = new Map<string, QaPending>()
+  private stdoutBuf = ''
+  private startPromise: Promise<ChildProcess | null> | null = null
+  private earlyExits = 0
+  private disabled = false
+
+  /** Analyze one image path (20s hard timeout per image). Rejects when the
+   *  daemon is unavailable or timed out — the caller falls back to one-shot. */
+  analyze(path: string): Promise<QaDaemonLine> {
+    return new Promise<QaDaemonLine>((resolve, reject) => {
+      void this.withProc().then(
+        (proc) => {
+          const stdin = proc?.stdin ?? null
+          if (!proc || !stdin || proc.killed) {
+            reject(new Error('QA daemon unavailable'))
+            return
+          }
+          const timer = setTimeout(() => {
+            const p = this.pending.get(path)
+            if (p) {
+              this.pending.delete(path)
+              p.reject(new Error('QA daemon timed out after 20s'))
+            }
+          }, 20_000)
+          this.pending.set(path, { resolve, reject, timer })
+          try {
+            stdin.write(path + '\n')
+          } catch (err) {
+            // Daemon died between the spawn check and the write.
+            const p = this.pending.get(path)
+            if (p) {
+              clearTimeout(p.timer)
+              this.pending.delete(path)
+            }
+            reject(err instanceof Error ? err : new Error('QA daemon write failed'))
+          }
+        },
+        (err) => reject(err instanceof Error ? err : new Error('QA daemon failed to start'))
+      )
+    })
+  }
+
+  /** Live daemon process — lazily spawned, auto-restarted after deaths. */
+  private withProc(): Promise<ChildProcess | null> {
+    if (this.disabled) return Promise.resolve(null)
+    if (this.proc && !this.proc.killed) return Promise.resolve(this.proc)
+    if (!this.startPromise) {
+      this.startPromise = this.spawnDaemon().finally(() => {
+        this.startPromise = null
+      })
+    }
+    return this.startPromise
+  }
+
+  private async spawnDaemon(): Promise<ChildProcess | null> {
+    let proc: ChildProcess
+    try {
+      const py = await qaPythonBin()
+      proc = spawn(py, [QA_SCRIPT, '--daemon'], {
+        cwd: process.cwd(),
+        stdio: ['pipe', 'pipe', 'pipe']
+      })
+    } catch (err) {
+      this.disable(`spawn failed: ${err instanceof Error ? err.message : String(err)}`)
+      return null
+    }
+    const stdin = proc.stdin
+    const stdout = proc.stdout
+    if (!stdin || !stdout) {
+      try {
+        proc.kill()
+      } catch {
+        /* never started */
+      }
+      this.disable('daemon stdio unavailable')
+      return null
+    }
+    // Swallow EPIPE on writes racing a daemon death — the exit event carries
+    // the real failure.
+    stdin.on('error', () => undefined)
+
+    const startedAt = Date.now()
+    let stderrTail = ''
+    proc.stderr?.on('data', (c: Buffer) => {
+      stderrTail = (stderrTail + c.toString('utf8')).slice(-300)
+    })
+    stdout.on('data', (chunk: Buffer) => {
+      this.stdoutBuf += chunk.toString('utf8')
+      let nl = this.stdoutBuf.indexOf('\n')
+      while (nl >= 0) {
+        const line = this.stdoutBuf.slice(0, nl).trim()
+        this.stdoutBuf = this.stdoutBuf.slice(nl + 1)
+        nl = this.stdoutBuf.indexOf('\n')
+        if (!line) continue
+        let json: QaDaemonLine
+        try {
+          json = JSON.parse(line) as QaDaemonLine
+        } catch {
+          continue // stray non-JSON output — ignore
+        }
+        const p = this.pending.get(json.path ?? '')
+        if (p) {
+          clearTimeout(p.timer)
+          this.pending.delete(json.path ?? '')
+          p.resolve(json)
+        }
+      }
+    })
+    const onDeath = (reason: string): void => {
+      // A daemon that dies within 10s of startup is broken (bad interpreter,
+      // missing deps…). After 3 such starts, stop trying — one-shots remain.
+      if (Date.now() - startedAt < 10_000) this.earlyExits++
+      this.handleDeath(reason)
+      if (this.earlyExits >= 3) this.disabled = true
+    }
+    proc.on('error', (err) => onDeath(`spawn error: ${err.message}`))
+    proc.on('exit', () => onDeath(`daemon exited (stderr: ${stderrTail.slice(-120) || 'none'})`))
+    this.proc = proc
+    return proc
+  }
+
+  /** Daemon died: reject everything pending and clear line-buffer state. */
+  private handleDeath(reason: string): void {
+    this.proc = null
+    this.stdoutBuf = ''
+    const waiting = Array.from(this.pending.values())
+    this.pending.clear()
+    for (const p of waiting) {
+      clearTimeout(p.timer)
+      p.reject(new Error(`QA daemon died — ${reason}`))
+    }
+  }
+
+  private disable(reason: string): void {
+    this.disabled = true
+    this.handleDeath(`disabled: ${reason}`)
+  }
+}
+
+/** One daemon per server process (globalThis: survives HMR module swaps).
+ * POOL: 2 warm daemon workers answer QA round-robin. One process serializes
+ * the CPU-bound decode+OCR, and a full 8-slot × 3-candidate batch arriving at
+ * once queued ~20s deep behind a single interpreter (measured: slots parked
+ * 70-80s). Two workers use both cores of this box and halve the queue —
+ * downloads, not QA, are the wall-clock floor now. */
+const QA_DAEMON_POOL_SIZE = 2
+const gQaDaemon = globalThis as unknown as {
+  __qaDaemonPool?: QaDaemonClient[]
+  __qaDaemonRR?: number
+}
+function qaDaemonClient(): QaDaemonClient {
+  const pool = (gQaDaemon.__qaDaemonPool ??= Array.from(
+    { length: QA_DAEMON_POOL_SIZE },
+    () => new QaDaemonClient()
+  ))
+  gQaDaemon.__qaDaemonRR = ((gQaDaemon.__qaDaemonRR ?? 0) + 1) % pool.length
+  return pool[gQaDaemon.__qaDaemonRR]
+}
+
+/** QA ONE image path through the warm daemon; on ANY daemon failure, fall
+ *  back to a one-shot `image_qa.py <path>` process (the pre-2026-10 path). */
+async function qaAnalyze(path: string): Promise<QaDaemonLine> {
+  try {
+    return await qaDaemonClient().analyze(path)
+  } catch {
+    /* daemon unavailable / timed out — one-shot below */
+  }
+  const py = await qaPythonBin()
+  const { stdout } = await execFileAsync(py, [QA_SCRIPT, path], {
+    timeout: 70_000,
+    maxBuffer: 4 * 1024 * 1024,
+    cwd: process.cwd()
+  })
+  const m = String(stdout).match(/\{[\s\S]*\}/)
+  if (!m) throw new Error('local QA produced no result')
+  return JSON.parse(m[0]) as QaDaemonLine
+}
+
 interface LocalQaResult {
   ok: boolean
   reason?: string
@@ -103,27 +323,12 @@ interface LocalQaResult {
 const WATERMARK_TEXT_PATTERNS =
   /(?:shutterstock|alamy|dreamstime|getty|istock|depositphoto|123rf|stockphoto|watermark|freepik|vecteezy|photodune|mostphotos|fotolia|agefotostock|dreamstime|www\.|\.com\b|\.net\b|\.org\b|©|\(c\)|credit:\s*photo|source:\s*photo|ID[:\s#]*\d{4,}|image\s*\d{6,})/i
 
-async function localVerifyImage(bytes: Buffer): Promise<LocalQaResult> {
+async function localVerifyImage(bytes: Buffer, run: SearchAutoRun): Promise<LocalQaResult> {
   const tmp = `${tmpdir()}/autotube-qa-${randomUUID()}.img`
   writeFileSync(tmp, bytes)
   try {
-    const py = await qaPythonBin()
-    const { stdout } = await execFileAsync(py, [QA_SCRIPT, tmp], {
-      timeout: 70_000,
-      maxBuffer: 4 * 1024 * 1024,
-      cwd: process.cwd()
-    })
-    const m = String(stdout).match(/\{[\s\S]*\}/)
-    if (!m) return { ok: false, reason: 'local QA produced no result' }
-    const r = JSON.parse(m[0]) as {
-      ok?: boolean
-      width?: number
-      height?: number
-      sharpness?: number
-      brightness?: number
-      ahash?: string
-      ocr_words?: { word: string; conf: number }[]
-    }
+    run.qaCalls++
+    const r = await qaAnalyze(tmp)
     if (r.ok !== true) return { ok: false, reason: 'image could not be decoded' }
     const width = r.width ?? 0
     const height = r.height ?? 0
@@ -186,7 +391,8 @@ async function localVerifyImage(bytes: Buffer): Promise<LocalQaResult> {
   }
 }
 
-// ── Candidate ranking (post-download dimensions are unknown pre-download) ──
+// ── Candidate ranking (metadata size gate + zero-overlap hard reject both
+// happen before download; post-download dimensions are re-verified by QA) ──
 
 function rankCandidates(
   candidates: PhotoCandidate[],
@@ -194,7 +400,15 @@ function rankCandidates(
   usedUrls: Set<string>
 ): PhotoCandidate[] {
   return candidates
-    .filter((c) => c.url && !usedUrls.has(c.url) && candidateIsLikelyRealPhoto(c))
+    .filter(
+      (c) =>
+        c.url &&
+        !usedUrls.has(c.url) &&
+        candidateIsLikelyRealPhoto(c) &&
+        // RELEVANCE: zero query-overlap (title AND slug) = off-topic → REJECT,
+        // not demote — an unrelated photo must never fill a slot.
+        candidateMatchesQuery(c, query)
+    )
     .sort((a, b) => candidateMatchScore(b, query) - candidateMatchScore(a, query))
 }
 
@@ -297,6 +511,15 @@ export interface SearchAutoRun {
   usedHashes: Set<string>
   /** Internal (never serialized): which engine served each query (honesty). */
   enginesSeen: Set<string>
+  /** Internal (never serialized): per-unique-engineQuery candidate cache —
+   *  the 3-query ladder usually compacts to ONE engine query, and engine
+   *  restarts re-walk the same slots. */
+  queryCache: Map<string, { fetched: FetchResult; cachedAt: number }>
+  /** Internal (never serialized): local QA calls (stage-summary telemetry). */
+  qaCalls: number
+  /** Internal (never serialized): slots fully processed by THIS run
+   *  (stage-summary wall-time average). */
+  processedSlots: number
 }
 
 /** One auto-run per autopilot job (key = autopilotId). Cached on globalThis
@@ -351,10 +574,12 @@ export function serializeSearchRun(run: SearchAutoRun): Record<string, unknown> 
 
 // ── Engine control ───────────────────────────────────────────────────────────
 
-/** Concurrent searches per run. Each takes ~3-10s (search + download + the
- *  local clean/sharp check ~1-2s); 4 keeps a 300+ image 20-minute video inside
- *  the ~30-minute end-to-end budget without hammering the engines. */
-const SEARCH_PARALLEL = 4
+/** Concurrent searches per run. The images stage is network-bound: engine
+ *  queries are throttled by the politeness gate, downloads are capped at 8s,
+ *  and the CPU-heavy QA now runs in ONE warm daemon process — and each slot
+ *  evaluates its candidate batch in PARALLEL, so 8 workers keep the network
+ *  saturated without starving the 2-core box. */
+const SEARCH_PARALLEL = 8
 
 /**
  * Start (or re-attach to) the real-photo fetch engine for an awaiting
@@ -408,7 +633,10 @@ export async function startSearchAuto(
     finishing: false,
     usedUrls: new Set<string>(),
     usedHashes: new Set<string>(),
-    enginesSeen: new Set<string>()
+    enginesSeen: new Set<string>(),
+    queryCache: new Map<string, { fetched: FetchResult; cachedAt: number }>(),
+    qaCalls: 0,
+    processedSlots: 0
   }
   searchAutoRuns.set(autopilotId, run)
   const googleApi = hasGoogleCseCredentials(job)
@@ -440,8 +668,11 @@ function hasGoogleCseCredentials(job: AutopilotJobInternal): boolean {
 
 // ── worker ───────────────────────────────────────────────────────────────────
 
-/** Download attempts per query before moving to the next query in the ladder. */
-const CANDIDATE_ATTEMPTS = 6
+/** Download attempts per query before moving to the next query in the
+ *  ladder. 3 (was 6): with the pre-download metadata size gate and the
+ *  zero-overlap hard reject, the candidates that REACH download are far more
+ *  likely to pass QA — deep retry chains mostly re-downloaded garbage. */
+const CANDIDATE_ATTEMPTS = 3
 
 /** Fetch + save ONE slot — the zero-Z.ai ladder:
  *  1. PRIMARY keyword (the chunk's literal concrete subject — or its best
@@ -493,6 +724,13 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
 
   const queries = [primary, alternate, broadenQuery(primary, chunkText)]
   let lastReject: string | null = null
+  const slotStart = Date.now()
+  // URLs this slot already tried and lost (download/QA/duplicate/save) —
+  // the next query in the ladder usually compacts to the SAME engine query
+  // and would otherwise re-download the exact same photos. Skipping them
+  // spends the 3 attempts on FRESH candidates instead (9 unique candidates
+  // across the 3-query ladder, vs re-trying the same top 3).
+  const slotTriedUrls = new Set<string>()
 
   for (const query of queries) {
     if (run.stopRequested) return
@@ -503,10 +741,24 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       // long descriptive phrases — compact the keyword for the ENGINE call
       // and use the same compacted tokens for overlap ranking.
       const engineQuery = compactQueryForEngine(query)
-      const fetched = await fetchRealPhotoCandidates(engineQuery, {
-        targetWidth: imageJob.targetWidth ?? 1920,
-        ctx: fetchCtx
-      })
+      // SPEED: cache candidates per unique engineQuery. The primary /
+      // alternate / broadened ladder usually compacts to the SAME engine
+      // query (glue words like "wide", "shot", "photo" are stripped) —
+      // without the cache one slot re-fetches the identical query up to 3
+      // times. Empty results are cached only briefly, so a transient engine
+      // hiccup is retried on the next slot.
+      const cached = run.queryCache.get(engineQuery)
+      let fetched =
+        cached && (cached.fetched.candidates.length > 0 || Date.now() - cached.cachedAt < 60_000)
+          ? cached.fetched
+          : null
+      if (!fetched) {
+        fetched = await fetchRealPhotoCandidates(engineQuery, {
+          targetWidth: imageJob.targetWidth ?? 1920,
+          ctx: fetchCtx
+        })
+        run.queryCache.set(engineQuery, { fetched, cachedAt: Date.now() })
+      }
       if (fetched.engine && !run.enginesSeen.has(fetched.engine)) {
         run.enginesSeen.add(fetched.engine)
       }
@@ -519,71 +771,111 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       }
 
       let saved = false
-      for (let ci = 0; ci < Math.min(CANDIDATE_ATTEMPTS, ranked.length); ci++) {
+      let attemptsLeft = CANDIDATE_ATTEMPTS
+      for (let ci = 0; ci < ranked.length && attemptsLeft > 0 && !saved; ) {
         if (run.stopRequested) return
-        const best = ranked[ci]
-        let bytes: Buffer
-        try {
-          bytes = await downloadPhoto(best.url)
-        } catch (dlErr) {
-          lastReject = dlErr instanceof Error ? dlErr.message : String(dlErr)
-          continue // try the next candidate (some hosts refuse hotlinks)
+        // SPEED (parallel candidate batch): the images stage is network-bound
+        // and the old serial ladder paid full download+QA latency per
+        // candidate — measured 5.0s effective/slot → ~32 min for a 387-slot
+        // video. One batch downloads + QA's up to CANDIDATE_ATTEMPTS
+        // candidates CONCURRENTLY; rank preference is preserved by walking
+        // the verified results in rank order and saving the FIRST that passes
+        // every gate.
+        const batch: typeof ranked = []
+        while (batch.length < attemptsLeft && ci < ranked.length) {
+          const cand = ranked[ci++]
+          if (slotTriedUrls.has(cand.url)) continue
+          batch.push(cand)
         }
+        if (batch.length === 0) continue
+        attemptsLeft -= batch.length
 
-        // ── LOCAL QA gate: clean (no watermark/text via OCR) + sharp
-        // (Laplacian variance) + exact geometry. Fully offline. ──
-        const qa = await localVerifyImage(bytes)
-        if (!qa.ok) {
-          lastReject = qa.reason ?? 'local verification failed'
-          log(
-            run,
-            `Slot ${slotIndex + 1}: rejected candidate ${ci + 1} — ${lastReject}, trying next…`
+        // Download the whole batch concurrently (8s hard timeout inside
+        // downloadPhoto; failed downloads come back null).
+        const downloaded: { cand: (typeof ranked)[number]; bytes: Buffer }[] = (
+          await Promise.all(
+            batch.map(async (cand) => {
+              try {
+                const bytes = await downloadPhoto(cand.url)
+                return { cand, bytes: bytes as Buffer }
+              } catch (dlErr) {
+                lastReject = dlErr instanceof Error ? dlErr.message : String(dlErr)
+                slotTriedUrls.add(cand.url)
+                return null // some hosts refuse hotlinks — next candidate
+              }
+            })
           )
-          continue
-        }
+        ).filter((d): d is { cand: (typeof ranked)[number]; bytes: Buffer } => d !== null)
 
-        // ── DUPLICATE gate: the same photo is often served from several URLs
-        // (mirrors, re-encodes). A near-identical aHash means the video would
-        // visibly REPEAT a photo — reject and try the next candidate. ──
-        if (qa.ahash && isDuplicatePhoto(run.usedHashes, qa.ahash)) {
-          lastReject = 'duplicate photo — an earlier slot already used this image'
-          log(
-            run,
-            `Slot ${slotIndex + 1}: rejected candidate ${ci + 1} — ${lastReject}, trying next…`
+        // Local QA (clean · sharp · geometry) on every downloaded buffer in
+        // parallel — the warm daemon answers concurrent requests.
+        const verified: {
+          cand: (typeof ranked)[number]
+          bytes: Buffer
+          width: number
+          height: number
+          sharpness?: number
+          ahash?: string
+        }[] = (
+          await Promise.all(
+            downloaded.map(async (d) => {
+              const qa = await localVerifyImage(d.bytes, run)
+              if (qa.ok) return { ...d, width: qa.width, height: qa.height, sharpness: qa.sharpness, ahash: qa.ahash }
+              lastReject = qa.reason ?? 'local verification failed'
+              slotTriedUrls.add(d.cand.url)
+              log(run, `Slot ${slotIndex + 1}: rejected a candidate — ${lastReject}, trying next…`)
+              return null
+            })
           )
-          continue
-        }
-
-        // The autopilot job must still be paused and waiting.
-        const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
-        if (!jobNow || jobNow.status !== 'awaiting_images') {
-          log(run, 'The autopilot job left the awaiting state — halting.')
-          run.stopRequested = true
-          return
-        }
-
-        const save = await saveFlowImage(
-          run.imageJobId,
-          slotIndex,
-          bytes,
-          `real-photo-${slotIndex + 1}.jpg`
+        ).filter(
+          (v): v is { cand: (typeof ranked)[number]; bytes: Buffer; width: number; height: number; sharpness?: number; ahash?: string } =>
+            v !== null
         )
-        if (save.ok) {
-          run.usedUrls.add(best.url)
-          if (qa.ahash) run.usedHashes.add(qa.ahash)
-          run.doneCount++
-          mirrorToAutopilot(jobNow, 'search')
-          log(
-            run,
-            `Slot ${slotIndex + 1}/${run.total} — verified real photo ${qa.width}×${qa.height} (sharpness ${qa.sharpness?.toFixed(0)}, clean) → ${target} [${fetched.engine}]`
+
+        for (const v of verified) {
+          if (run.stopRequested) return
+          // ── DUPLICATE gate: the same photo is often served from several
+          // URLs (mirrors, re-encodes). A near-identical aHash means the
+          // video would visibly REPEAT a photo — reject and try the next. ──
+          if (v.ahash && isDuplicatePhoto(run.usedHashes, v.ahash)) {
+            lastReject = 'duplicate photo — an earlier slot already used this image'
+            slotTriedUrls.add(v.cand.url)
+            log(run, `Slot ${slotIndex + 1}: rejected a candidate — ${lastReject}, trying next…`)
+            continue
+          }
+
+          // The autopilot job must still be paused and waiting.
+          const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+          if (!jobNow || jobNow.status !== 'awaiting_images') {
+            log(run, 'The autopilot job left the awaiting state — halting.')
+            run.stopRequested = true
+            return
+          }
+
+          const save = await saveFlowImage(
+            run.imageJobId,
+            slotIndex,
+            v.bytes,
+            `real-photo-${slotIndex + 1}.jpg`
           )
-          run.currentSlot = null
-          run.currentKeyword = null
-          saved = true
-          break
+          if (save.ok) {
+            run.usedUrls.add(v.cand.url)
+            if (v.ahash) run.usedHashes.add(v.ahash)
+            run.doneCount++
+            mirrorToAutopilot(jobNow, 'search')
+            log(
+              run,
+              `Slot ${slotIndex + 1}/${run.total} — verified real photo ${v.width}×${v.height} (sharpness ${v.sharpness?.toFixed(0)}, clean) → ${target} [${fetched.engine}] (${((Date.now() - slotStart) / 1000).toFixed(1)}s)`
+            )
+            run.currentSlot = null
+            run.currentKeyword = null
+            saved = true
+            break
+          }
+          lastReject = save.error ?? 'Saving the image failed.'
+          slotTriedUrls.add(v.cand.url)
+          // saving failed on this candidate — try the next one
         }
-        lastReject = save.error ?? 'Saving the image failed.'
-        // saving failed on this candidate — try the next one
       }
 
       if (saved) return
@@ -607,7 +899,7 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   )
   log(
     run,
-    `Slot ${slotIndex + 1}: failed — ${lastReject?.slice(0, 120) ?? 'no usable photo'}. Retry the engine or upload manually.`
+    `Slot ${slotIndex + 1}: failed — ${lastReject?.slice(0, 120) ?? 'no usable photo'} (${((Date.now() - slotStart) / 1000).toFixed(1)}s). Retry the engine or upload manually.`
   )
 }
 
@@ -646,6 +938,7 @@ async function worker(run: SearchAutoRun): Promise<void> {
               const my = cursor++
               if (my >= pending.length) return
               await processSlot(run, pending[my])
+              run.processedSlots++
             }
           })()
       )
@@ -661,18 +954,44 @@ async function worker(run: SearchAutoRun): Promise<void> {
       }
     }
 
-    // ── finalization ────────────────────────────────────────────────────────
+    // ── SPEED telemetry: stage summary ────────────────────────────────────
+    if (run.processedSlots > 0) {
+      const wallS = (Date.now() - run.startedAt) / 1000
+      log(
+        run,
+        `Stage summary: ${run.processedSlots} slots in ${wallS.toFixed(0)}s (avg ${(wallS / run.processedSlots).toFixed(1)}s/slot, ${run.qaCalls} QA calls).`
+      )
+    }
+
+    // ── finalization ───────────────────────────────────────────────────────
     if (run.status === 'running') {
       const imageJob = getFlowImageJob(run.imageJobId)
       const job = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
       const completed = imageJob?.completed ?? 0
       const total = imageJob?.total ?? run.total
 
-      if (imageJob && job && job.status === 'awaiting_images' && completed >= total && total > 0) {
-        // FULL AUTOPILOT: every slot filled → resume video assembly now.
+      if (
+        imageJob &&
+        job &&
+        job.status === 'awaiting_images' &&
+        !run.stopRequested && // a user STOP must win over auto-finish
+        completed > 0 &&
+        total > 0
+      ) {
+        // FULL AUTOPILOT: resume video assembly automatically. Slots that
+        // could not be filled are NOT a blocker — flow-finish's
+        // fill-don't-compact copies the nearest neighbor's photo into every
+        // missing slot, keeping slot i ↔ chunk i alignment intact (a paused
+        // "assemble manually" state would break the hands-off promise for a
+        // 387-slot video just because 3 slots failed). Only a total failure
+        // (zero photos) stays paused for the manual path.
+        const missing = Math.max(0, total - completed)
         run.finishing = true
         mirrorToAutopilot(job, 'search')
-        log(run, `All ${completed} real photos fetched — resuming video assembly automatically.`)
+        log(
+          run,
+          `All done — ${completed} real photos fetched${missing > 0 ? ` (${missing} slot(s) will reuse a neighbor photo to keep narration alignment)` : ''} — resuming video assembly automatically.`
+        )
         const fin = await callRoute(
           flowFinishPOST,
           jsonPOST(`${INTERNAL_BASE}/api/autopilot/flow-finish`, {

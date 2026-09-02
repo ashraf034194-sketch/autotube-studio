@@ -126,6 +126,64 @@ function resolveMusicPath(body: PostBody): { path: string | null; label: string 
   throw new Error(`Unknown musicSource: "${body.musicSource}".`)
 }
 
+// ─── Caption coverage: synthesize per-word timings (Task 20-b) ────────────────
+//
+// Edge-TTS WordBoundary metadata can be missing for a chunk (service hiccup →
+// `words: undefined`, or every word sanitizes to empty downstream). Chunks like
+// that used to fall back to a whole-chunk "plain" caption or nothing at all —
+// the "captions missing in some places" complaint. This helper rebuilds
+// karaoke-grade word timings from the chunk's own text + EXACT audio window:
+// words are distributed across [startMs, endMs] proportionally to their length
+// (+1 char for the inter-word gap), every word ≥ 40ms, integer milliseconds,
+// strictly monotonic, and the last word ends at the chunk's endMs.
+function synthesizeWordTimings(
+  text: string,
+  startMs: number,
+  endMs: number
+): { text: string; startMs: number; endMs: number }[] | null {
+  const tokens = (text || '').replace(/\s+/g, ' ').trim().split(' ').filter((t) => t.length > 0)
+  if (tokens.length === 0) return null
+
+  const windowStart = Math.round(startMs)
+  // Guarantee enough room for the ≥40ms/word floor (degenerate tiny windows
+  // only — normal chunk windows are seconds).
+  const windowEnd = Math.max(Math.round(endMs), windowStart + 40 * tokens.length)
+  const spanMs = windowEnd - windowStart
+  const weights = tokens.map((t) => t.length + 1)
+  const totalWeight = weights.reduce((a, b) => a + b, 0)
+
+  // Proportional word boundaries: bounds[0] = start … bounds[n] = end.
+  const bounds: number[] = [windowStart]
+  let acc = 0
+  for (const w of weights) {
+    acc += w
+    bounds.push(windowStart + Math.round((acc / totalWeight) * spanMs))
+  }
+  // Enforce the ≥40ms per-word floor, monotonically increasing.
+  for (let i = 1; i < bounds.length; i++) {
+    if (bounds[i] < bounds[i - 1] + 40) bounds[i] = bounds[i - 1] + 40
+  }
+  // Degenerate case only: the 40ms floors overran the real window → compress
+  // the interior boundaries back inside, keeping order + the true end anchor.
+  const last = bounds.length - 1
+  if (bounds[last] > Math.round(endMs)) {
+    const realEnd = Math.max(windowStart + tokens.length, Math.round(endMs))
+    const excess = bounds[last] - realEnd
+    for (let i = 1; i < last; i++) {
+      bounds[i] = Math.max(bounds[i - 1] + 1, bounds[i] - Math.round((excess * i) / last))
+    }
+    bounds[last] = realEnd
+  }
+
+  const words: { text: string; startMs: number; endMs: number }[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const s = bounds[i]
+    const e = Math.max(s, bounds[i + 1])
+    if (e > s) words.push({ text: tokens[i], startMs: s, endMs: e })
+  }
+  return words.length > 0 ? words : null
+}
+
 // ─── POST: start a video-assembly job ────────────────────────────────────────
 
 interface PostBody {
@@ -314,6 +372,43 @@ export async function POST(req: NextRequest) {
         // chunks ≤ images, so this single call covers every case.
         mergeChunkTimings(validChunks, body.imageCount as number)
       : undefined
+
+  // ── CAPTION COVERAGE FIX (Task 20-b) ──
+  // Edge-TTS occasionally returns a chunk WITHOUT WordBoundary metadata
+  // (words: undefined — service hiccup, or all words filtered out later by the
+  // ASS sanitizer because they sanitize to empty). Those chunks previously
+  // rendered as a whole-chunk "plain" caption (or nothing useful) → the
+  // user's "some places completely missing" captions complaint. Here we
+  // SYNTHESIZE word timings for every such chunk: split the chunk's text into
+  // words and distribute [startMs, endMs] across them proportionally to word
+  // length. This runs BEFORE the job is created, so BOTH pipelines (fast +
+  // legacy) receive karaoke-style captions for 100% of the narration chunks.
+  let synthesizedChunks = 0
+  if (chunkTimings && chunkTimings.length > 0) {
+    for (const chunk of chunkTimings) {
+      // "Usable" mirrors the ASS-side sanitizer: non-empty text after
+      // brace/backslash strip AND a positive timing window.
+      const usableWords = (chunk.words ?? []).some(
+        (w) =>
+          w &&
+          typeof w.text === 'string' &&
+          w.text.replace(/[{}\\]/g, ' ').trim().length > 0 &&
+          w.endMs > w.startMs
+      )
+      if (usableWords) continue
+      const synth = synthesizeWordTimings(chunk.text, chunk.startMs, chunk.endMs)
+      if (synth) {
+        chunk.words = synth
+        synthesizedChunks++
+      }
+    }
+    const wordTimedCount = chunkTimings.filter(
+      (c) => Array.isArray(c.words) && c.words.length > 0
+    ).length
+    console.log(
+      `[video] Caption coverage: ${wordTimedCount}/${chunkTimings.length} chunks word-timed (${synthesizedChunks} synthesized)`
+    )
+  }
   let segments: string[] = []
   if (chunkTimings) {
     // EXACT mode — segments are the literal narration chunks (image N ↔ chunk N).

@@ -28,6 +28,10 @@ interface ImageSlot {
   /** Literal script text this image is anchored to — for "exact match" proof. */
   chunkText?: string
   error?: string
+  /** INTERNAL (never serialized): set by finalizeFlowImages when this slot's
+   *  photo was copied from a neighbor slot (fill-don't-compact). The GET /
+   *  flow-finish mappers emit {index, status, chunkText, error} only. */
+  reusedFrom?: number
 }
 
 interface ImageJob {
@@ -818,52 +822,95 @@ export function removeFlowImage(jobId: string, slotIndex: number): { ok: boolean
 }
 
 /**
- * Finalize the handoff: compact the uploaded images to a gap-free 0..N-1
- * sequence (the video pipeline reads ${index}.jpg for i < imageCount), mark
- * the job done, and return the final image count.
+ * Finalize the handoff WITHOUT compacting. Slot i must keep showing chunk
+ * i's image — the video pipeline reads ${index}.jpg for i < imageCount and
+ * merges the narration chunks into exactly imageCount windows, so the ONLY
+ * alignment-safe count is ALL slots. The old compaction renumbered done
+ * slots 0..N-1: with 50 of 387 slots failed, image #5 became the photo for
+ * original chunk #50 (the "raw/unrelated images" report) and the video stage
+ * merged 387 chunks into 337 windows (photos stuck 10-15s instead of 3-5s).
+ *
+ * FILL-DON'T-COMPACT: every slot whose image file is missing (error/pending
+ * at finalize time) is filled from the nearest PRECEDING done slot — or, for
+ * a leading gap, the nearest FOLLOWING one. Indices stay EXACTLY as created
+ * (slot i ↔ chunk i, 1:1). Only if ZERO done slots exist does finalize fail.
  */
 export function finalizeFlowImages(jobId: string): { ok: boolean; total?: number; error?: string } {
   const job = jobs.get(jobId)
   if (!job) return { ok: false, error: 'Image job not found.' }
 
-  const doneIdx = job.slots.filter((s) => s.status === 'done').map((s) => s.index)
-  const n = doneIdx.length
-  if (n < 1) return { ok: false, error: 'No images uploaded yet — generate them in Google Flow and upload at least one.' }
-
   const dir = path.join(IMAGE_DIR_ROOT, jobId)
-  // Two-phase rename (copy → temp, then move) so in-place compaction never
-  // clobbers a source file we still need.
-  for (let k = 0; k < n; k++) {
-    const src = path.join(dir, `${doneIdx[k]}.jpg`)
-    const tmp = path.join(dir, `compact-${k}.jpg`)
-    fs.copyFileSync(src, tmp)
-  }
-  // Remove every original slot file, then move the temps into place.
-  for (const idx of job.slots.map((s) => s.index)) {
-    try { fs.unlinkSync(path.join(dir, `${idx}.jpg`)) } catch { /* not uploaded */ }
-  }
-  for (let k = 0; k < n; k++) {
-    fs.renameSync(path.join(dir, `compact-${k}.jpg`), path.join(dir, `${k}.jpg`))
+  const n = job.slots.length
+  // A slot counts as done when its image FILE exists on disk (status can lag —
+  // e.g. 'done' with the file removed, or a download that landed after the
+  // slot snapshot was taken).
+  const hasFile: boolean[] = job.slots.map((s) => {
+    try {
+      return fs.statSync(path.join(dir, `${s.index}.jpg`)).size > 0
+    } catch {
+      return false
+    }
+  })
+  const originals = job.slots.filter((_, i) => hasFile[i]).map((s) => s.index)
+  if (originals.length < 1) {
+    return {
+      ok: false,
+      error: 'No images uploaded yet — generate them in Google Flow and upload at least one.'
+    }
   }
 
-  // Rewrite the job to its compacted shape: exactly N slots, all done.
+  // Nearest PRECEDING done slot per missing slot; leading gaps fall FORWARD
+  // to the nearest following one (only where no preceding original exists).
+  const reuseFrom = new Array<number>(n).fill(-1)
+  let lastGood = -1
+  for (let i = 0; i < n; i++) {
+    if (hasFile[i]) lastGood = i
+    else reuseFrom[i] = lastGood
+  }
+  if (originals[0] > 0) {
+    let nextGood = -1
+    for (let i = n - 1; i >= 0; i--) {
+      if (hasFile[i]) nextGood = i
+      else if (reuseFrom[i] < 0) reuseFrom[i] = nextGood
+    }
+  }
+
+  let reused = 0
+  for (let i = 0; i < n; i++) {
+    if (hasFile[i]) continue
+    const srcIdx = reuseFrom[i]
+    if (srcIdx < 0) continue // unreachable: at least one original exists
+    fs.mkdirSync(dir, { recursive: true })
+    fs.copyFileSync(path.join(dir, `${srcIdx}.jpg`), path.join(dir, `${i}.jpg`))
+    reused++
+  }
+
+  // Keep the slot array EXACTLY as created (slot i ↔ chunk i). Filled slots
+  // become 'done' and carry the internal reusedFrom marker; the serialized
+  // shape consumed by the UI is unchanged: {index, status, chunkText, error?}.
+  job.slots = job.slots.map((s, i) => {
+    const filled = !hasFile[i] && reuseFrom[i] >= 0
+    return {
+      index: s.index,
+      status: 'done' as const,
+      chunkText: s.chunkText ?? job.chunks[s.index]?.text ?? '',
+      error: undefined,
+      reusedFrom: filled ? reuseFrom[i] : undefined
+    }
+  })
   job.total = n
   job.completed = n
   job.failed = 0
   job.waiting = 0
-  job.slots = Array.from({ length: n }, (_, i) => ({
-    index: i,
-    status: 'done' as const,
-    chunkText: job.chunks[doneIdx[i]]?.text ?? job.slots[doneIdx[i]]?.chunkText ?? ''
-  }))
   job.status = 'done'
   job.doneAt = Date.now()
+  const reuseNote = reused > 0 ? `, ${reused} reused from neighbors to keep narration alignment` : ''
   job.currentLabel =
     job.mode === 'search'
-      ? `${n} real Google images ready (${job.targetWidth}×${job.targetHeight}) — video assembly starting`
-      : `${n} images received from Google Flow — video assembly starting`
+      ? `${n} photos ready${reuseNote} (${job.targetWidth}×${job.targetHeight}) — video assembly starting`
+      : `${n} images ready${reuseNote} — video assembly starting`
   console.log(
-    `[images] Job ${jobId} HANDOFF COMPLETE (${job.mode}) — ${n} images compacted to slots 0..${n - 1}`
+    `[images] Job ${jobId} HANDOFF COMPLETE (${job.mode}) — ${n} photos ready${reused > 0 ? `, ${reused} reused from neighbor slots (fill-don't-compact: slot i stays aligned with chunk i)` : ''}`
   )
   return { ok: true, total: n }
 }

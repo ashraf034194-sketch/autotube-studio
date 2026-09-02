@@ -48,8 +48,17 @@ const MAX_CHARS = 32000
  * "1 per 4s" estimate didn't match the actual count). 80 chars still preserves
  * sentence boundaries (chunker falls back to word-boundary split for oversized
  * sentences) so chunks remain semantically coherent.
+ *
+ * 2026-09 (Task 20-b): lowered from 80 → 60 so each chunk ≈ 10 words ≈ 3-5s
+ * of narration at the typical spoken rate (~2.5 words/s). The user's real
+ * 20-min-video run showed images parked on screen 10-15s; a 60-char ceiling
+ * keeps 1:1 chunk↔image windows inside the 3-5s target even before the
+ * images-side compaction fix lands. Downstream consumers are count-agnostic
+ * (image prompt batching slices whatever count arrives into 20-chunk batches;
+ * mergeChunkTimings merges N chunks into any group count) — verified, no
+ * other change needed. Sentence boundaries still preserved.
  */
-const CHUNK_MAX_CHARS = 80
+const CHUNK_MAX_CHARS = 60
 
 /** Professional adult neural voices (Microsoft Edge Read-Aloud service). */
 const ALLOWED_VOICES = [

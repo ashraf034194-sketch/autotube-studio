@@ -73,11 +73,14 @@ export async function POST(req: NextRequest) {
   }
   job.artifacts.imageCount = total
 
+  const filledFromNeighbor = imageJob?.slots.filter(
+    (s) => (s as { reusedFrom?: number }).reusedFrom !== undefined
+  ).length
   finishStage(
     job,
     'images',
     job.settings.imageSource === 'search'
-      ? `${total}/${total} real Google images fetched${imageJob?.targetWidth ? ` — every one at exactly ${imageJob.targetWidth}×${imageJob.targetHeight}` : ''}.`
+      ? `${total} images ready${filledFromNeighbor ? ` — ${filledFromNeighbor} reused a neighbor photo to stay narration-aligned` : ''} (every slot filled).`
       : `${total}/${total} images received from Google Flow — handoff complete.`
   )
 

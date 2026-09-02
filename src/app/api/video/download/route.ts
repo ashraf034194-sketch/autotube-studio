@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import fs from 'fs'
-import { getVideoOutputPath } from '@/lib/video-assembly'
+import { getVideoOutputPath, getVideoCompressedOutputPath } from '@/lib/video-assembly'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -8,6 +8,11 @@ export const dynamic = 'force-dynamic'
 /**
  * Stream the finished MP4 with HTTP Range support so the <video> element can
  * seek freely. Path: /api/video/download?jobId=xxx
+ *
+ * Task 20-b: `&variant=compressed` streams the smaller re-encoded variant
+ * (output-compressed.mp4, produced by POST /api/video/compress) instead of
+ * the original — the filename gets a `-compressed` suffix. Default variant
+ * (no param or anything else) stays the original output.mp4.
  */
 export async function GET(req: NextRequest) {
   const jobId = req.nextUrl.searchParams.get('jobId')
@@ -15,10 +20,17 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Missing jobId query param.' }, { status: 400 })
   }
 
-  const filePath = getVideoOutputPath(jobId)
+  const compressed = req.nextUrl.searchParams.get('variant') === 'compressed'
+  const filePath = compressed ? getVideoCompressedOutputPath(jobId) : getVideoOutputPath(jobId)
+  const filename = compressed ? `autotube-${jobId}-compressed.mp4` : `autotube-${jobId}.mp4`
   if (!fs.existsSync(filePath)) {
     return NextResponse.json(
-      { error: 'Video file not found. The job may not be done yet or has expired.' },
+      compressed
+        ? {
+            error:
+              'Compressed video not found. Start it with POST /api/video/compress first, and wait for status "done".'
+          }
+        : { error: 'Video file not found. The job may not be done yet or has expired.' },
       { status: 404 }
     )
   }
@@ -35,7 +47,7 @@ export async function GET(req: NextRequest) {
       headers: {
         'Content-Type': 'video/mp4',
         'Content-Length': String(fileSize),
-        'Content-Disposition': `attachment; filename="autotube-${jobId}.mp4"`,
+        'Content-Disposition': `attachment; filename="${filename}"`,
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'private, max-age=3600'
       }
@@ -70,6 +82,7 @@ export async function GET(req: NextRequest) {
       'Content-Type': 'video/mp4',
       'Content-Length': String(chunkSize),
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Content-Disposition': `attachment; filename="${filename}"`,
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'private, max-age=3600'
     }
