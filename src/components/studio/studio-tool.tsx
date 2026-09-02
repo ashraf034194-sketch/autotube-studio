@@ -40,7 +40,9 @@ import {
   RefreshCw,
   SkipForward,
   Key,
-  ChevronRight
+  ChevronRight,
+  CalendarClock,
+  BadgeCheck
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -290,6 +292,12 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
   const [startError, setStartError] = useState<string | null>(null)
   const [nowTick, setNowTick] = useState(() => Date.now())
 
+  // ── Pre-set YouTube publish plan (schedule picked BEFORE the run starts) ──
+  const [publishEnabled, setPublishEnabled] = useState(false)
+  const [publishAtLocal, setPublishAtLocal] = useState('')
+  const [publishPrivacy, setPublishPrivacy] = useState<'public' | 'unlisted' | 'private'>('public')
+  const [ytChannel, setYtChannel] = useState<{ connected: boolean; channelTitle: string | null } | null>(null)
+
   const isRunning = snap === null ? false : snap.status === 'running'
   const isAwaiting = snap?.status === 'awaiting_images'
   const busy = starting || isRunning || isAwaiting
@@ -301,6 +309,42 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
   useEffect(() => {
     setSettings((prev) => (prev.imageSource === variant ? prev : { ...prev, imageSource: variant }))
   }, [variant])
+
+  // ── YouTube publish plan helpers ──
+  // Default schedule: +2h rounded to the next half hour (local time).
+  useEffect(() => {
+    const d = new Date(Date.now() + 2 * 60 * 60_000)
+    d.setMinutes(d.getMinutes() >= 30 ? 30 : 0, 0, 0)
+    const pad = (n: number) => String(n).padStart(2, '0')
+    setPublishAtLocal(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`)
+  }, [])
+
+  // Channel connection status (does the schedule have somewhere to go?).
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const res = await fetch('/api/youtube/settings', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = (await res.json()) as { connected?: boolean; channelTitle?: string | null }
+        if (!cancelled) {
+          setYtChannel({ connected: data.connected === true, channelTitle: data.channelTitle ?? null })
+        }
+      } catch {
+        /* status card simply stays unknown */
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // "Now" for the datetime-local min attribute (local format, minute floor).
+  const publishMinLocal = (() => {
+    const d = new Date()
+    const pad = (n: number) => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+  })()
 
   // Mirror the run status into the shared store (sidebar + dashboard).
   useEffect(() => {
@@ -319,7 +363,9 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
       doneAt: snap.doneAt ?? null,
       error: snap.error ?? null,
       imagesDone: snap.live.images.completed,
-      imagesTotal: snap.live.images.total
+      imagesTotal: snap.live.images.total,
+      publishScheduledAt:
+        snap.publish?.status === 'scheduled' ? snap.publish.scheduledAt : (snap.publishPlan?.scheduledAt ?? null)
     })
   }, [runId, snap])
 
@@ -331,9 +377,18 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
     return () => clearInterval(id)
   }, [isRunning, isAwaiting])
 
-  // Poll the autopilot snapshot while the run is active.
+  // Poll the autopilot snapshot while the run is active — and a few minutes
+  // PAST completion when a pre-set publish plan is finalizing (SEO pack +
+  // thumbnail run server-side right after the video finishes; the UI keeps
+  // updating until the upload row is scheduled or fails).
+  const publishFinalizing =
+    snap?.status === 'completed' &&
+    Boolean(snap.publishPlan) &&
+    snap.publish?.status !== 'scheduled' &&
+    snap.publish?.status !== 'failed' &&
+    (snap.doneAt ?? Date.now()) > Date.now() - 10 * 60_000
   useEffect(() => {
-    if (!runId || terminalStatus) return
+    if (!runId || (terminalStatus && !publishFinalizing)) return
     let cancelled = false
 
     const poll = async () => {
@@ -365,7 +420,7 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
       cancelled = true
       clearInterval(id)
     }
-  }, [runId, terminalStatus])
+  }, [runId, terminalStatus, publishFinalizing])
 
   // Terminal/pause-transition toasts (fire exactly once per run).
   useEffect(() => {
@@ -427,6 +482,25 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
       setStartError(`Please paste a script of at least ${MIN_CHARS} characters.`)
       return
     }
+    // Pre-set publish plan → validate BEFORE starting the run (the whole
+    // point: the user sets everything up front, then walks away).
+    let publishPlan: { scheduledAt: string; privacy: string } | undefined
+    if (publishEnabled) {
+      if (!publishAtLocal) {
+        setStartError('Pick the upload date & time for the scheduled publish.')
+        return
+      }
+      const when = new Date(publishAtLocal)
+      if (Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 60_000) {
+        setStartError('The publish schedule looks invalid or in the past — pick a future date & time.')
+        return
+      }
+      if (ytChannel && !ytChannel.connected) {
+        setStartError('Connect your YouTube channel first (YouTube Connect page) — the schedule needs it.')
+        return
+      }
+      publishPlan = { scheduledAt: when.toISOString(), privacy: publishPrivacy }
+    }
     setStartError(null)
     setSnap(null)
     setStarting(true)
@@ -434,7 +508,7 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
       const { ok, json } = await fetchJson('/api/autopilot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transcript, settings })
+        body: JSON.stringify({ transcript, settings, ...(publishPlan ? { publishPlan } : {}) })
       })
       const autopilotId = json.autopilotId as string | undefined
       if (!ok || !autopilotId) {
@@ -443,7 +517,9 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
       setRunId(autopilotId)
       toast({
         title: 'Autopilot engaged',
-        description: 'Script received — the pipeline runs on its own.'
+        description: publishPlan
+          ? `Video + auto publish scheduled for ${new Date(publishPlan.scheduledAt).toLocaleString()} — you can close this tab.`
+          : 'Script received — the pipeline runs on its own.'
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Could not start the autopilot.'
@@ -452,7 +528,7 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
     } finally {
       setStarting(false)
     }
-  }, [busy, inputChars, transcript, settings, toast])
+  }, [busy, inputChars, transcript, settings, toast, publishEnabled, publishAtLocal, publishPrivacy, ytChannel])
 
   const resetRun = useCallback(() => {
     setRunId(null)
@@ -1001,6 +1077,97 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                       ))}
                     </div>
                   </fieldset>
+                </CardContent>
+              </Card>
+            </motion.div>
+
+            {/* YouTube auto-publish schedule — picked BEFORE the run starts */}
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.4, delay: 0.16 }}
+            >
+              <Card className="backdrop-blur-sm">
+                <CardHeader className="pb-4">
+                  <CardTitle className="flex items-center gap-2 text-base">
+                    <CalendarClock className="h-4 w-4 text-neon" aria-hidden="true" />
+                    YouTube auto-publish
+                  </CardTitle>
+                  <CardDescription>
+                    Pick the upload date &amp; time now — after the video finishes, the AI title,
+                    description, tags, thumbnail and the upload itself all run on the server. You
+                    can close this tab and switch off your laptop.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <label
+                    className="flex min-h-11 items-center justify-between gap-3 rounded-lg border bg-background/60 px-3 py-2.5 transition-colors hover:border-muted-foreground/40"
+                  >
+                    <span className="text-xs font-medium">Schedule the upload</span>
+                    <Switch
+                      checked={publishEnabled}
+                      onCheckedChange={setPublishEnabled}
+                      disabled={busy}
+                      aria-label="Schedule the YouTube upload"
+                    />
+                  </label>
+                  {publishEnabled && (
+                    <>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <div className="space-y-1.5">
+                          <Label htmlFor="publish-at" className="text-xs text-muted-foreground">
+                            Upload date &amp; time
+                          </Label>
+                          <Input
+                            id="publish-at"
+                            type="datetime-local"
+                            value={publishAtLocal}
+                            min={publishMinLocal}
+                            onChange={(e) => setPublishAtLocal(e.target.value)}
+                            disabled={busy}
+                            className="h-11"
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label htmlFor="publish-privacy" className="text-xs text-muted-foreground">
+                            Visibility
+                          </Label>
+                          <Select
+                            value={publishPrivacy}
+                            onValueChange={(v) => setPublishPrivacy(v as 'public' | 'unlisted' | 'private')}
+                            disabled={busy}
+                          >
+                            <SelectTrigger id="publish-privacy" className="h-11">
+                              <SelectValue placeholder="Visibility" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="public">Public</SelectItem>
+                              <SelectItem value="unlisted">Unlisted</SelectItem>
+                              <SelectItem value="private">Private</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                      {ytChannel?.connected ? (
+                        <p className="flex items-center gap-1.5 text-xs text-emerald-500" role="status">
+                          <BadgeCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          {ytChannel.channelTitle ?? 'Your channel'} connected — the upload runs by
+                          itself at your exact time.
+                        </p>
+                      ) : (
+                        <p className="flex items-start gap-1.5 text-xs text-muted-foreground" role="status">
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" aria-hidden="true" />
+                          Connect your YouTube channel first (YouTube Connect page) — the schedule
+                          needs it.
+                        </p>
+                      )}
+                      <p className="text-xs text-muted-foreground">
+                        {isSearchVariant
+                          ? 'Fully hands-off: photos, video, SEO pack, thumbnail and upload all run on the server.'
+                          : 'Hands-off needs the Flow Bridge online — otherwise the run pauses at the image stage until you upload images.'}
+                      </p>
+                    </>
+                  )}
                 </CardContent>
               </Card>
             </motion.div>
@@ -3272,6 +3439,54 @@ function CompletionPanel({
         originalDownloadUrl={video.downloadUrl}
         originalSizeBytes={video.fileSize}
       />
+
+      {/* Pre-set auto-publish outcome (schedule was picked BEFORE the run) */}
+      {snap.publish?.status === 'scheduled' && (
+        <div className="flex items-start gap-2.5 rounded-lg border border-neon/30 bg-neon/[0.07] p-3" role="status">
+          <CalendarClock className="mt-0.5 h-4 w-4 shrink-0 text-neon" aria-hidden="true" />
+          <div className="min-w-0 text-xs">
+            <p className="text-sm font-semibold text-neon">Auto-publish scheduled</p>
+            <p className="mt-0.5 text-muted-foreground">
+              “{snap.publish.title ?? 'Your video'}” goes live{' '}
+              <strong className="text-foreground">
+                {new Date(snap.publish.scheduledAt).toLocaleString(undefined, {
+                  weekday: 'short',
+                  month: 'short',
+                  day: 'numeric',
+                  hour: 'numeric',
+                  minute: '2-digit'
+                })}
+              </strong>{' '}
+              with its AI title, description, tags and thumbnail. The upload runs on the server —
+              this tab can close. Cancel any time from the YouTube page.
+            </p>
+          </div>
+        </div>
+      )}
+      {snap.publishPlan &&
+        snap.status === 'completed' &&
+        (!snap.publish ||
+          snap.publish.status === 'pending' ||
+          snap.publish.status === 'seo' ||
+          snap.publish.status === 'thumbnail') && (
+          <div className="flex items-center gap-2.5 rounded-lg border border-neon/30 bg-neon/[0.07] p-3" role="status">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-neon" aria-hidden="true" />
+            <p className="text-xs text-muted-foreground">
+              Preparing the scheduled publish — AI SEO pack and thumbnail are generating on the
+              server…
+            </p>
+          </div>
+        )}
+      {snap.publish?.status === 'failed' && (
+        <Alert variant="destructive" role="alert">
+          <AlertCircle className="h-4 w-4" aria-hidden="true" />
+          <AlertTitle>Auto-publish could not be scheduled</AlertTitle>
+          <AlertDescription>
+            {snap.publish.error ?? 'Unknown error.'} The video is safe — use the publish card
+            below to schedule it manually.
+          </AlertDescription>
+        </Alert>
+      )}
 
       {/* Scheduled YouTube auto-upload — runs server-side, no laptop needed */}
       <YoutubePublish

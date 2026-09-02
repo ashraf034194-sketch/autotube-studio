@@ -9,6 +9,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { POST as videoPOST, GET as videoGET } from '@/app/api/video/route'
+import { finalizeScheduledPublish } from './publish-finalize'
 import {
   STAGE_LABELS,
   type AutopilotJob,
@@ -344,6 +345,18 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
     )
     job.status = 'completed'
     job.doneAt = Date.now()
+
+    // Pre-set publish plan → finalize NOW, fully server-side (SEO pack +
+    // viral thumbnail + persistent file copy + the ScheduledUpload row).
+    // The user may already be gone — nothing below needs a browser. Capture
+    // the script BEFORE the resume context is freed below.
+    if (job.publishPlan) {
+      const script = resume.script
+      const videoJobId = videoStartData.jobId
+      const duration = videoDone.videoDuration
+      void finalizeScheduledPublish(job, videoJobId, script, duration)
+    }
+
     job.resume = undefined // free the audio buffer
     console.log(
       `[autopilot ${job.id}] COMPLETED (Flow handoff) — ${job.artifacts.imageCount ?? '?'} images, video job ${videoStartData.jobId}`

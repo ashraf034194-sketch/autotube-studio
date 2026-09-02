@@ -196,6 +196,34 @@ export interface AutopilotArtifacts {
   }
 }
 
+// ── Pre-set YouTube publish plan (schedule chosen BEFORE the run starts) ─────
+//
+// The user's flow: paste script + full settings + pick the upload date/time
+// up front → press Start → close the tab / shut the laptop. The run finishes
+// server-side; the finalize step then generates the SEO pack + viral
+// thumbnail, persists the video file, and creates the ScheduledUpload row —
+// the SQLite-driven scheduler uploads it at EXACTLY this moment.
+
+export interface PublishPlan {
+  /** Absolute epoch-ms when the video should go live on YouTube. */
+  scheduledAt: number
+  /** Visibility of the uploaded video. */
+  privacy: 'public' | 'unlisted' | 'private'
+  /** Epoch-ms when the user set the plan (display only). */
+  createdAt: number
+}
+
+/** Live state of the automatic publish (mirrored into the snapshot). */
+export interface PublishState {
+  status: 'pending' | 'seo' | 'thumbnail' | 'scheduled' | 'failed'
+  scheduledAt: number
+  /** ScheduledUpload row id once scheduled. */
+  uploadId?: string
+  /** The auto-generated title (shown while scheduling + after). */
+  title?: string
+  error?: string
+}
+
 export interface AutopilotJob {
   id: string
   /** 'awaiting_images' = paused at the Flow handoff (uploads pending). */
@@ -203,6 +231,10 @@ export interface AutopilotJob {
   createdAt: number
   doneAt?: number
   settings: AutopilotSettings
+  /** Set at start time when the user pre-scheduled the upload. */
+  publishPlan?: PublishPlan
+  /** Live state once the run completed with a publishPlan. */
+  publish?: PublishState
   stages: AutopilotStage[]
   live: {
     voiceover: VoiceoverLive
@@ -221,6 +253,8 @@ export interface AutopilotSnapshot {
   createdAt: number
   doneAt?: number
   settings: AutopilotSettings
+  publishPlan?: PublishPlan
+  publish?: PublishState
   stages: AutopilotStage[]
   live: AutopilotJob['live']
   artifacts: AutopilotArtifacts

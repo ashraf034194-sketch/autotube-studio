@@ -122,13 +122,29 @@ export async function POST(req: NextRequest) {
 
   // Verify against the real API BEFORE saving anything misleading.
   try {
-    const channel = await fetchMyChannel({
-      clientId: clientId || effectiveEnvCreds?.clientId || '',
-      clientSecret: clientSecret || effectiveEnvCreds?.clientSecret || '',
-      refreshToken,
-      // zero-setup keys refresh via Google's own Playground proxy
-      ...(authMode === 'playground' ? { viaPlayground: true } : {})
-    })
+    // "insufficient authentication scopes" (403) means: the key authorizes
+    // uploads but NOT channel-read. The refresh inside fetchMyChannel
+    // already succeeded → the key IS valid — connect instead of failing,
+    // using the lookup card's channel info for display. Uploads (the whole
+    // point) work with just the youtube.upload scope.
+    let channelId: string | null = null
+    let channelTitle = ctx.handle ? `Your channel (${ctx.handle})` : 'Your channel'
+    let scopeLimited = false
+    try {
+      const channel = await fetchMyChannel({
+        clientId: clientId || effectiveEnvCreds?.clientId || '',
+        clientSecret: clientSecret || effectiveEnvCreds?.clientSecret || '',
+        refreshToken,
+        // zero-setup keys refresh via Google's own Playground proxy
+        ...(authMode === 'playground' ? { viaPlayground: true } : {})
+      })
+      channelId = channel.channelId
+      channelTitle = channel.channelTitle
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : ''
+      if (!/insufficient authentication scopes/i.test(msg)) throw err
+      scopeLimited = true
+    }
     await db.youtubeSettings.upsert({
       where: { id: 'singleton' },
       create: {
@@ -137,8 +153,8 @@ export async function POST(req: NextRequest) {
         clientId: authMode === 'manual' ? clientId || null : null,
         clientSecret: authMode === 'manual' ? clientSecret || null : null,
         refreshToken,
-        channelId: channel.channelId,
-        channelTitle: channel.channelTitle,
+        channelId,
+        channelTitle,
         ...ctx,
         defaultPrivacy
       },
@@ -147,8 +163,8 @@ export async function POST(req: NextRequest) {
         clientId: authMode === 'manual' ? clientId || null : null,
         clientSecret: authMode === 'manual' ? clientSecret || null : null,
         refreshToken,
-        channelId: channel.channelId,
-        channelTitle: channel.channelTitle,
+        channelId,
+        channelTitle,
         ...ctx,
         defaultPrivacy,
         connectedAt: new Date()
@@ -157,8 +173,9 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       ok: true,
       authMode,
-      channelId: channel.channelId,
-      channelTitle: channel.channelTitle
+      channelId,
+      channelTitle,
+      scopeLimited
     })
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Verification failed — check the key.'

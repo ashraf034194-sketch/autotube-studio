@@ -63,7 +63,11 @@ interface ScheduledRow {
   uploadedAt?: string | null
 }
 
-const YOUTUBE_SCOPE = 'https://www.googleapis.com/auth/youtube.upload'
+// BOTH scopes in ONE paste (space-separated — the Playground accepts that):
+//   youtube.upload    → videos.insert (the actual upload)
+//   youtube.force-ssl → channel read (name/avatar on the connect card) + thumbnails
+const YOUTUBE_SCOPE =
+  'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl'
 
 const PLAYGROUND_STEPS: [string, string][] = [
   [
@@ -71,8 +75,8 @@ const PLAYGROUND_STEPS: [string, string][] = [
     "Google's own official page — the button below opens it in a new tab."
   ],
   [
-    'Paste the scope & press "Authorize APIs"',
-    'In the "Input your own scopes" box (bottom-left of step 1), paste the scope shown below, then press Authorize APIs.'
+    'Paste the scopes & press "Authorize APIs"',
+    'In the "Input your own scopes" box (bottom-left of step 1), paste BOTH scopes the Copy button gives you (one paste, space-separated), then press Authorize APIs.'
   ],
   [
     'Sign in & press "Allow"',
@@ -246,11 +250,16 @@ export function YoutubeView() {
           ...(found?.subscribers ? { subscribers: found.subscribers } : {})
         })
       })
-      const data = (await res.json()) as { ok?: boolean; error?: string }
+      const data = (await res.json()) as { ok?: boolean; error?: string; scopeLimited?: boolean }
       if (!res.ok || data.ok === false) throw new Error(data.error || 'Verification failed.')
       setPlaygroundToken('')
       await refresh()
-      toast({ title: 'Channel connected', description: 'Your channel is ready for uploads.' })
+      toast({
+        title: 'Channel connected',
+        description: data.scopeLimited
+          ? 'Key verified — uploads are ready. (Upload-only key: channel name shown from your lookup.)'
+          : 'Your channel is ready for uploads.'
+      })
     } catch (err) {
       setConnectError(err instanceof Error ? err.message : 'Verification failed.')
     } finally {
@@ -560,7 +569,7 @@ export function YoutubeView() {
                     <span className="font-bold text-emerald-500">{`  ← COPY THIS ONE ✋`}</span>
                     <span className="text-muted-foreground">{`
   "token_type": "Bearer",
-  "scope": "https://www.googleapis.com/auth/youtube.upload"
+  "scope": "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl"
 }`}</span>
                   </code>
                 </pre>
@@ -627,14 +636,16 @@ export function YoutubeView() {
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-medium">{row.title}</p>
                       <p className="text-xs text-muted-foreground">
-                        {row.status === 'uploaded'
+                        {row.status === 'done'
                           ? `Uploaded ${row.uploadedAt ? fmtWhen(row.uploadedAt) : ''}`
                           : row.status === 'uploading'
                             ? 'Uploading now…'
-                            : row.status === 'failed'
+                            : row.status === 'error'
                               ? (row.error ?? 'Failed')
-                              : `Scheduled for ${fmtWhen(row.scheduledAt)}`}
-                        {row.attempts > 1 && row.status !== 'uploaded' && ` · attempt ${row.attempts}`}
+                              : row.status === 'canceled'
+                                ? 'Canceled'
+                                : `Scheduled for ${fmtWhen(row.scheduledAt)}`}
+                        {row.attempts > 1 && row.status !== 'done' && ` · attempt ${row.attempts}`}
                       </p>
                     </div>
                     {row.youtubeUrl ? (
@@ -651,13 +662,15 @@ export function YoutubeView() {
                       <Badge
                         variant="outline"
                         className={
-                          row.status === 'uploaded'
+                          row.status === 'done'
                             ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
-                            : row.status === 'failed'
+                            : row.status === 'error'
                               ? 'border-destructive/30 bg-destructive/10 text-destructive'
                               : row.status === 'uploading'
                                 ? 'border-neon/30 bg-neon/10 text-neon'
-                                : ''
+                                : row.status === 'canceled'
+                                  ? 'border-muted-foreground/30 text-muted-foreground'
+                                  : 'border-neon/25 text-neon'
                         }
                       >
                         {row.status}

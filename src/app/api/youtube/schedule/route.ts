@@ -65,8 +65,9 @@ export async function POST(req: NextRequest) {
   }
 
   const variant = body.variant === 'compressed' ? 'compressed' : 'original'
-  const filePath = variant === 'compressed' ? getVideoCompressedOutputPath(videoJobId) : getVideoOutputPath(videoJobId)
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).size < 1024) {
+  const srcFilePath =
+    variant === 'compressed' ? getVideoCompressedOutputPath(videoJobId) : getVideoOutputPath(videoJobId)
+  if (!fs.existsSync(srcFilePath) || fs.statSync(srcFilePath).size < 1024) {
     return NextResponse.json(
       {
         error:
@@ -75,6 +76,29 @@ export async function POST(req: NextRequest) {
             : 'Video file not found — the run may not be finished yet.'
       },
       { status: 404 }
+    )
+  }
+
+  // No double-scheduling: one live upload per video+variant. A second click
+  // on the same video gets a friendly explanation instead of a duplicate.
+  const existing = await db.scheduledUpload.findFirst({
+    where: {
+      videoJobId,
+      variant,
+      status: { in: ['pending', 'uploading', 'done'] }
+    },
+    orderBy: { createdAt: 'desc' }
+  })
+  if (existing) {
+    const what =
+      existing.status === 'done'
+        ? `already on YouTube (${existing.youtubeUrl ?? 'check your channel'})`
+        : existing.status === 'uploading'
+          ? 'uploading right now'
+          : `scheduled for ${existing.scheduledAt.toISOString()}`
+    return NextResponse.json(
+      { error: `This video is ${what} — cancel that upload first if you want to change it.`, uploadId: existing.id },
+      { status: 400 }
     )
   }
 
@@ -123,6 +147,19 @@ export async function POST(req: NextRequest) {
     ) {
       thumbnailPath = resolved
     }
+  }
+
+  // ── Long-future schedule → PERSIST the video beyond /tmp ──
+  // /tmp/autotube-videos can be wiped (reboot / cleanup); a schedule more
+  // than 10 minutes out must survive that. Copy into db/videos/<jobId>/
+  // (same lifetime as the SQLite db itself). Near-term "upload now" keeps
+  // the original path — no copy cost on the fast path.
+  let filePath = srcFilePath
+  if (scheduledAt.getTime() > Date.now() + 10 * 60_000) {
+    const persisted = path.join(process.cwd(), 'db', 'videos', videoJobId, variant === 'compressed' ? 'output-compressed.mp4' : 'output.mp4')
+    fs.mkdirSync(path.dirname(persisted), { recursive: true })
+    fs.copyFileSync(srcFilePath, persisted)
+    filePath = persisted
   }
 
   const row = await db.scheduledUpload.create({

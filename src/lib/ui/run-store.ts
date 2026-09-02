@@ -21,6 +21,8 @@ export interface RunInfo {
   error: string | null
   imagesDone: number
   imagesTotal: number
+  /** When the run's video is pre-scheduled to auto-publish (epoch ms). */
+  publishScheduledAt?: number | null
 }
 
 type Listener = (info: RunInfo | null) => void

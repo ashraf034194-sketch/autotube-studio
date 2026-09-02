@@ -118,8 +118,8 @@ const PLAYGROUND_STEPS: [string, string][] = [
     "Google's own official page — the link above opens it in a new tab."
   ],
   [
-    'Paste the scope & press "Authorize APIs"',
-    'In the "Input your own scopes" box (bottom-left of step 1), paste the scope shown below, then press Authorize APIs.'
+    'Paste the scopes & press "Authorize APIs"',
+    'In the "Input your own scopes" box (bottom-left of step 1), paste BOTH scopes shown below (one paste, space-separated), then press Authorize APIs.'
   ],
   [
     'Sign in & press "Allow"',
@@ -277,9 +277,37 @@ export function YoutubePublish({
 
   // ── AI actions ──
 
+  /** Safe JSON fetch — a gateway/proxy timeout returns an HTML error page
+   *  ("Unexpected token '<'"); turn that into a friendly message instead. */
+  const fetchJsonSafe = useCallback(async (
+    url: string,
+    init?: RequestInit
+  ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> => {
+    const res = await fetch(url, init)
+    const raw = await res.text()
+    let data: Record<string, unknown> = {}
+    const trimmed = raw.trim()
+    if (trimmed.startsWith('<')) {
+      throw new Error(
+        'The request took too long and a proxy cut it off — press the button again (it usually works on retry).'
+      )
+    }
+    try {
+      data = trimmed ? (JSON.parse(trimmed) as Record<string, unknown>) : {}
+    } catch {
+      throw new Error('The server answered in an unexpected format — try again.')
+    }
+    return { ok: res.ok, status: res.status, data }
+  }, [])
+
+  /** 2-min overall deadline for one thumbnail generation (image gen can
+   *  take 30-90s — the POST returns instantly, this polls the progress). */
+  const THUMB_POLL_MS = 2500
+  const THUMB_DEADLINE_MS = 3 * 60_000
+
   const generateThumbnail = useCallback(
     async (text: string, concept: string): Promise<void> => {
-      const res = await fetch('/api/youtube/thumbnail', {
+      const { data: start } = await fetchJsonSafe('/api/youtube/thumbnail', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -288,21 +316,38 @@ export function YoutubePublish({
           concept: concept.trim()
         })
       })
-      const data = (await res.json()) as {
-        ok?: boolean
-        url?: string
-        path?: string
-        bytes?: number
-        error?: string
+      const version = (start as { version?: string }).version
+      if (start.ok !== true || !version) {
+        throw new Error((start as { error?: string }).error || 'Thumbnail generation failed to start.')
       }
-      if (!res.ok || data.ok !== true || !data.url || !data.path) {
-        throw new Error(data.error || 'Thumbnail generation failed.')
+
+      // Poll until done — every response is instant, no gateway timeouts.
+      const deadline = Date.now() + THUMB_DEADLINE_MS
+      for (;;) {
+        await new Promise((r) => setTimeout(r, THUMB_POLL_MS))
+        const { data: poll, ok: pollOk } = await fetchJsonSafe(
+          `/api/youtube/thumbnail?jobId=${encodeURIComponent(videoJobId)}&v=${encodeURIComponent(version)}&status=1`
+        )
+        if (poll.pending === true) {
+          if (Date.now() > deadline) {
+            throw new Error('Thumbnail generation timed out — try again.')
+          }
+          continue
+        }
+        if (!pollOk || poll.ok !== true) {
+          throw new Error((poll as { error?: string }).error || 'Thumbnail generation failed.')
+        }
+        const done = poll as { url?: string; path?: string; bytes?: number }
+        if (!done.url || !done.path) {
+          throw new Error('Thumbnail generation failed — missing file.')
+        }
+        setThumbUrl(done.url)
+        setThumbPath(done.path)
+        setThumbBytes(done.bytes ?? null)
+        return
       }
-      setThumbUrl(data.url)
-      setThumbPath(data.path)
-      setThumbBytes(data.bytes ?? null)
     },
-    [videoJobId]
+    [videoJobId, fetchJsonSafe]
   )
 
   const autoSeo = useCallback(async () => {
@@ -315,17 +360,17 @@ export function YoutubePublish({
     setSeoPhase('seo')
     let pack: SeoPack | null = null
     try {
-      const res = await fetch('/api/youtube/seo', {
+      const { data, ok } = await fetchJsonSafe('/api/youtube/seo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ script: script.slice(0, 40_000), durationSeconds })
       })
-      const data = (await res.json()) as { ok?: boolean; source?: 'llm' | 'fallback'; pack?: SeoPack; error?: string }
-      if (!res.ok || data.ok !== true || !data.pack) {
-        throw new Error(data.error || 'SEO generation failed.')
+      const seoData = data as { ok?: boolean; source?: 'llm' | 'fallback'; pack?: SeoPack; error?: string }
+      if (!ok || seoData.ok !== true || !seoData.pack) {
+        throw new Error(seoData.error || 'SEO generation failed.')
       }
-      pack = data.pack
-      setSeoSource(data.source ?? null)
+      pack = seoData.pack
+      setSeoSource(seoData.source ?? null)
       setTitle(pack.title.slice(0, 100))
       setDescription(pack.description.slice(0, 4900))
       setTags(pack.tags.join(', '))
@@ -348,7 +393,7 @@ export function YoutubePublish({
     } finally {
       setSeoPhase(null)
     }
-  }, [seoPhase, script, durationSeconds, generateThumbnail])
+  }, [seoPhase, script, durationSeconds, generateThumbnail, fetchJsonSafe])
 
   const regenerateThumbnail = useCallback(async () => {
     if (seoPhase) return
@@ -582,7 +627,7 @@ export function YoutubePublish({
         ))}
       </ol>
       <p className="text-[11px] text-muted-foreground">
-        Scope to paste in step 2:{' '}
+        Scopes to paste in step 2:{' '}
         <code
           className="cursor-pointer rounded bg-muted px-1.5 py-0.5 text-[10px] break-all"
           title="Click to select, then copy"
@@ -594,6 +639,7 @@ export function YoutubePublish({
             sel?.addRange(range)
           }}
         >
+          https://www.googleapis.com/auth/youtube.upload
           https://www.googleapis.com/auth/youtube.force-ssl
         </code>
       </p>

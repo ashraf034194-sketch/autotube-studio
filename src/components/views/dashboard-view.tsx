@@ -5,6 +5,7 @@ import { motion } from 'framer-motion'
 import {
   ArrowRight,
   BookOpen,
+  CalendarClock,
   Check,
   Clapperboard,
   ImageIcon,
@@ -173,6 +174,20 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
                     ? 'Open the studio page to watch it and publish to YouTube.'
                     : run.error ?? 'The pipeline hit an error.'}
               </CardDescription>
+              {run.publishScheduledAt != null && (
+                <p className="mt-1 flex items-center gap-1.5 text-xs font-medium text-neon">
+                  <CalendarClock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  Auto-publish{' '}
+                  {run.publishScheduledAt > Date.now() ? 'goes live' : 'went live'}{' '}
+                  {new Date(run.publishScheduledAt).toLocaleString(undefined, {
+                    month: 'short',
+                    day: 'numeric',
+                    hour: 'numeric',
+                    minute: '2-digit'
+                  })}{' '}
+                  — uploads run on the server.
+                </p>
+              )}
             </CardHeader>
             <CardContent className="space-y-3 pt-0">
               {imgPct !== null && run.status !== 'completed' && run.status !== 'failed' && (

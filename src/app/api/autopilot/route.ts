@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { randomUUID } from 'crypto'
+import { db } from '@/lib/db'
+import type { PublishPlan } from '@/lib/autopilot/types'
 // ── Direct route-handler imports (same process, shared disk artifacts) ───────
 //
 // The autopilot orchestrator drives the EXISTING battle-tested pipeline
@@ -610,6 +612,7 @@ export async function POST(req: NextRequest) {
   let body: {
     transcript?: string
     settings?: Partial<AutopilotSettings>
+    publishPlan?: { scheduledAt?: string; privacy?: string }
   }
   try {
     body = await req.json()
@@ -710,6 +713,51 @@ export async function POST(req: NextRequest) {
     )
   }
 
+  // ── Pre-set publish plan (the user picks the upload time BEFORE the run) ──
+  // Full hands-off flow: settings + script + schedule → Start → the tab can
+  // close; the run finishes server-side and the finalize step schedules the
+  // upload (SQLite row → the boot-time scheduler uploads at the exact time).
+  let publishPlan: PublishPlan | undefined
+  if (body.publishPlan?.scheduledAt) {
+    const parsed = new Date(body.publishPlan.scheduledAt)
+    if (Number.isNaN(parsed.getTime())) {
+      return NextResponse.json(
+        { error: 'Invalid publish schedule — send scheduledAt as an ISO timestamp.' },
+        { status: 400 }
+      )
+    }
+    if (parsed.getTime() < Date.now() - 5 * 60_000) {
+      return NextResponse.json(
+        { error: 'The publish schedule is in the past — pick a future date and time.' },
+        { status: 400 }
+      )
+    }
+    // The channel must be connected BEFORE starting a scheduled run (honest
+    // failure up front — same rule as the manual schedule route).
+    const yt = await db.youtubeSettings.findUnique({ where: { id: 'singleton' } })
+    if (!yt) {
+      return NextResponse.json(
+        {
+          error:
+            'Connect your YouTube channel first — open the YouTube Connect page (one-time, zero-setup key).' +
+            ' Then schedule the run.'
+        },
+        { status: 400 }
+      )
+    }
+    const privacy: PublishPlan['privacy'] =
+      body.publishPlan.privacy === 'unlisted' || body.publishPlan.privacy === 'private'
+        ? body.publishPlan.privacy
+        : body.publishPlan.privacy === 'public'
+          ? 'public'
+          : (yt.defaultPrivacy as PublishPlan['privacy']) || 'public'
+    publishPlan = {
+      scheduledAt: parsed.getTime(),
+      privacy,
+      createdAt: Date.now()
+    }
+  }
+
   // ── MULTI-USER: unlimited concurrent runs ──
   // The old "one active autopilot at a time" gate was removed at the owner's
   // request — every user gets their own job (keyed by id in the shared store).
@@ -727,6 +775,7 @@ export async function POST(req: NextRequest) {
     status: 'running',
     createdAt: Date.now(),
     settings,
+    ...(publishPlan ? { publishPlan } : {}),
     stages: makeStages(),
     live: {
       voiceover: {
@@ -807,6 +856,8 @@ export async function GET(req: NextRequest) {
     createdAt: job.createdAt,
     doneAt: job.doneAt,
     settings: job.settings,
+    ...(job.publishPlan ? { publishPlan: job.publishPlan } : {}),
+    ...(job.publish ? { publish: job.publish } : {}),
     stages: job.stages,
     live: job.live,
     artifacts: job.artifacts,
