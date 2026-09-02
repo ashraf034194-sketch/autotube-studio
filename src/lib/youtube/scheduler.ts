@@ -47,6 +47,7 @@ async function processUploadRow(row: {
   tags: string | null
   privacy: string
   categoryId: string
+  thumbnailPath: string | null
   attempts: number
 }): Promise<void> {
   const settings = await prisma.youtubeSettings.findUnique({ where: { id: 'singleton' } })
@@ -71,7 +72,8 @@ async function processUploadRow(row: {
           row.privacy === 'unlisted' || row.privacy === 'private'
             ? (row.privacy as 'unlisted' | 'private')
             : 'public',
-        categoryId: row.categoryId
+        categoryId: row.categoryId,
+        thumbnailPath: row.thumbnailPath ?? undefined
       }
     )
     await prisma.scheduledUpload.update({

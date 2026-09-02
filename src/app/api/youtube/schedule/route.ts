@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import fs from 'fs'
+import path from 'path'
 import { db } from '@/lib/db'
 import { getVideoCompressedOutputPath, getVideoOutputPath } from '@/lib/video-assembly'
+import { THUMBNAIL_ROOT } from '@/lib/youtube/thumbnail'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -11,8 +13,9 @@ export const dynamic = 'force-dynamic'
  *
  *  GET              — list scheduled uploads (newest first, limit 25)
  *  POST             — schedule one: { videoJobId, variant?, title, description?,
- *                     tags?, privacy?, categoryId?, scheduledAt? (ISO — omit for
- *                     "upload now") }. The video file must already exist.
+ *                     tags?, privacy?, categoryId?, thumbnailPath?, scheduledAt?
+ *                     (ISO — omit for "upload now") }. The video file must
+ *                     already exist.
  *  DELETE ?id=…     — cancel a still-pending upload.
  *
  * The row is persisted in SQLite; the background scheduler
@@ -43,6 +46,7 @@ export async function POST(req: NextRequest) {
     tags?: string
     privacy?: string
     categoryId?: string
+    thumbnailPath?: string
     scheduledAt?: string
   }
   try {
@@ -106,6 +110,21 @@ export async function POST(req: NextRequest) {
     ? (body.categoryId as string)
     : '27'
 
+  // Optional AI viral thumbnail — accept ONLY files inside the thumbnails
+  // root (the upload lib re-checks size/limits at upload time).
+  let thumbnailPath: string | null = null
+  if (body.thumbnailPath) {
+    const candidate = body.thumbnailPath.trim()
+    const resolved = path.resolve(candidate)
+    if (
+      resolved.startsWith(THUMBNAIL_ROOT + path.sep) &&
+      fs.existsSync(resolved) &&
+      fs.statSync(resolved).size > 1024
+    ) {
+      thumbnailPath = resolved
+    }
+  }
+
   const row = await db.scheduledUpload.create({
     data: {
       videoJobId,
@@ -116,6 +135,7 @@ export async function POST(req: NextRequest) {
       tags: (body.tags ?? '').slice(0, 300) || null,
       privacy,
       categoryId,
+      thumbnailPath,
       scheduledAt,
       status: 'pending'
     }

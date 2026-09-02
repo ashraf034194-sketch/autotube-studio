@@ -37,6 +37,9 @@ export interface YoutubeUploadSpec {
   tags?: string[]
   privacy: 'public' | 'unlisted' | 'private'
   categoryId?: string
+  /** OPTIONAL — AI-generated viral thumbnail (1280×720 JPEG ≤2MB) from
+   *  /api/youtube/thumbnail. Used instead of the frame-extract fallback. */
+  thumbnailPath?: string
 }
 
 export interface UploadedVideo {
@@ -189,18 +192,53 @@ export async function uploadVideo(
     )
   }
 
-  // Step 3 — best-effort thumbnail (frame ~1s in). Failure is non-fatal.
+  // Step 3 — best-effort thumbnail: the AI-generated viral one when present,
+  // else a frame extracted from the video. Failure is non-fatal (an unverified
+  // channel simply can't set custom thumbnails — the video still uploads).
   let thumbnailSet = false
   try {
-    thumbnailSet = await setThumbnail(accessToken, uploaded.id, spec.filePath)
+    if (spec.thumbnailPath) {
+      thumbnailSet = await setThumbnailFromFile(accessToken, uploaded.id, spec.thumbnailPath)
+    }
+    if (!thumbnailSet) {
+      thumbnailSet = await setThumbnailFromVideoFrame(accessToken, uploaded.id, spec.filePath)
+    }
   } catch {
     /* thumbnail optional — quota/scope differences are fine */
   }
   return { videoId: uploaded.id, url: `https://www.youtube.com/watch?v=${uploaded.id}`, thumbnailSet }
 }
 
-/** Extract a thumbnail frame with ffmpeg and attach it to the video. */
-async function setThumbnail(
+/** POST a ready-made JPEG (the AI viral thumbnail) to the video. */
+async function setThumbnailFromFile(
+  accessToken: string,
+  videoId: string,
+  imagePath: string
+): Promise<boolean> {
+  const fsPromises = await import('fs')
+  if (!fsPromises.existsSync(imagePath)) return false
+  const stat = fsPromises.statSync(imagePath)
+  if (stat.size < 1024 || stat.size > 2 * 1024 * 1024) return false // YouTube's 2MB limit
+  const body = fsPromises.readFileSync(imagePath)
+  const res = await fetch(
+    `${API_BASE()}/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(videoId)}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'image/jpeg',
+        'Content-Length': String(body.length)
+      },
+      body: new Uint8Array(body),
+      signal: AbortSignal.timeout(60_000)
+    }
+  )
+  return res.ok
+}
+
+/** Extract a thumbnail frame with ffmpeg and attach it to the video
+ *  (fallback when no AI thumbnail was generated). */
+async function setThumbnailFromVideoFrame(
   accessToken: string,
   videoId: string,
   videoPath: string

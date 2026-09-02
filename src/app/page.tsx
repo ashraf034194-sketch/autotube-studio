@@ -3517,6 +3517,10 @@ function CompletionPanel({
             .join(' ')
             .slice(0, 300)
         }
+        script={a.rewrittenScript ?? ''}
+        durationSeconds={
+          a.voiceover?.durationSeconds ?? video.videoDuration ?? undefined
+        }
         originalSizeBytes={video.fileSize}
       />
 

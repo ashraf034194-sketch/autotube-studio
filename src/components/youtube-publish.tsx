@@ -6,8 +6,10 @@ import {
   CalendarClock,
   Check,
   ExternalLink,
+  Image as ImageIcon,
   Loader2,
   Play,
+  Sparkles,
   Unplug,
   Youtube
 } from 'lucide-react'
@@ -21,17 +23,25 @@ import { formatMb } from '@/components/video-download-buttons'
 /**
  * Publish-to-YouTube card (completion panel).
  *
- * One-time channel connection (Client ID + Secret + Refresh Token — steps in
- * the collapsible guide), then every future upload is headless:
+ * Full automation chain, all server-side:
  *
- *   POST /api/youtube/schedule { videoJobId, …, scheduledAt? }
- *     → row persisted in SQLite
- *     → the background scheduler (src/lib/youtube/scheduler.ts, started at
- *       server boot via instrumentation) uploads at the scheduled time
- *       SERVER-SIDE — the laptop can be off.
+ *   1. ⚡ AUTO SEO    — POST /api/youtube/seo turns the finished video's
+ *                      narration script into a complete SEO pack (viral title,
+ *                      description with ⏱ chapter timestamps computed from the
+ *                      real duration, 15-20 tags, hashtags, category, thumbnail
+ *                      text + background concept).
+ *   2. ⚡ THUMBNAIL   — POST /api/youtube/thumbnail paints an AI background
+ *                      (from the concept) and burns the giant outlined ALL-CAPS
+ *                      text onto it → 1280×720 JPEG under the 2MB limit.
+ *   3. SCHEDULE       — POST /api/youtube/schedule { …, thumbnailPath } → row
+ *                      in SQLite → the background scheduler
+ *                      (src/lib/youtube/scheduler.ts, started at server boot)
+ *                      uploads at the chosen time SERVER-SIDE — the laptop can
+ *                      be off. Channel connection (Client ID + Secret +
+ *                      Refresh Token — steps in the collapsible guide) is a
+ *                      ONE-TIME setup; every future upload is headless.
  *
- * This component only renders the form and polls
- * GET /api/youtube/schedule for live status. All real work is server-side.
+ * Steps 1-2 need no credentials (content prep) — only the final upload does.
  */
 
 interface YtSettings {
@@ -53,6 +63,17 @@ interface ScheduledRow {
   error?: string | null
   attempts: number
   uploadedAt?: string | null
+}
+
+interface SeoPack {
+  title: string
+  description: string
+  tags: string[]
+  hashtags: string[]
+  chapters: { time: string; label: string }[]
+  categoryId: string
+  thumbnailText: string
+  thumbnailConcept: string
 }
 
 const STEPS: [string, string][] = [
@@ -78,11 +99,17 @@ export function YoutubePublish({
   videoJobId,
   suggestedTitle,
   suggestedDescription,
+  script,
+  durationSeconds,
   originalSizeBytes
 }: {
   videoJobId: string
   suggestedTitle: string
   suggestedDescription: string
+  /** The finished video's narration script — input for the AI SEO pack. */
+  script: string
+  /** Real video duration in seconds — anchors the chapter timestamps. */
+  durationSeconds?: number
   originalSizeBytes?: number
 }) {
   const [settings, setSettings] = useState<YtSettings | null>(null)
@@ -96,11 +123,22 @@ export function YoutubePublish({
   const [title, setTitle] = useState(suggestedTitle.slice(0, 100))
   const [description, setDescription] = useState(suggestedDescription.slice(0, 4900))
   const [tags, setTags] = useState('')
+  const [categoryId, setCategoryId] = useState('27')
   const [privacy, setPrivacy] = useState<'public' | 'unlisted' | 'private'>('public')
   const [variant, setVariant] = useState<'original' | 'compressed'>('original')
   const [when, setWhen] = useState('')
   const [scheduling, setScheduling] = useState(false)
   const [scheduleError, setScheduleError] = useState<string | null>(null)
+
+  // ── AI SEO + viral thumbnail state ──
+  const [seoPhase, setSeoPhase] = useState<'seo' | 'thumb' | null>(null)
+  const [seoError, setSeoError] = useState<string | null>(null)
+  const [seoSource, setSeoSource] = useState<'llm' | 'fallback' | null>(null)
+  const [thumbText, setThumbText] = useState('')
+  const [thumbConcept, setThumbConcept] = useState('')
+  const [thumbUrl, setThumbUrl] = useState<string | null>(null)
+  const [thumbPath, setThumbPath] = useState<string | null>(null)
+  const [thumbBytes, setThumbBytes] = useState<number | null>(null)
 
   const [uploads, setUploads] = useState<ScheduledRow[]>([])
   const [compressedBytes, setCompressedBytes] = useState<number | null>(null)
@@ -160,6 +198,96 @@ export function YoutubePublish({
     }
   }, [active, refresh])
 
+  // ── AI actions ──
+
+  const generateThumbnail = useCallback(
+    async (text: string, concept: string): Promise<void> => {
+      const res = await fetch('/api/youtube/thumbnail', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          videoJobId,
+          text: text.trim(),
+          concept: concept.trim()
+        })
+      })
+      const data = (await res.json()) as {
+        ok?: boolean
+        url?: string
+        path?: string
+        bytes?: number
+        error?: string
+      }
+      if (!res.ok || data.ok !== true || !data.url || !data.path) {
+        throw new Error(data.error || 'Thumbnail generation failed.')
+      }
+      setThumbUrl(data.url)
+      setThumbPath(data.path)
+      setThumbBytes(data.bytes ?? null)
+    },
+    [videoJobId]
+  )
+
+  const autoSeo = useCallback(async () => {
+    if (seoPhase) return
+    if (!script || script.trim().length < 50) {
+      setSeoError('No narration script available for this video.')
+      return
+    }
+    setSeoError(null)
+    setSeoPhase('seo')
+    let pack: SeoPack | null = null
+    try {
+      const res = await fetch('/api/youtube/seo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ script: script.slice(0, 40_000), durationSeconds })
+      })
+      const data = (await res.json()) as { ok?: boolean; source?: 'llm' | 'fallback'; pack?: SeoPack; error?: string }
+      if (!res.ok || data.ok !== true || !data.pack) {
+        throw new Error(data.error || 'SEO generation failed.')
+      }
+      pack = data.pack
+      setSeoSource(data.source ?? null)
+      setTitle(pack.title.slice(0, 100))
+      setDescription(pack.description.slice(0, 4900))
+      setTags(pack.tags.join(', '))
+      setCategoryId(pack.categoryId)
+      setThumbText(pack.thumbnailText)
+      setThumbConcept(pack.thumbnailConcept)
+    } catch (err) {
+      setSeoError(err instanceof Error ? err.message : 'SEO generation failed.')
+      setSeoPhase(null)
+      return
+    }
+    // thumbnail right after the pack (same click, honest progress)
+    setSeoPhase('thumb')
+    try {
+      await generateThumbnail(pack.thumbnailText, pack.thumbnailConcept)
+    } catch (err) {
+      setSeoError(
+        `${err instanceof Error ? err.message : 'Thumbnail generation failed.'} (SEO pack is still filled in — retry the thumbnail below.)`
+      )
+    } finally {
+      setSeoPhase(null)
+    }
+  }, [seoPhase, script, durationSeconds, generateThumbnail])
+
+  const regenerateThumbnail = useCallback(async () => {
+    if (seoPhase) return
+    setSeoError(null)
+    setSeoPhase('thumb')
+    try {
+      await generateThumbnail(thumbText, thumbConcept)
+    } catch (err) {
+      setSeoError(err instanceof Error ? err.message : 'Thumbnail generation failed.')
+    } finally {
+      setSeoPhase(null)
+    }
+  }, [seoPhase, thumbText, thumbConcept, generateThumbnail])
+
+  // ── channel connection ──
+
   const connect = useCallback(async () => {
     setConnecting(true)
     setConnectError(null)
@@ -208,6 +336,8 @@ export function YoutubePublish({
             description,
             tags,
             privacy,
+            categoryId,
+            ...(thumbPath ? { thumbnailPath: thumbPath } : {}),
             ...(mode === 'at' ? { scheduledAt: new Date(when).toISOString() } : {})
           })
         })
@@ -220,7 +350,7 @@ export function YoutubePublish({
         setScheduling(false)
       }
     },
-    [scheduling, when, videoJobId, variant, title, description, tags, privacy, refresh]
+    [scheduling, when, videoJobId, variant, title, description, tags, privacy, categoryId, thumbPath, refresh]
   )
 
   const cancel = useCallback(
@@ -234,6 +364,7 @@ export function YoutubePublish({
   )
 
   const connected = settings?.connected === true
+  const seoBusy = seoPhase !== null
 
   return (
     <div className="space-y-3 rounded-lg border bg-background/60 p-4">
@@ -248,7 +379,7 @@ export function YoutubePublish({
             <p className="text-xs text-muted-foreground">
               {connected
                 ? settings?.channelTitle || 'Channel connected'
-                : 'Schedule an automatic upload to your channel.'}
+                : 'AI SEO + thumbnail now · connect the channel to upload.'}
             </p>
           </div>
         </div>
@@ -360,121 +491,229 @@ export function YoutubePublish({
         </div>
       )}
 
-      {/* Schedule form (connected) */}
-      {connected && (
-        <div className="space-y-2.5">
-          <div className="space-y-1">
-            <Label htmlFor="yt-title" className="text-xs">Title</Label>
-            <Input
-              id="yt-title"
-              value={title}
-              maxLength={100}
-              onChange={(e) => setTitle(e.target.value)}
-              className="h-9 text-sm"
-            />
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor="yt-desc" className="text-xs">
-              Description <span className="text-muted-foreground">(optional)</span>
-            </Label>
-            <Textarea
-              id="yt-desc"
-              value={description}
-              rows={2}
-              maxLength={4900}
-              onChange={(e) => setDescription(e.target.value)}
-              className="text-sm"
-            />
-          </div>
-          <div className="grid gap-2 sm:grid-cols-2">
-            <div className="space-y-1">
-              <Label htmlFor="yt-privacy" className="text-xs">Visibility</Label>
-              <select
-                id="yt-privacy"
-                value={privacy}
-                onChange={(e) => setPrivacy(e.target.value as 'public' | 'unlisted' | 'private')}
-                className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-              >
-                <option value="public">Public</option>
-                <option value="unlisted">Unlisted</option>
-                <option value="private">Private</option>
-              </select>
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="yt-variant" className="text-xs">File</Label>
-              <select
-                id="yt-variant"
-                value={variant}
-                onChange={(e) => setVariant(e.target.value as 'original' | 'compressed')}
-                className="h-9 w-full rounded-md border bg-background px-3 text-sm"
-              >
-                <option value="original">
-                  Original{originalSizeBytes ? ` · ${formatMb(originalSizeBytes)}` : ''}
-                </option>
-                {compressedBytes ? (
-                  <option value="compressed">Compressed · {formatMb(compressedBytes)}</option>
-                ) : null}
-              </select>
-            </div>
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor="yt-tags" className="text-xs">
-              Tags <span className="text-muted-foreground">(comma separated, optional)</span>
-            </Label>
-            <Input
-              id="yt-tags"
-              value={tags}
-              onChange={(e) => setTags(e.target.value)}
-              placeholder="documentary, nature, story"
-              className="h-9 text-sm"
-            />
-          </div>
-          <div className="grid gap-2 sm:grid-cols-2">
-            <div className="space-y-1">
-              <Label htmlFor="yt-when" className="text-xs">Upload at</Label>
-              <Input
-                id="yt-when"
-                type="datetime-local"
-                value={when}
-                onChange={(e) => setWhen(e.target.value)}
-                className="h-9 text-sm"
-              />
-            </div>
-            <div className="flex items-end gap-2">
-              <Button
-                type="button"
-                size="sm"
-                className="h-9 flex-1"
-                disabled={scheduling || !title.trim()}
-                onClick={() => void schedule('now')}
-              >
-                <Play className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                Upload now
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-9 flex-1"
-                disabled={scheduling || !when || !title.trim()}
-                onClick={() => void schedule('at')}
-              >
-                <CalendarClock className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                Schedule
-              </Button>
-            </div>
-          </div>
-          {scheduleError && (
-            <p className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive" role="alert">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {scheduleError}
+      {/* ── AI SEO + viral thumbnail (works before connecting) ── */}
+      <div className="space-y-2.5 rounded-md border bg-muted/30 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h5 className="text-xs font-semibold">AI SEO &amp; thumbnail</h5>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+              One click → viral title, description with ⏱ chapters, tags + custom 1280×720 thumbnail.
             </p>
-          )}
-          <p className="text-[11px] text-muted-foreground">
-            Uploads run on the server — your laptop can be off. ~6 uploads/day (Google quota).
-          </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {seoSource === 'llm' && (
+              <Badge variant="outline" className="border-emerald-500/25 bg-emerald-500/10 text-[10px] text-emerald-500">
+                <Check className="mr-1 h-3 w-3" aria-hidden="true" />
+                SEO pack
+              </Badge>
+            )}
+            <Button
+              type="button"
+              size="sm"
+              className="h-9"
+              disabled={seoBusy || !script || script.trim().length < 50}
+              onClick={() => void autoSeo()}
+            >
+              {seoPhase === 'seo' ? (
+                <>
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  Writing SEO…
+                </>
+              ) : seoPhase === 'thumb' ? (
+                <>
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  Painting thumbnail…
+                </>
+              ) : (
+                <>
+                  <Sparkles className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                  Auto generate
+                </>
+              )}
+            </Button>
+          </div>
         </div>
-      )}
+        {seoError && (
+          <p className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive" role="alert">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {seoError}
+          </p>
+        )}
+        {seoSource === 'fallback' && (
+          <p className="text-[11px] text-amber-600 dark:text-amber-500">
+            AI writer was busy — a basic pack was filled in locally. You can edit or retry.
+          </p>
+        )}
+
+        {/* Thumbnail preview + regenerate */}
+        {(thumbUrl || seoPhase === 'thumb') && (
+          <div className="space-y-2">
+            {thumbUrl ? (
+              <img
+                src={thumbUrl}
+                alt="AI-generated viral thumbnail preview"
+                className="aspect-video w-full rounded-md border object-cover"
+              />
+            ) : (
+              <div className="flex aspect-video w-full items-center justify-center rounded-md border bg-muted/50">
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <ImageIcon className="h-4 w-4" aria-hidden="true" />
+                  Painting your thumbnail…
+                </div>
+              </div>
+            )}
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="min-w-0 flex-1 space-y-1">
+                <Label htmlFor="yt-thumb-text" className="text-xs">
+                  Thumbnail text <span className="text-muted-foreground">(edit + regenerate)</span>
+                </Label>
+                <Input
+                  id="yt-thumb-text"
+                  value={thumbText}
+                  maxLength={40}
+                  onChange={(e) => setThumbText(e.target.value.toUpperCase())}
+                  className="h-9 text-sm"
+                />
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-9"
+                disabled={seoBusy || !thumbText.trim()}
+                onClick={() => void regenerateThumbnail()}
+              >
+                <ImageIcon className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                Regenerate
+              </Button>
+            </div>
+            {thumbBytes ? (
+              <p className="text-[11px] text-muted-foreground">
+                1280×720 · {(thumbBytes / 1024).toFixed(0)}KB · uploaded with the video
+              </p>
+            ) : null}
+          </div>
+        )}
+      </div>
+
+      {/* ── Publish form (fields editable; buttons need a connected channel) ── */}
+      <div className="space-y-2.5">
+        <div className="space-y-1">
+          <Label htmlFor="yt-title" className="text-xs">Title</Label>
+          <Input
+            id="yt-title"
+            value={title}
+            maxLength={100}
+            onChange={(e) => setTitle(e.target.value)}
+            className="h-9 text-sm"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="yt-desc" className="text-xs">
+            Description <span className="text-muted-foreground">(chapters auto-timestamped)</span>
+          </Label>
+          <Textarea
+            id="yt-desc"
+            value={description}
+            rows={4}
+            maxLength={4900}
+            onChange={(e) => setDescription(e.target.value)}
+            className="text-sm"
+          />
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="space-y-1">
+            <Label htmlFor="yt-privacy" className="text-xs">Visibility</Label>
+            <select
+              id="yt-privacy"
+              value={privacy}
+              onChange={(e) => setPrivacy(e.target.value as 'public' | 'unlisted' | 'private')}
+              className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+            >
+              <option value="public">Public</option>
+              <option value="unlisted">Unlisted</option>
+              <option value="private">Private</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <Label htmlFor="yt-variant" className="text-xs">File</Label>
+            <select
+              id="yt-variant"
+              value={variant}
+              onChange={(e) => setVariant(e.target.value as 'original' | 'compressed')}
+              className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+            >
+              <option value="original">
+                Original{originalSizeBytes ? ` · ${formatMb(originalSizeBytes)}` : ''}
+              </option>
+              {compressedBytes ? (
+                <option value="compressed">Compressed · {formatMb(compressedBytes)}</option>
+              ) : null}
+            </select>
+          </div>
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor="yt-tags" className="text-xs">
+            Tags <span className="text-muted-foreground">(comma separated)</span>
+          </Label>
+          <Input
+            id="yt-tags"
+            value={tags}
+            onChange={(e) => setTags(e.target.value)}
+            placeholder="documentary, nature, story"
+            className="h-9 text-sm"
+          />
+        </div>
+        <div className="grid gap-2 sm:grid-cols-2">
+          <div className="space-y-1">
+            <Label htmlFor="yt-when" className="text-xs">Upload at</Label>
+            <Input
+              id="yt-when"
+              type="datetime-local"
+              value={when}
+              onChange={(e) => setWhen(e.target.value)}
+              className="h-9 text-sm"
+            />
+          </div>
+          <div className="flex items-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              className="h-9 flex-1"
+              disabled={scheduling || !connected || !title.trim()}
+              onClick={() => void schedule('now')}
+            >
+              <Play className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+              Upload now
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-9 flex-1"
+              disabled={scheduling || !connected || !when || !title.trim()}
+              onClick={() => void schedule('at')}
+            >
+              <CalendarClock className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+              Schedule
+            </Button>
+          </div>
+        </div>
+        {!connected && (
+          <p className="text-[11px] text-muted-foreground">
+            Connect your channel above to enable uploading — everything else is ready.
+          </p>
+        )}
+        {scheduleError && (
+          <p className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive" role="alert">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            {scheduleError}
+          </p>
+        )}
+        <p className="text-[11px] text-muted-foreground">
+          Uploads run on the server — your laptop can be off. ~6 uploads/day (Google quota).
+        </p>
+      </div>
 
       {/* This video's scheduled uploads */}
       {mine(uploads).length > 0 && (

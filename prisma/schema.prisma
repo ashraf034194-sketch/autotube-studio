@@ -66,6 +66,9 @@ model ScheduledUpload {
   /** public | unlisted | private */
   privacy        String    @default("public")
   categoryId     String    @default("27")
+  /** OPTIONAL — AI-generated viral thumbnail (1280×720 JPEG) created by
+   *  /api/youtube/thumbnail. Uploaded with the video when present. */
+  thumbnailPath  String?
   scheduledAt    DateTime
   status         String    @default("pending")
   youtubeVideoId String?
