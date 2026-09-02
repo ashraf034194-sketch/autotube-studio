@@ -15,6 +15,7 @@
 
 import { db as prisma } from '../db'
 import { uploadVideo } from './upload'
+import { resolveUploadCredentials } from './oauth'
 
 const TICK_MS = 30_000
 const MAX_ATTEMPTS = 5
@@ -54,12 +55,9 @@ async function processUploadRow(row: {
   if (!settings) return // disconnected since the row was created — leave pending
 
   try {
+    const creds = await resolveUploadCredentials()
     const result = await uploadVideo(
-      {
-        clientId: settings.clientId,
-        clientSecret: settings.clientSecret,
-        refreshToken: settings.refreshToken
-      },
+      creds,
       {
         filePath: row.filePath,
         title: row.title,

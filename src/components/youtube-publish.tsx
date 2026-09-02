@@ -3,12 +3,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
+  ArrowRight,
+  BadgeCheck,
   CalendarClock,
   Check,
   ExternalLink,
   Image as ImageIcon,
+  KeyRound,
   Loader2,
   Play,
+  Search,
   Sparkles,
   Unplug,
   Youtube
@@ -37,18 +41,43 @@ import { formatMb } from '@/components/video-download-buttons'
  *                      in SQLite → the background scheduler
  *                      (src/lib/youtube/scheduler.ts, started at server boot)
  *                      uploads at the chosen time SERVER-SIDE — the laptop can
- *                      be off. Channel connection (Client ID + Secret +
- *                      Refresh Token — steps in the collapsible guide) is a
- *                      ONE-TIME setup; every future upload is headless.
+ *                      be off. Channel connection = channel URL + ONE click:
+ *                      the user pastes their channel link, we look it up from
+ *                      public data, then Google's official page asks for ONE
+ *                      "Allow" (required by Google security — no tool can
+ *                      upload without the owner's one-time permission). After
+ *                      that the refresh token is stored server-side and every
+ *                      future upload is headless. No Client ID / Secret /
+ *                      Token is ever typed by the user (an advanced manual
+ *                      form exists as a fallback).
  *
  * Steps 1-2 need no credentials (content prep) — only the final upload does.
  */
 
 interface YtSettings {
   connected: boolean
+  appConfigured?: boolean
+  authMode?: string
   channelId?: string
   channelTitle?: string
+  channelUrl?: string
+  handle?: string
+  avatar?: string
+  subscribers?: string
+  googleEmail?: string
   defaultPrivacy?: string
+}
+
+/** Public channel info from POST /api/youtube/lookup (no login needed). */
+interface ChannelInfo {
+  channelId: string | null
+  handle: string | null
+  title: string
+  avatar: string | null
+  subscribers: string | null
+  url: string
+  source: 'api' | 'page' | 'parsed'
+  note?: string
 }
 
 interface ScheduledRow {
@@ -76,7 +105,7 @@ interface SeoPack {
   thumbnailConcept: string
 }
 
-const STEPS: [string, string][] = [
+const MANUAL_STEPS: [string, string][] = [
   [
     'console.cloud.google.com',
     'New project → APIs → enable "YouTube Data API v3".'
@@ -114,6 +143,16 @@ export function YoutubePublish({
 }) {
   const [settings, setSettings] = useState<YtSettings | null>(null)
   const [showConnect, setShowConnect] = useState(false)
+
+  // ── one-click connect (channel URL + Google "Allow") ──
+  const [channelInput, setChannelInput] = useState('')
+  const [looking, setLooking] = useState(false)
+  const [lookError, setLookError] = useState<string | null>(null)
+  const [found, setFound] = useState<ChannelInfo | null>(null)
+  const [authWaiting, setAuthWaiting] = useState(false)
+
+  // ── advanced manual connect (tokens — escape hatch) ──
+  const [showManual, setShowManual] = useState(false)
   const [clientId, setClientId] = useState('')
   const [clientSecret, setClientSecret] = useState('')
   const [refreshToken, setRefreshToken] = useState('')
@@ -197,6 +236,35 @@ export function YoutubePublish({
       }
     }
   }, [active, refresh])
+
+  // React to the OAuth landing tab: it postMessages as soon as the channel
+  // is connected (or the sign-in failed / was cancelled).
+  useEffect(() => {
+    const onMessage = (event: MessageEvent): void => {
+      const data = event.data as { type?: string; channelTitle?: string; mismatched?: boolean }
+      if (data?.type === 'autotube-yt-connected') {
+        setAuthWaiting(false)
+        setShowConnect(false)
+        void refresh()
+      } else if (data?.type === 'autotube-yt-error') {
+        setAuthWaiting(false)
+      }
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [refresh])
+
+  // While the Google tab is open, poll settings as a postMessage fallback
+  // (popup messaging can be blocked in some embedded contexts).
+  const connected = settings?.connected === true
+  useEffect(() => {
+    if (!authWaiting || connected) return
+    const poll = setInterval(() => void refresh(), 2500)
+    return () => clearInterval(poll)
+  }, [authWaiting, connected, refresh])
+  useEffect(() => {
+    if (authWaiting && connected) setAuthWaiting(false)
+  }, [authWaiting, connected])
 
   // ── AI actions ──
 
@@ -288,7 +356,54 @@ export function YoutubePublish({
 
   // ── channel connection ──
 
-  const connect = useCallback(async () => {
+  /** Step 1 — identify the channel from PUBLIC data (no login). */
+  const lookup = useCallback(async () => {
+    if (looking) return
+    const input = channelInput.trim()
+    if (!input) {
+      setLookError('Paste your channel link, @handle, or Channel ID first.')
+      return
+    }
+    setLooking(true)
+    setLookError(null)
+    setFound(null)
+    try {
+      const res = await fetch('/api/youtube/lookup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input })
+      })
+      const data = (await res.json()) as { ok?: boolean; channel?: ChannelInfo; error?: string }
+      if (!res.ok || data.ok !== true || !data.channel) {
+        throw new Error(data.error || 'Channel lookup failed.')
+      }
+      setFound(data.channel)
+    } catch (err) {
+      setLookError(err instanceof Error ? err.message : 'Channel lookup failed.')
+    } finally {
+      setLooking(false)
+    }
+  }, [looking, channelInput])
+
+  /** Step 2 — open Google's official "Allow" page (the ONLY manual step;
+   *  required by Google so strangers can't upload to channels they don't
+   *  own). The callback stores the refresh token — fully headless after. */
+  const connectOneClick = useCallback(() => {
+    if (!found) return
+    const params = new URLSearchParams()
+    if (found.channelId) params.set('channelId', found.channelId)
+    if (found.title) params.set('channelTitle', found.title)
+    if (found.handle) params.set('handle', found.handle)
+    if (found.avatar) params.set('avatar', found.avatar)
+    if (found.subscribers) params.set('subscribers', found.subscribers)
+    if (found.url) params.set('channelUrl', found.url)
+    const url = `/api/youtube/oauth/start${params.size ? `?${params.toString()}` : ''}`
+    window.open(url, '_blank', 'noopener,noreferrer')
+    setAuthWaiting(true)
+  }, [found])
+
+  /** Advanced fallback — paste tokens directly (for exotic setups). */
+  const connectManual = useCallback(async () => {
     setConnecting(true)
     setConnectError(null)
     try {
@@ -300,6 +415,7 @@ export function YoutubePublish({
       const data = (await res.json()) as { ok?: boolean; channelTitle?: string; error?: string }
       if (!res.ok || data.ok === false) throw new Error(data.error || 'Verification failed.')
       setShowConnect(false)
+      setShowManual(false)
       setClientId('')
       setClientSecret('')
       setRefreshToken('')
@@ -363,7 +479,6 @@ export function YoutubePublish({
     [refresh]
   )
 
-  const connected = settings?.connected === true
   const seoBusy = seoPhase !== null
 
   return (
@@ -376,10 +491,20 @@ export function YoutubePublish({
           </span>
           <div>
             <h4 className="text-sm font-semibold">Publish to YouTube</h4>
-            <p className="text-xs text-muted-foreground">
-              {connected
-                ? settings?.channelTitle || 'Channel connected'
-                : 'AI SEO + thumbnail now · connect the channel to upload.'}
+            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              {connected && settings?.avatar ? (
+                 
+                <img
+                  src={settings.avatar}
+                  alt=""
+                  className="h-4 w-4 rounded-full object-cover"
+                />
+              ) : null}
+              <span className="truncate">
+                {connected
+                  ? `${settings?.channelTitle || 'Channel connected'}${settings?.subscribers ? ` · ${settings.subscribers}` : ''}`
+                  : 'AI SEO + thumbnail now · connect the channel to upload.'}
+              </span>
             </p>
           </div>
         </div>
@@ -406,88 +531,223 @@ export function YoutubePublish({
         )}
       </div>
 
-      {/* Connect form (not connected) */}
+      {/* Connect flow (not connected): channel URL → lookup → 1-click Allow */}
       {showConnect && !connected && (
         <div className="space-y-3 rounded-md border bg-muted/30 p-3">
-          <details className="group">
-            <summary className="cursor-pointer list-none text-xs font-medium text-muted-foreground hover:text-foreground">
-              How to get these 3 values — one-time, ~5 minutes →
-            </summary>
-            <ol className="mt-2 space-y-2 text-xs leading-relaxed text-muted-foreground">
-              {STEPS.map(([name, detail], i) => (
-                <li key={name} className="flex gap-2">
-                  <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[10px] tabular-nums">
-                    {i + 1}
-                  </span>
-                  <span>
-                    <span className="font-medium text-foreground">{name}</span> — {detail}
-                  </span>
-                </li>
-              ))}
-            </ol>
-          </details>
-          <div className="space-y-2">
-            <div className="space-y-1">
-              <Label htmlFor="yt-client-id" className="text-xs">Client ID</Label>
-              <Input
-                id="yt-client-id"
-                value={clientId}
-                onChange={(e) => setClientId(e.target.value)}
-                placeholder="1234567890-abc.apps.googleusercontent.com"
-                className="h-9 text-xs"
-                autoComplete="off"
-              />
+          {authWaiting ? (
+            <div className="space-y-2 rounded-md border bg-background/70 p-4 text-center" aria-live="polite">
+              <div className="flex justify-center">
+                <Loader2 className="h-5 w-5 animate-spin text-red-500" aria-hidden="true" />
+              </div>
+              <p className="text-sm font-medium">Waiting for Google…</p>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Press <span className="font-medium text-foreground">Allow</span> in the other tab — this card
+                updates by itself when you do.
+              </p>
+              <button
+                type="button"
+                className="text-xs text-muted-foreground underline hover:text-foreground"
+                onClick={() => setAuthWaiting(false)}
+              >
+                Cancel
+              </button>
             </div>
-            <div className="space-y-1">
-              <Label htmlFor="yt-client-secret" className="text-xs">Client Secret</Label>
-              <Input
-                id="yt-client-secret"
-                type="password"
-                value={clientSecret}
-                onChange={(e) => setClientSecret(e.target.value)}
-                placeholder="GOCSPX-…"
-                className="h-9 text-xs"
-                autoComplete="off"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label htmlFor="yt-refresh" className="text-xs">Refresh Token</Label>
-              <Input
-                id="yt-refresh"
-                type="password"
-                value={refreshToken}
-                onChange={(e) => setRefreshToken(e.target.value)}
-                placeholder="1//0g…"
-                className="h-9 text-xs"
-                autoComplete="off"
-              />
-            </div>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            className="h-9 w-full"
-            disabled={connecting || !clientId || !clientSecret || !refreshToken}
-            onClick={() => void connect()}
-          >
-            {connecting ? (
-              <>
-                <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                Verifying…
-              </>
-            ) : (
-              'Save & Connect'
-            )}
-          </Button>
-          {connectError && (
-            <p className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive" role="alert">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              {connectError}
-            </p>
+          ) : (
+            <>
+              <div className="space-y-1">
+                <Label htmlFor="yt-channel-input" className="text-xs">
+                  Channel URL or ID <span className="text-muted-foreground">(paste yours)</span>
+                </Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="yt-channel-input"
+                    value={channelInput}
+                    onChange={(e) => setChannelInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void lookup()
+                    }}
+                    placeholder="youtube.com/@YourChannel · @YourChannel · UCxxxxxxx…"
+                    className="h-9 text-xs"
+                    autoComplete="off"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-9 shrink-0"
+                    disabled={looking || !channelInput.trim()}
+                    onClick={() => void lookup()}
+                  >
+                    {looking ? (
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Search className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    Find
+                  </Button>
+                </div>
+              </div>
+
+              {lookError && (
+                <p className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive" role="alert">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {lookError}
+                </p>
+              )}
+
+              {found && (
+                <div className="space-y-2.5 rounded-md border bg-background/70 p-3">
+                  <div className="flex items-center gap-3">
+                    {found.avatar ? (
+                       
+                      <img
+                        src={found.avatar}
+                        alt={`${found.title} channel avatar`}
+                        className="h-10 w-10 shrink-0 rounded-full border object-cover"
+                      />
+                    ) : (
+                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-red-500/10">
+                        <Youtube className="h-4 w-4 text-red-500" aria-hidden="true" />
+                      </span>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium">{found.title}</p>
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        {[
+                          found.handle ? `@${found.handle}` : null,
+                          found.subscribers
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || found.url}
+                      </p>
+                    </div>
+                    {found.source !== 'parsed' && (
+                      <Badge
+                        variant="outline"
+                        className="border-emerald-500/25 bg-emerald-500/10 text-[10px] text-emerald-500"
+                      >
+                        <BadgeCheck className="mr-1 h-3 w-3" aria-hidden="true" />
+                        Found
+                      </Badge>
+                    )}
+                  </div>
+                  {found.note && (
+                    <p className="text-[11px] leading-relaxed text-amber-600 dark:text-amber-500">{found.note}</p>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-9 w-full"
+                    onClick={connectOneClick}
+                  >
+                    <ArrowRight className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                    Connect this channel — 1 click
+                  </Button>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Google will ask <span className="font-medium text-foreground">one time</span> for permission —
+                    press <span className="font-medium text-foreground">Allow</span> on your channel&apos;s account.
+                    That single click is Google&apos;s security rule (no tool can upload to a channel without the
+                    owner&apos;s one-time Allow). After this, uploads are 100% automatic — no sign-in ever again.
+                  </p>
+                </div>
+              )}
+
+              {settings?.appConfigured === false && (
+                <p className="rounded-md border border-amber-500/25 bg-amber-500/10 p-2 text-[11px] leading-relaxed text-amber-600 dark:text-amber-500">
+                  One-time app setup needed first (admin): press Connect — the page that opens shows the exact
+                  steps. After that, every user connects with just a channel link + 1 click.
+                </p>
+              )}
+
+              <details className="group">
+                <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
+                  <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                  Advanced — connect with tokens instead
+                </summary>
+                <div className="mt-2 space-y-2">
+                  <details className="group">
+                    <summary className="cursor-pointer list-none text-[11px] text-muted-foreground hover:text-foreground">
+                      How to get these 3 values — one-time, ~5 minutes →
+                    </summary>
+                    <ol className="mt-2 space-y-2 text-xs leading-relaxed text-muted-foreground">
+                      {MANUAL_STEPS.map(([name, detail], i) => (
+                        <li key={name} className="flex gap-2">
+                          <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[10px] tabular-nums">
+                            {i + 1}
+                          </span>
+                          <span>
+                            <span className="font-medium text-foreground">{name}</span> — {detail}
+                          </span>
+                        </li>
+                      ))}
+                    </ol>
+                  </details>
+                  <div className="space-y-2">
+                    <div className="space-y-1">
+                      <Label htmlFor="yt-client-id" className="text-xs">Client ID</Label>
+                      <Input
+                        id="yt-client-id"
+                        value={clientId}
+                        onChange={(e) => setClientId(e.target.value)}
+                        placeholder="1234567890-abc.apps.googleusercontent.com"
+                        className="h-9 text-xs"
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="yt-client-secret" className="text-xs">Client Secret</Label>
+                      <Input
+                        id="yt-client-secret"
+                        type="password"
+                        value={clientSecret}
+                        onChange={(e) => setClientSecret(e.target.value)}
+                        placeholder="GOCSPX-…"
+                        className="h-9 text-xs"
+                        autoComplete="off"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="yt-refresh" className="text-xs">Refresh Token</Label>
+                      <Input
+                        id="yt-refresh"
+                        type="password"
+                        value={refreshToken}
+                        onChange={(e) => setRefreshToken(e.target.value)}
+                        placeholder="1//0g…"
+                        className="h-9 text-xs"
+                        autoComplete="off"
+                      />
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-9 w-full"
+                    disabled={connecting || !clientId || !clientSecret || !refreshToken}
+                    onClick={() => void connectManual()}
+                  >
+                    {connecting ? (
+                      <>
+                        <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                        Verifying…
+                      </>
+                    ) : (
+                      'Save & Connect'
+                    )}
+                  </Button>
+                  {connectError && (
+                    <p className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive" role="alert">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      {connectError}
+                    </p>
+                  )}
+                </div>
+              </details>
+
+              <p className="text-[11px] text-muted-foreground">
+                Stored on this server only — uploads stay automatic after restarts.
+              </p>
+            </>
           )}
-          <p className="text-[11px] text-muted-foreground">
-            Stored on this server only — uploads stay automatic after restarts.
-          </p>
         </div>
       )}
 

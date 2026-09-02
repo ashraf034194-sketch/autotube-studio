@@ -1,30 +1,42 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
+import { appClientCredentials } from '@/lib/youtube/oauth'
 import { fetchMyChannel } from '@/lib/youtube/upload'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 /**
- * YouTube channel connection (one-time setup).
+ * YouTube channel connection status.
  *
- *  GET    — connection status (never returns the secrets themselves)
- *  POST   — save credentials { clientId, clientSecret, refreshToken } and
- *           immediately verify them against the real YouTube API (the channel
- *           name/title is stored for honest UI display)
- *  DELETE — disconnect (clears the stored credentials; scheduled uploads stop)
+ *  GET    — connection status (never returns the secrets themselves) +
+ *           appConfigured (one-click connect available?)
+ *  POST   — ADVANCED manual connect { clientId, clientSecret, refreshToken }.
+ *           The normal path is one-click OAuth (/api/youtube/oauth/start) —
+ *           this stays for users who already have tokens from elsewhere.
+ *  DELETE — disconnect (clears stored credentials; scheduled uploads stop)
  *
  * The credentials live in the on-disk SQLite db, so the connection survives
  * server restarts — every future upload is fully headless.
  */
 export async function GET() {
   try {
-    const s = await db.youtubeSettings.findUnique({ where: { id: 'singleton' } })
-    if (!s) return NextResponse.json({ connected: false })
+    const [s, appConfigured] = await Promise.all([
+      db.youtubeSettings.findUnique({ where: { id: 'singleton' } }),
+      Promise.resolve(appClientCredentials() !== null)
+    ])
+    if (!s) return NextResponse.json({ connected: false, appConfigured })
     return NextResponse.json({
       connected: true,
+      appConfigured,
+      authMode: s.authMode,
       channelId: s.channelId,
       channelTitle: s.channelTitle,
+      channelUrl: s.channelUrl,
+      handle: s.handle,
+      avatar: s.avatar,
+      subscribers: s.subscribers,
+      googleEmail: s.googleEmail,
       defaultPrivacy: s.defaultPrivacy,
       connectedAt: s.connectedAt
     })
@@ -52,9 +64,19 @@ export async function POST(req: NextRequest) {
   const clientId = body.clientId?.trim() ?? ''
   const clientSecret = body.clientSecret?.trim() ?? ''
   const refreshToken = body.refreshToken?.trim() ?? ''
-  if (!clientId || !clientSecret || !refreshToken) {
+  if (!refreshToken) {
     return NextResponse.json(
-      { error: 'Client ID, Client Secret and Refresh Token are all required.' },
+      { error: 'Manual connect needs at least a Refresh Token (use one-click connect for the easy path).' },
+      { status: 400 }
+    )
+  }
+  // Client ID/Secret: use the given ones, else the app's env credentials.
+  const envCreds = appClientCredentials()
+  const effectiveClientId = clientId || envCreds?.clientId || ''
+  const effectiveClientSecret = clientSecret || envCreds?.clientSecret || ''
+  if (!effectiveClientId || !effectiveClientSecret) {
+    return NextResponse.json(
+      { error: 'Client ID + Client Secret are required for manual connect (or set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET).' },
       { status: 400 }
     )
   }
@@ -65,21 +87,27 @@ export async function POST(req: NextRequest) {
 
   // Verify against the real API BEFORE saving anything misleading.
   try {
-    const channel = await fetchMyChannel({ clientId, clientSecret, refreshToken })
+    const channel = await fetchMyChannel({
+      clientId: effectiveClientId,
+      clientSecret: effectiveClientSecret,
+      refreshToken
+    })
     await db.youtubeSettings.upsert({
       where: { id: 'singleton' },
       create: {
         id: 'singleton',
-        clientId,
-        clientSecret,
+        authMode: 'manual',
+        clientId: effectiveClientId,
+        clientSecret: effectiveClientSecret,
         refreshToken,
         channelId: channel.channelId,
         channelTitle: channel.channelTitle,
         defaultPrivacy
       },
       update: {
-        clientId,
-        clientSecret,
+        authMode: 'manual',
+        clientId: effectiveClientId,
+        clientSecret: effectiveClientSecret,
         refreshToken,
         channelId: channel.channelId,
         channelTitle: channel.channelTitle,

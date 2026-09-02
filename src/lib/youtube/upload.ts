@@ -96,12 +96,13 @@ export async function getAccessToken(creds: YoutubeCredentials): Promise<string>
 
 // ── channel lookup (connection test + honest channel name in the UI) ────────
 
-export async function fetchMyChannel(
-  creds: YoutubeCredentials
+/** Channel for an ACCESS token directly (used by the OAuth callback right
+ *  after the code exchange — no refresh round-trip needed). */
+export async function fetchMyChannelWithToken(
+  accessToken: string
 ): Promise<{ channelId: string; channelTitle: string }> {
-  const token = await getAccessToken(creds)
   const res = await fetch(`${API_BASE()}/youtube/v3/channels?part=snippet&mine=true`, {
-    headers: { Authorization: `Bearer ${token}` },
+    headers: { Authorization: `Bearer ${accessToken}` },
     signal: AbortSignal.timeout(30_000)
   })
   const data = (await res.json().catch(() => ({}))) as {
@@ -114,6 +115,13 @@ export async function fetchMyChannel(
   const ch = data.items?.[0]
   if (!ch?.id) throw new Error('No channel found for this Google account.')
   return { channelId: ch.id, channelTitle: ch.snippet?.title ?? 'Your channel' }
+}
+
+export async function fetchMyChannel(
+  creds: YoutubeCredentials
+): Promise<{ channelId: string; channelTitle: string }> {
+  const token = await getAccessToken(creds)
+  return fetchMyChannelWithToken(token)
 }
 
 // ── resumable video upload ──────────────────────────────────────────────────

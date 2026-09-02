@@ -36,16 +36,36 @@ model Post {
 // uploads and channel credentials SURVIVE a dev-server restart — the
 // scheduler (src/lib/youtube/scheduler.ts) re-reads them on every tick.
 
-/** Singleton row (id = "singleton"): the connected YouTube channel's OAuth
- *  credentials. Obtained ONE time by the user (Client ID + Client Secret +
- *  Refresh Token from Google), then uploads are fully headless. */
+/** Singleton row (id = "singleton"): the connected YouTube channel.
+ *
+ *  TWO connection modes:
+ *   • oauth (default, RECOMMENDED — "channel URL + 1 click"):
+ *       the user enters their channel URL / ID, then clicks Connect →
+ *       Google's official consent page → "Allow" (ONE time). The refresh
+ *       token is captured by /api/youtube/oauth/callback and stored here.
+ *       Client ID + Client Secret live in env (GOOGLE_CLIENT_ID /
+ *       GOOGLE_CLIENT_SECRET — the app's own credentials, admin sets them
+ *       once; the END USER never sees or types them).
+ *   • manual (fallback for exotic setups): paste Client ID + Client
+ *       Secret + Refresh Token directly (advanced users only).
+ */
 model YoutubeSettings {
   id             String   @id @default("singleton")
-  clientId       String
-  clientSecret   String
+  /** authMode: "oauth" (URL + 1-click Google Allow) | "manual" (pasted creds). */
+  authMode       String   @default("oauth")
+  /** OAuth mode: client creds come from env; stored copy is a fallback. */
+  clientId       String?
+  clientSecret   String?
   refreshToken   String
   channelId      String?
   channelTitle   String?
+  /** What the user typed / looked up (channel URL, @handle or channel ID). */
+  channelUrl     String?
+  handle         String?
+  avatar         String?
+  subscribers    String?
+  /** Google account email that granted access (shown in the UI, honest). */
+  googleEmail    String?
   defaultPrivacy String   @default("public")
   connectedAt    DateTime @default(now())
   updatedAt      DateTime @updatedAt

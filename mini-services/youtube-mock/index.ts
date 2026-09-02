@@ -6,6 +6,11 @@
 // YOUTUBE_OAUTH_BASE=http://localhost:3032 YOUTUBE_API_BASE=http://localhost:3032.
 //
 //   POST /token                              → access token (mock)
+//     • grant_type=refresh_token (upload path)
+//     • grant_type=authorization_code (one-click connect exchange) → also
+//       returns refresh_token=mock-refresh-token
+//   GET  /consent?redirect_uri&state          → mock Google consent page
+//       with an "Allow" link back to the app's real callback route
 //   GET  /youtube/v3/channels?mine=true       → one channel
 //   POST /upload/youtube/v3/videos?…          → 200 + Location: /upload-session
 //   PUT  /upload-session                      → consumes the body bytes,
@@ -24,6 +29,22 @@ Bun.serve({
 
     if (req.method === 'POST' && path === '/token') {
       const body = await req.text()
+      if (body.includes('grant_type=authorization_code')) {
+        // one-click connect: exchange the code issued by /consent
+        if (!body.includes('code=mock-auth-code')) {
+          return Response.json(
+            { error: 'invalid_grant', error_description: 'Mock: wrong auth code' },
+            { status: 400 }
+          )
+        }
+        return Response.json({
+          access_token: 'mock-access-token',
+          refresh_token: 'mock-refresh-token',
+          expires_in: 3600,
+          token_type: 'Bearer',
+          scope: 'https://www.googleapis.com/auth/youtube.upload'
+        })
+      }
       if (!body.includes('grant_type=refresh_token') || !body.includes('refresh_token=mock-refresh-token')) {
         return Response.json(
           { error: 'invalid_grant', error_description: 'Mock: wrong refresh token' },
@@ -31,6 +52,27 @@ Bun.serve({
         )
       }
       return Response.json({ access_token: 'mock-access-token', expires_in: 3600, token_type: 'Bearer' })
+    }
+
+    if (req.method === 'GET' && path === '/consent') {
+      const redirectUri = url.searchParams.get('redirect_uri') ?? ''
+      const state = url.searchParams.get('state') ?? ''
+      const allowUrl = `${redirectUri}${redirectUri.includes('?') ? '&' : '?'}code=mock-auth-code&state=${encodeURIComponent(state)}`
+      const denyUrl = `${redirectUri}${redirectUri.includes('?') ? '&' : '?'}error=access_denied`
+      return new Response(
+        `<!doctype html><html><head><meta charset="utf-8"><title>Mock Google consent</title></head>
+         <body style="font-family:system-ui;padding:40px">
+           <h2>Mock Google Sign-In</h2>
+           <p>Choose an account to continue to AutoTube:</p>
+           <p><b>mock-user@gmail.com</b> — Mock Test Channel</p>
+           <p>
+             <a href="${allowUrl}" id="allow" style="display:inline-block;padding:10px 22px;background:#1a73e8;color:#fff;border-radius:6px;text-decoration:none">Allow</a>
+             &nbsp;
+             <a href="${denyUrl}" id="deny" style="display:inline-block;padding:10px 22px;background:#fff;color:#1a73e8;border:1px solid #dadce0;border-radius:6px;text-decoration:none">Cancel</a>
+           </p>
+         </body></html>`,
+        { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+      )
     }
 
     if (req.method === 'GET' && path === '/youtube/v3/channels') {
