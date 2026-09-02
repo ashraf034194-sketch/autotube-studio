@@ -79,21 +79,86 @@ const BAD_DOMAINS = /(?:shutterstock|alamy|dreamstime|istockphoto|123rf|depositp
 /** Title/url patterns that reveal NON-photo (AI art / illustrations / renders). */
 const AI_ART_PATTERNS = /(?:ai\s?art|midjourney|stable\s?diffusion|dall[- ]?e|deep\s?dream|ai\s?generated|generative\s?ai|digital\s?art|digital\s?illustration|3d\s?render|cgi|vector|illustration|drawing|cartoon|anime|rendered|artstation|deviantart|wallpaper.*anime)/i
 
+/** Title/url patterns that reveal graphics that are NOT photographs (posters,
+ * logos, templates, charts — the "unrelated mix" the user reported). */
+const NON_PHOTO_PATTERNS = /(?:\blogo\b|\btemplate\b|\bbanner\b|\bposter\b|\binfographic\b|\bmeme\b|\bicon[s]?\b|\bscreenshot\b|\bdiagram\b|\bclipart\b|\bsprite\b)/i
+
+/** Noise tokens stripped from URL slugs before query-overlap scoring. */
+const SLUG_NOISE = new Set([
+  'images', 'image', 'img', 'photo', 'photos', 'picture', 'pictures', 'pic',
+  'jpg', 'jpeg', 'png', 'webp', 'thumb', 'thumbnail', 'thumbs', 'large',
+  'small', 'medium', 'full', 'size', 'sizes', 'file', 'files', 'media', 'cdn',
+  'static', 'assets', 'asset', 'upload', 'uploads', 'download', 'downloads',
+  'wp', 'content', 'uploads', 'sites', 'default', 'files', 'hq', 'hd', 'res',
+  'imgres', 'getfile', 'w', 'h', 'com', 'net', 'org', 'www', 'web', 'page'
+])
+
+/** Content tokens from a URL slug — ".../wp-content/uploads/climber-mountain-sunrise.jpg"
+ * → ["climber", "mountain", "sunrise"]. URLs often mirror the photo's actual
+ * subject (publishers name their files), so this is a strong relevance signal. */
+function urlSlugTokens(url: string): string[] {
+  try {
+    const u = new URL(url)
+    const raw = `${u.pathname} ${u.pathname}`
+    return Array.from(
+      new Set(
+        raw
+          .toLowerCase()
+          .replace(/\.(jpe?g|png|webp)$/i, ' ')
+          .replace(/[-_/.]+/g, ' ')
+          .split(/\s+/)
+          .filter((w) => w.length > 2 && !SLUG_NOISE.has(w) && !/^\d+$/.test(w))
+      )
+    )
+  } catch {
+    return []
+  }
+}
+
 export function candidateIsLikelyRealPhoto(c: PhotoCandidate): boolean {
   const dom = domainOf(c.url)
   if (BAD_DOMAINS.test(dom) || BAD_DOMAINS.test(c.source)) return false
-  if (AI_ART_PATTERNS.test(c.title ?? '') || AI_ART_PATTERNS.test(dom)) return false
+  const title = c.title ?? ''
+  if (AI_ART_PATTERNS.test(title) || AI_ART_PATTERNS.test(dom)) return false
+  if (NON_PHOTO_PATTERNS.test(title)) return false
   // direct image extensions only
   if (!/\.(jpe?g|png|webp)(\?|$)/i.test(c.url)) return false
   return true
 }
 
-/** Salience ranking of a candidate for the query (title word overlap + domain). */
+/** RELEVANCE (2026-10 fix for "mixed/unrelated images"): how many of the
+ * query's content words actually appear in the candidate's title OR URL slug?
+ * 0 = metadata says the photo is probably about something else. */
+export function queryOverlapCount(c: PhotoCandidate, query: string): number {
+  const q = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 2)
+  const title = (c.title ?? '').toLowerCase()
+  const slug = urlSlugTokens(c.url).join(' ')
+  let hits = 0
+  for (const w of q) {
+    if (title.includes(w) || slug.includes(w)) hits++
+  }
+  return hits
+}
+
+/** Salience ranking of a candidate for the query (title/slug word overlap +
+ * domain trust + resolution). A candidate with ZERO query overlap is demoted
+ * below ANY candidate with a real overlap — width/domain bonuses can no
+ * longer float an off-topic photo to the top. */
 export function candidateMatchScore(c: PhotoCandidate, query: string): number {
   let score = 0
   const q = query.toLowerCase().split(/\s+/).filter(Boolean)
   const title = (c.title ?? '').toLowerCase()
-  for (const w of q) if (title.includes(w)) score += 10
+  const slug = urlSlugTokens(c.url).join(' ')
+  for (const w of q) {
+    if (w.length <= 2) continue
+    if (title.includes(w)) score += 10
+    else if (slug.includes(w)) score += 7
+  }
+  // Zero metadata overlap → the photo is likely off-topic for this chunk.
+  if (score <= 0) score -= 12
   // Wallpaper sites = real photos but often desktop-abstract; fine, minor demote.
   if (/wallpaper/i.test(c.source)) score -= 2
   // Known-good photo hosts

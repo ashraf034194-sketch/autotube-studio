@@ -96,6 +96,8 @@ interface LocalQaResult {
   height?: number
   sharpness?: number
   ocrCount?: number
+  /** 64-bit average hash (16 hex chars) — duplicate-photo detection. */
+  ahash?: string
 }
 
 const WATERMARK_TEXT_PATTERNS =
@@ -119,6 +121,7 @@ async function localVerifyImage(bytes: Buffer): Promise<LocalQaResult> {
       height?: number
       sharpness?: number
       brightness?: number
+      ahash?: string
       ocr_words?: { word: string; conf: number }[]
     }
     if (r.ok !== true) return { ok: false, reason: 'image could not be decoded' }
@@ -165,7 +168,7 @@ async function localVerifyImage(bytes: Buffer): Promise<LocalQaResult> {
       return { ok: false, reason: 'image is nearly black', width, height }
     }
 
-    return { ok: true, width, height, sharpness: r.sharpness, ocrCount: words.length }
+    return { ok: true, width, height, sharpness: r.sharpness, ocrCount: words.length, ahash: r.ahash }
   } catch (err) {
     const e = err as NodeJS.ErrnoException & { stderr?: string }
     const detail = e.stderr
@@ -193,6 +196,62 @@ function rankCandidates(
   return candidates
     .filter((c) => c.url && !usedUrls.has(c.url) && candidateIsLikelyRealPhoto(c))
     .sort((a, b) => candidateMatchScore(b, query) - candidateMatchScore(a, query))
+}
+
+// ── RELEVANCE (2026-10 fix for "thori bahot mix or unrelated" images) ────────
+
+/** Glue/generic words dropped when compacting a query for the search engine. */
+const ENGINE_GENERIC_WORDS = new Set([
+  'close', 'up', 'wide', 'shot', 'view', 'photo', 'picture', 'image', 'standing',
+  'sitting', 'walking', 'holding', 'toward', 'over', 'under', 'slowly',
+  'gently', 'every', 'into', 'across', 'against', 'along', 'side', 'front'
+])
+
+/** Search engines match 2-4 concrete nouns FAR better than long descriptive
+ * phrases. "climber ascending steep mountain cliff" → "climber ascending
+ * mountain cliff"-style compaction keeps the most distinctive ≤4 content
+ * words in narration order. (The full keyword still drives overlap scoring.) */
+function compactQueryForEngine(query: string): string {
+  const words = query
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+  const content = words.filter((w) => w.length > 2 && !ENGINE_GENERIC_WORDS.has(w))
+  const unique = Array.from(new Set(content))
+  if (unique.length <= 4) return unique.join(' ') || query
+  const keep = new Set(
+    [...unique].sort((a, b) => b.length - a.length).slice(0, 4)
+  )
+  const compacted = unique.filter((w) => keep.has(w)).join(' ')
+  return compacted.length >= 2 ? compacted : query
+}
+
+/** 32-bit popcount (SWAR) for hex-hash hamming distance. */
+function popcount32(x: number): number {
+  x -= (x >>> 1) & 0x55555555
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333)
+  x = (x + (x >>> 4)) & 0x0f0f0f0f
+  return (x * 0x01010101) >>> 24
+}
+
+/** Hamming distance between two 16-hex-char (64-bit) aHashes. */
+function hammingHex(a: string, b: string): number {
+  const aHi = parseInt(a.slice(0, 8), 16) || 0
+  const aLo = parseInt(a.slice(8, 16), 16) || 0
+  const bHi = parseInt(b.slice(0, 8), 16) || 0
+  const bLo = parseInt(b.slice(8, 16), 16) || 0
+  return popcount32(aHi ^ bHi) + popcount32(aLo ^ bLo)
+}
+
+/** True when a candidate's aHash is near-identical (hamming ≤ 5) to any
+ * already-accepted photo — mirrors/re-encodes of the same picture across
+ * different URLs. Keeps the 387-image video free of visible repeats. */
+function isDuplicatePhoto(usedHashes: Set<string>, ahash: string): boolean {
+  for (const h of usedHashes) {
+    if (hammingHex(h, ahash) <= 5) return true
+  }
+  return false
 }
 
 /** Broadened retry query when the first keyword found nothing usable. */
@@ -233,6 +292,9 @@ export interface SearchAutoRun {
   finishing: boolean
   /** Internal (never serialized): URLs already used — no duplicate photos. */
   usedUrls: Set<string>
+  /** Internal (never serialized): aHashes of accepted photos — near-duplicate
+   *  photos (same picture, different URL/re-encode) are rejected. */
+  usedHashes: Set<string>
   /** Internal (never serialized): which engine served each query (honesty). */
   enginesSeen: Set<string>
 }
@@ -345,6 +407,7 @@ export async function startSearchAuto(
     stopRequested: false,
     finishing: false,
     usedUrls: new Set<string>(),
+    usedHashes: new Set<string>(),
     enginesSeen: new Set<string>()
   }
   searchAutoRuns.set(autopilotId, run)
@@ -436,14 +499,18 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
     if (!query || query.trim().length < 3) continue
     try {
       run.currentKeyword = query
-      const fetched = await fetchRealPhotoCandidates(query, {
+      // RELEVANCE: search engines match 2-4 concrete nouns far better than
+      // long descriptive phrases — compact the keyword for the ENGINE call
+      // and use the same compacted tokens for overlap ranking.
+      const engineQuery = compactQueryForEngine(query)
+      const fetched = await fetchRealPhotoCandidates(engineQuery, {
         targetWidth: imageJob.targetWidth ?? 1920,
         ctx: fetchCtx
       })
       if (fetched.engine && !run.enginesSeen.has(fetched.engine)) {
         run.enginesSeen.add(fetched.engine)
       }
-      const ranked = rankCandidates(fetched.candidates, query, run.usedUrls)
+      const ranked = rankCandidates(fetched.candidates, engineQuery, run.usedUrls)
 
       if (ranked.length === 0) {
         lastReject = 'no usable real-photo candidates for this query'
@@ -475,6 +542,18 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
           continue
         }
 
+        // ── DUPLICATE gate: the same photo is often served from several URLs
+        // (mirrors, re-encodes). A near-identical aHash means the video would
+        // visibly REPEAT a photo — reject and try the next candidate. ──
+        if (qa.ahash && isDuplicatePhoto(run.usedHashes, qa.ahash)) {
+          lastReject = 'duplicate photo — an earlier slot already used this image'
+          log(
+            run,
+            `Slot ${slotIndex + 1}: rejected candidate ${ci + 1} — ${lastReject}, trying next…`
+          )
+          continue
+        }
+
         // The autopilot job must still be paused and waiting.
         const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
         if (!jobNow || jobNow.status !== 'awaiting_images') {
@@ -491,6 +570,7 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
         )
         if (save.ok) {
           run.usedUrls.add(best.url)
+          if (qa.ahash) run.usedHashes.add(qa.ahash)
           run.doneCount++
           mirrorToAutopilot(jobNow, 'search')
           log(

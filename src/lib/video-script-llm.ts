@@ -38,24 +38,27 @@ async function callLLM(
   systemPrompt: string,
   userContent: string,
   tag: string,
-  maxAttempts = 3
+  maxAttempts = 1
 ): Promise<string> {
   const result = await callLLMWrapper(
     { systemPrompt, userContent },
     {
       tag,
+      // FAST-FAIL PROFILE (2026-10 speed fix): these are fail-soft DECORATIONS
+      // (title card / highlights / outro CTA) invoked by /api/video BEFORE the
+      // assembly starts. They must NEVER stall the video build — the old
+      // profile could sit in the retry-queue for ~8 minutes per call (worse
+      // when Z.ai's daily quota was exhausted), delaying the encode start.
+      // Now: one quick pass through the 3-tier chain (~15-20s worst case),
+      // then throw → the caller's fail-soft catch skips the feature (or uses
+      // the fallback CTA) and the assembly starts immediately.
       zaiMaxAttempts: maxAttempts,
-      cloudflareMaxAttempts: 3,
-      groqMaxAttempts: 2,
+      cloudflareMaxAttempts: 1,
+      groqMaxAttempts: 1,
+      retryQueueMaxRounds: 0,
+      cloudflareAbortMs: 20_000,
       maxTokens: 600,
       temperature: 0.7
-      // No onWait callback here — these are fail-soft video-build helpers
-      // called from /api/video's POST handler. The video job's existing
-      // polling UI surfaces "video still building" status, and the helpers
-      // tolerate the retry-queue's wait time (8min worst-case) without
-      // needing a per-helper countdown in the UI. The Script Rewrite flow
-      // (the user-facing text LLM feature) DOES wire onWait through to the
-      // job's waiting state — see /api/rewrite/route.ts.
     }
   )
   if (result.fellBackToCloudflare) {

@@ -735,6 +735,15 @@ export interface CallLLMOptions {
   /** Caller label for logs (e.g. "rewrite", "title-card", "image-prompts"). */
   tag?: string
   /**
+   * Max retry-queue ROUNDS after all 3 tiers fail in a pass. Default = the
+   * full RETRY_QUEUE_MAX_ROUNDS (6, ~6-8min total). Pass 0 to DISABLE the
+   * retry-queue entirely — the call throws after ONE chain pass (used by
+   * fail-soft decorations like the video route's title/highlights/outro
+   * where waiting minutes would stall the assembly start for a cosmetic
+   * feature that has a fallback anyway).
+   */
+  retryQueueMaxRounds?: number
+  /**
    * Called when ALL 3 tiers fail in a single pass and the smart retry-queue
    * kicks in. The callback receives the round number (1-indexed), the max
    * rounds, the wait time in ms, the human-readable retry-in-seconds, and
@@ -1059,7 +1068,12 @@ export async function callLLM(
     }
   }
 
-  // ── Smart retry-queue: re-run the whole chain up to RETRY_QUEUE_MAX_ROUNDS ──
+  // ── Smart retry-queue: re-run the whole chain up to retryQueueMaxRounds ──
+  // (options.retryQueueMaxRounds defaults to RETRY_QUEUE_MAX_ROUNDS; 0 = off)
+  const queueMaxRounds =
+    options.retryQueueMaxRounds === undefined
+      ? RETRY_QUEUE_MAX_ROUNDS
+      : Math.max(0, Math.min(RETRY_QUEUE_MAX_ROUNDS, options.retryQueueMaxRounds))
   let retryQueueRounds = 0
   let lastFailure: ChainFailure | null = null
 
@@ -1080,17 +1094,25 @@ export async function callLLM(
 
     // All 3 tiers failed in this round. Decide whether to enter / continue
     // the retry-queue.
-    if (retryQueueRounds >= RETRY_QUEUE_MAX_ROUNDS) {
-      // Retry-queue exhausted — throw the friendly, user-facing error.
+    if (retryQueueRounds >= queueMaxRounds) {
+      // Retry-queue exhausted (or disabled via retryQueueMaxRounds: 0) —
+      // throw the friendly, user-facing error.
       const f = lastFailure
       const cloudflareConfiguredStr =
         isCloudflareConfigured() && !DISABLE_CLOUDFLARE_GET() ? '' : ' (Cloudflare credentials not set or disabled)'
       const groqConfiguredStr =
         isGroqConfigured() && !DISABLE_GROQ_GET() ? '' : ' (Groq API key not set or disabled)'
       throw new Error(
-        `All 3 LLM providers failed after ${RETRY_QUEUE_MAX_ROUNDS} retry-queue rounds (waited ~${Math.round(
-          RETRY_QUEUE_BACKOFF_MS.reduce((a, b) => a + b, 0) / 1000
-        )}s total). Z.ai: ${f.zaiReason}. Cloudflare (${CF_TEXT_MODEL}): ${f.cfLastError.slice(0, 100)}${cloudflareConfiguredStr}. Groq (${GROQ_MODEL}): ${f.groqLastError.slice(0, 100)}${groqConfiguredStr}. The AI services may be temporarily overloaded — please try again in a few minutes.`
+        `All 3 LLM providers failed after ${retryQueueRounds} retry-queue rounds` +
+          (queueMaxRounds > 0
+            ? ` (waited ~${Math.round(
+                RETRY_QUEUE_BACKOFF_MS.reduce((a, b) => a + b, 0) / 1000
+              )}s total)`
+            : ' (retry-queue disabled for this call)') +
+          `. Z.ai: ${f.zaiReason}. Cloudflare (${CF_TEXT_MODEL}): ${f.cfLastError.slice(0, 100)}${cloudflareConfiguredStr}. Groq (${GROQ_MODEL}): ${f.groqLastError.slice(0, 100)}${groqConfiguredStr}.` +
+          (queueMaxRounds > 0
+            ? ' The AI services may be temporarily overloaded — please try again in a few minutes.'
+            : '')
       )
     }
 
@@ -1105,14 +1127,14 @@ export async function callLLM(
     const lastErrorSummary = `Z.ai: ${f.zaiReason}; Cloudflare: ${f.cfLastError.slice(0, 80)}; Groq: ${f.groqLastError.slice(0, 80)}`
 
     console.warn(
-      `[llm-wrapper:${tag}] All 3 tiers failed (round ${retryQueueRounds}/${RETRY_QUEUE_MAX_ROUNDS}). Entering retry-queue: waiting ${retryInSecs}s before re-running the whole chain. Last errors: ${lastErrorSummary}`
+      `[llm-wrapper:${tag}] All 3 tiers failed (round ${retryQueueRounds}/${queueMaxRounds}). Entering retry-queue: waiting ${retryInSecs}s before re-running the whole chain. Last errors: ${lastErrorSummary}`
     )
 
     if (options.onWait) {
       try {
         options.onWait({
           round: retryQueueRounds,
-          maxRounds: RETRY_QUEUE_MAX_ROUNDS,
+          maxRounds: queueMaxRounds,
           waitMs,
           retryInSecs,
           lastError: lastErrorSummary

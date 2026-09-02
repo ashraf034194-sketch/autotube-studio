@@ -73,6 +73,21 @@ def main() -> int:
     )
     out["sharpness"] = round(float(lap.var()), 1)
 
+    # ── aHash (8x8 average hash) for cross-slot duplicate detection ─────────
+    # The same photo is often served from several URLs / re-encoded sizes —
+    # the caller keeps a set of accepted hashes and rejects near-identical
+    # images (hamming distance <= 5) so the video never repeats a photo.
+    try:
+        thumb = im.convert('L').resize((8, 8), Image.LANCZOS)
+        px = list(thumb.getdata())
+        mean = sum(px) / 64.0
+        bits = 0
+        for p in px:
+            bits = (bits << 1) | (1 if p > mean else 0)
+        out["ahash"] = f"{bits:016x}"
+    except Exception:
+        pass
+
     # ── brightness / contrast ────────────────────────────────────────────────
     stat = ImageStat.Stat(small.convert('L'))
     out["brightness"] = round(stat.mean[0], 1)

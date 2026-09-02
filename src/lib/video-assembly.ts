@@ -2307,15 +2307,705 @@ function runFFmpeg(
           code === null
             ? `FFmpeg was killed by signal ${signal ?? '(unknown)'} — likely OOM.`
             : `FFmpeg exited with code ${code}.`
-        reject(
-          new Error(
-            `${reason} ` +
-              (tailLines.length ? `Last line: ${tailLines[tailLines.length - 1]}` : '')
-          )
+        const err = new Error(
+          `${reason} ` +
+            (tailLines.length ? `Last line: ${tailLines[tailLines.length - 1]}` : '')
         )
+        // Attach the stderr tail so callers can surface full diagnostics.
+        ;(err as Error & { tail?: string[] }).tail = tailLines
+        reject(err)
       }
     })
   })
+}
+
+// ─── FAST SINGLE-PASS ASSEMBLY (2026-10 SPEED FIX) ───────────────────────────
+//
+// PROBLEM (user-reported): a 20-minute / 387-image video took HOURS to
+// assemble (observed: 30% progress after 15 minutes → ~4h projected). Root
+// causes, MEASURED on this 2-core box (/tmp/bench, 3.1s clip, 1080p):
+//   • Pass 1 encoded 387 SEPARATE clips. Each spawn re-decoded the source,
+//     then the filter chain ran on EVERY duplicated frame — lanczos cover
+//     scale to the 1.28× Ken-Burns supersample, zoompan, unsharp, fades,
+//     per-clip ASS ≈ 8.3s CPU per 3.1s clip × 387 ÷ 2 workers ≈ 27 min.
+//   • Pass 2 smart-cut (default ON with transitions) added ~5 ffmpeg spawns
+//     per boundary × 386 boundaries ≈ 15-25 min of pure process overhead.
+//   • Plus 3 LLM pre-calls before the job even started (quota retries).
+//
+// FIX — the classic single-pass slideshow pipeline (ONE timeline encode):
+//   Stage A (parallel, cheap): every source image is normalized ONCE to the
+//     output geometry (lanczos cover-crop + unsharp, or boxblur+darken for
+//     title/outro backgrounds) as a JPEG — ONE frame of filter work instead
+//     of 30fps × clip-length. Measured: ~0.22s per 4K source image.
+//   Stage B (ONE ffmpeg process): the concat DEMUXER streams the normalized
+//     JPEGs with per-image `duration` directives (image i displays exactly
+//     during chunk i's narration window — perfect word/image lock; gaps hold
+//     the previous image), `fps=30` duplicates frames, ONE global ASS file
+//     burns word-by-word karaoke + title card + highlights + outro — a SINGLE
+//     video-only x264 encode (-an).
+//   Stage C (ONE tiny ffmpeg): the battle-tested legacy audio mux — voiceover
+//     (+ music ducking, title-card delay, outro pad) with STREAM-COPY video.
+//     (Audio CANNOT ride in the Stage-B command: with a slow libx264 timeline
+//     encode the muxer backpressures the fast-ahead audio filtergraph and
+//     ffmpeg 7.1's queue grows unboundedly → measured 1.7GB RSS → OOM kill.
+//     Splitting B/C keeps every command flat at ~340MB — see buildFastVideoArgs.)
+//     Measured end-to-end: ~1.4-1.9× realtime at veryfast+stillimage → a
+//     20-minute video assembles in ~10-11 min (+ ~45s Stage A) — inside the
+//     ≤20-minute budget. Real photos encode faster than the synthetic
+//     benchmark pattern.
+//
+// Trade-offs (speed first, per the user's demand): no per-image Ken Burns
+// zoom (static slideshow — the standard viral faceless-video look), hard cuts
+// between images (no 0.5s xfade windows), title/outro/highlights rendered by
+// libass instead of drawtext. Set AUTOTUBE_FAST_ASSEMBLY=0 to restore the
+// legacy cinematic pipeline (tens of minutes → hours at 387-image scale).
+
+const FAST_ASSEMBLY_ENABLED = process.env.AUTOTUBE_FAST_ASSEMBLY !== '0'
+
+/** Entry in the fast concat list: a normalized JPEG shown for `duration` s. */
+interface FastListEntry {
+  path: string
+  duration: number
+}
+
+/** Stage A: normalize ONE source image to the output geometry as a JPEG.
+ * `blurred` renders the title-card / outro backgrounds (boxblur + 55% black
+ * overlay, matching the legacy drawtext cards' visual language). */
+function buildFastNormalizeArgs(
+  src: string,
+  outPath: string,
+  geo: OutputGeometry,
+  blurred: boolean
+): string[] {
+  const vf =
+    buildCoverScale(geo.w, geo.h) +
+    ',setsar=1' +
+    (blurred ? ',boxblur=20:2,drawbox=color=black@0.55:t=fill' : ',unsharp=5:5:0.35:5:5:0.0')
+  return [
+    '-y', '-hide_banner', '-loglevel', 'error',
+    '-i', src,
+    '-vf', vf,
+    '-frames:v', '1',
+    '-q:v', '2',
+    outPath
+  ]
+}
+
+/** Make free-form overlay text (title/CTA/highlight) safe for ASS. */
+function sanitizeAssText(s: string): string {
+  return s
+    .replace(/[{}\\]/g, ' ')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** Plain (non-karaoke) caption text wrapped to ≤2 lines with ASS \N breaks. */
+function wrapAssText(text: string): string {
+  return wrapCaption(text).replace(/\n/g, '\\N')
+}
+
+interface FastAssOptions {
+  /** Exact chunk timings (absolute, merged-audio ms) — null = no captions. */
+  chunks: ChunkTiming[] | null
+  /** Video-timeline offset where the voiceover starts (title-card delay). */
+  audioDelaySec: number
+  /** Total output duration — events are clamped to it. */
+  totalDurationSec: number
+  /** Title card window is always [0, durationSec). */
+  title?: { text: string; durationSec: number }
+  /** Outro end-card window starts at startSec and runs to the video end. */
+  outro?: { ctaText: string; startSec: number }
+  /** Key-moment highlight overlays (absolute window starts). */
+  highlights?: { startSec: number; text: string }[]
+  /** Whole-segment captions when word timings are unavailable. */
+  segments?: string[]
+  /** Image display windows (absolute) — segment captions anchor to them. */
+  imageWindows?: { startSec: number; endSec: number }[]
+}
+
+/** Build the ONE global .ass for the fast pipeline: word-by-word karaoke
+ * captions at ABSOLUTE spoken times + title card + highlights + outro — all
+ * rendered by libass inside the single Stage-B encode (no per-clip text
+ * passes, no drawtext, zero extra processes). */
+function buildFastGlobalAss(opts: FastAssOptions): string {
+  const header = [
+    '[Script Info]',
+    '; Fast single-pass track — karaoke + title + highlights + outro (absolute timing)',
+    'ScriptType: v4.00+',
+    `PlayResX: ${KARAOKE_PLAY_RES_X}`,
+    `PlayResY: ${KARAOKE_PLAY_RES_Y}`,
+    'WrapStyle: 0',
+    'ScaledBorderAndShadow: yes',
+    'YCbCr Matrix: TV.709',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: Karaoke,${KARAOKE_FONT_FAMILY},${KARAOKE_FONT_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,${KARAOKE_OUTLINE},${KARAOKE_SHADOW},2,${KARAOKE_MARGIN_H},${KARAOKE_MARGIN_H},${KARAOKE_MARGIN_V},1`,
+    // Title card — big bold centered (alignment 5 = middle-center).
+    `Style: Title,${KARAOKE_FONT_FAMILY},${TITLE_CARD_FONT_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,5,2,5,80,80,80,1`,
+    // Outro lines — centered, stacked via explicit \pos in the events.
+    `Style: OutroMain,${KARAOKE_FONT_FAMILY},${OUTRO_LINE1_FONT_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,4,2,5,80,80,80,1`,
+    `Style: OutroCta,${KARAOKE_FONT_FAMILY},${OUTRO_LINE2_FONT_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,4,2,5,80,80,80,1`,
+    // Key-moment highlight — bold warm gold, upper-third.
+    `Style: Highlight,${KARAOKE_FONT_FAMILY},${HIGHLIGHT_FONT_SIZE},&H0000E5FF,&H0000E5FF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,4,2,5,80,80,80,1`,
+    // Plain whole-segment captions (fallback when word timings are missing).
+    `Style: Plain,${KARAOKE_FONT_FAMILY},${KARAOKE_FONT_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,-1,0,0,0,100,100,0,0,1,${KARAOKE_OUTLINE},${KARAOKE_SHADOW},2,${KARAOKE_MARGIN_H},${KARAOKE_MARGIN_H},${KARAOKE_MARGIN_V},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+  ]
+
+  const events: string[] = []
+  const clampEnd = (t: number): number => Math.min(Math.max(0, t), opts.totalDurationSec)
+
+  // ── Title card ──
+  if (opts.title) {
+    const t = sanitizeAssText(opts.title.text)
+    if (t) {
+      events.push(
+        `Dialogue: 1,${assTimestamp(0.25)},${assTimestamp(clampEnd(opts.title.durationSec - 0.3))},Title,,0,0,0,,{\\fad(500,250)}${t}`
+      )
+    }
+  }
+
+  // ── Outro end card ──
+  if (opts.outro) {
+    const end = clampEnd(Math.max(opts.outro.startSec + 1.4, opts.totalDurationSec - 0.35))
+    const start = clampEnd(opts.outro.startSec + 0.35)
+    if (end - start > 0.5) {
+      events.push(
+        `Dialogue: 1,${assTimestamp(start)},${assTimestamp(end)},OutroMain,,0,0,0,,{\\fad(600,700)\\pos(960,470)}Thanks for watching`
+      )
+      const cta = sanitizeAssText(opts.outro.ctaText)
+      if (cta) {
+        events.push(
+          `Dialogue: 1,${assTimestamp(start + 0.2)},${assTimestamp(end)},OutroCta,,0,0,0,,{\\fad(600,700)\\pos(960,610)}${cta}`
+        )
+      }
+    }
+  }
+
+  // ── Key-moment highlights ──
+  for (const h of opts.highlights ?? []) {
+    const t = sanitizeAssText(h.text)
+    if (!t) continue
+    const start = clampEnd(h.startSec + 0.15)
+    const end = clampEnd(h.startSec + 0.15 + HIGHLIGHT_DURATION)
+    if (end - start > 0.4) {
+      events.push(
+        `Dialogue: 1,${assTimestamp(start)},${assTimestamp(end)},Highlight,,0,0,0,,{\\fad(300,300)\\pos(960,150)}${t}`
+      )
+    }
+  }
+
+  // ── Karaoke / caption events (ABSOLUTE times) ──
+  if (opts.chunks) {
+    for (const chunk of opts.chunks) {
+      const words = (chunk.words ?? [])
+        .map((w) => ({
+          text: sanitizeAssWord(w.text),
+          start: (opts.audioDelaySec * 1000 + w.startMs) / 1000,
+          end: (opts.audioDelaySec * 1000 + w.endMs) / 1000
+        }))
+        .filter((w) => w.text.length > 0 && w.end > w.start)
+
+      if (words.length === 0) {
+        // No word timings for this chunk → plain whole-segment caption inside
+        // the chunk's window (legacy drawtext-equivalent fallback).
+        const start = clampEnd((opts.audioDelaySec * 1000 + chunk.startMs) / 1000)
+        const end = clampEnd((opts.audioDelaySec * 1000 + chunk.endMs) / 1000)
+        const text = wrapAssText(chunk.text || '')
+        if (text && end - start > 0.4) {
+          events.push(
+            `Dialogue: 0,${assTimestamp(start)},${assTimestamp(end)},Plain,,0,0,0,,{\\fad(150,0)}${text}`
+          )
+        }
+        continue
+      }
+
+      // Same phrase grouping as buildKaraokeAss: max 4 words per burst, break
+      // on natural pauses / sentence ends, hold briefly after the last word.
+      const phrases: { start: number; end: number; words: { text: string; start: number; end: number }[] }[] = []
+      let current: { text: string; start: number; end: number }[] = []
+      for (let i = 0; i < words.length; i++) {
+        const w = words[i]
+        current.push(w)
+        const gapToNext = i + 1 < words.length ? words[i + 1].start - w.end : Infinity
+        const endsSentence = /[.!?…]$/.test(w.text)
+        if (
+          current.length >= KARAOKE_PHRASE_MAX_WORDS ||
+          gapToNext >= KARAOKE_PHRASE_BREAK_GAP_MS / 1000 ||
+          endsSentence ||
+          i === words.length - 1
+        ) {
+          phrases.push({
+            start: current[0].start,
+            end: current[current.length - 1].end + KARAOKE_PHRASE_HOLD_MS / 1000,
+            words: current
+          })
+          current = []
+        }
+      }
+
+      for (const phrase of phrases) {
+        const phraseEnd = clampEnd(phrase.end)
+        if (phraseEnd - phrase.start <= 0.04) continue
+        for (let k = 0; k < phrase.words.length; k++) {
+          const w = phrase.words[k]
+          const nextStart = k + 1 < phrase.words.length ? phrase.words[k + 1].start : phraseEnd
+          const eventStart = Math.max(0, w.start)
+          const eventEnd = clampEnd(Math.min(Math.max(nextStart, w.start + 0.08), phraseEnd))
+          if (eventEnd - eventStart < 0.05) continue
+          const parts: string[] = []
+          for (let j = 0; j < k; j++) parts.push(phrase.words[j].text)
+          parts.push(
+            `{\\c${KARAOKE_ACTIVE_COLOR}\\fscx${KARAOKE_ACTIVE_SCALE}\\fscy${KARAOKE_ACTIVE_SCALE}}${w.text}{\\c&HFFFFFF&\\fscx100\\fscy100}`
+          )
+          const text = ` {\\fad(${KARAOKE_FADE_MS},0)}${parts.join(' ')}`
+          events.push(
+            `Dialogue: 0,${assTimestamp(eventStart)},${assTimestamp(eventEnd)},Karaoke,,0,0,0,,${text}`
+          )
+        }
+      }
+    }
+  } else if (opts.segments && opts.imageWindows) {
+    // No exact chunk timings at all — plain captions anchored to each image's
+    // display window (the legacy fixed/variable-pacing fallback).
+    for (let i = 0; i < opts.segments.length; i++) {
+      const text = wrapAssText(opts.segments[i] || '')
+      const win = opts.imageWindows[i]
+      if (!text || !win) continue
+      const end = clampEnd(Math.min(win.endSec, win.startSec + 4))
+      if (end - win.startSec > 0.4) {
+        events.push(
+          `Dialogue: 0,${assTimestamp(win.startSec)},${assTimestamp(end)},Plain,,0,0,0,,{\\fad(150,0)}${text}`
+        )
+      }
+    }
+  }
+
+  return header.concat(events).join('\n') + '\n'
+}
+
+/** Write the concat-demuxer list for the fast pipeline. The final file is
+ * repeated after its `duration` entry — the concat demuxer otherwise ignores
+ * the last entry's duration (verified empirically: exact 120.0s output). */
+function writeFastConcatList(listPath: string, entries: FastListEntry[]): void {
+  const esc = (p: string): string => p.replace(/'/g, "'\\''")
+  const lines: string[] = []
+  for (const e of entries) {
+    lines.push(`file '${esc(e.path)}'`)
+    lines.push(`duration ${e.duration.toFixed(3)}`)
+  }
+  if (entries.length > 0) {
+    lines.push(`file '${esc(entries[entries.length - 1].path)}'`)
+  }
+  fs.writeFileSync(listPath, lines.join('\n') + '\n', 'utf-8')
+}
+
+/** Stage B: the video-only single-pass encode (the slideshow + karaoke +
+ * title/outro ASS, NO audio).
+ *
+ * CRITICAL DESIGN NOTE (OOM fix, measured on this box): the audio branch must
+ * NOT live in this command. When an audio filter_complex branch (adelay/apad/
+ * music) runs alongside the SLOW libx264 timeline encode, ffmpeg 7.1's muxer
+ * backpressures the fast-ahead audio branch and its queue grows unboundedly —
+ * measured 0.3GB→1.7GB RSS and OOM-SIGKILL at frame≈70, reproduced 4/4 times;
+ * the identical command with NO audio branch sits flat at ~340MB. The legacy
+ * two-pass design dodged this organically (silent clips, then -c:v copy mux),
+ * so the fast pipeline mirrors it: Stage B = -an slideshow encode (stable),
+ * Stage C = the legacy buildConcatArgs mux (stream-copy video + audio chain —
+ * with -c:v copy the muxer consumes video instantly, no imbalance). */
+function buildFastVideoArgs(o: {
+  listPath: string
+  assPath: string | null
+  outputPath: string
+  totalDuration: number
+  geo: OutputGeometry
+  preset: string
+  crf: string
+  threads: number
+}): string[] {
+  // Video chain: fps-duplicate the per-image frames, gentle fade-in/out at
+  // the very start/end, then burn the global ASS (karaoke + title + outro).
+  // Plain `-vf` (no filter_complex) — exactly the shape measured stable.
+  const fadeOutStart = Math.max(0, o.totalDuration - 0.6).toFixed(3)
+  let vchain = `fps=${o.geo.fps},format=yuv420p`
+  vchain += `,fade=t=in:st=0:d=${FADE_SECONDS}`
+  vchain += `,fade=t=out:st=${fadeOutStart}:d=0.6`
+  if (o.assPath) vchain += `,ass=${escapeFilterPath(o.assPath)}`
+  return [
+    '-y', '-hide_banner',
+    '-f', 'concat', '-safe', '0',
+    '-i', o.listPath,
+    '-vf', vchain,
+    '-c:v', 'libx264',
+    '-preset', o.preset,
+    '-tune', 'stillimage',
+    '-crf', o.crf,
+    '-pix_fmt', 'yuv420p',
+    '-threads', String(o.threads),
+    '-r', String(o.geo.fps),
+    '-t', o.totalDuration.toFixed(3),
+    '-an', // no audio — Stage C muxes it with stream-copy video
+    '-movflags', '+faststart',
+    o.outputPath
+  ]
+}
+
+/** Encoder preset/CRF for the fast pipeline — speed/quality balance by scale.
+ * veryfast+stillimage ≈ 1.4-1.9× realtime at 1080p (measured); superfast ≈
+ * 2.2-3.2×. Long videos switch to superfast so a 20-minute job lands ~10 min
+ * wall-clock ( comfortably inside the ≤20-minute budget even with 2 concurrent
+ * assembly jobs on this 2-core box). */
+function fastEncoderProfile(geo: OutputGeometry, audioDuration: number): { preset: string; crf: string } {
+  if (geo.fontScale > 1) return { preset: 'superfast', crf: '21' } // 4K: 4× pixels → faster preset
+  if (audioDuration > 600) return { preset: 'superfast', crf: '21' } // >10-min videos: stay fast
+  return { preset: 'veryfast', crf: '22' }
+}
+
+/** The fast pipeline itself. Called from runVideoAssembly after the shared
+ * prep (geometry, image existence, staged audio). Throws on failure — the
+ * caller's catch/finally handle job error state + staged-audio cleanup. */
+async function runFastVideoAssembly(
+  job: VideoJob,
+  params: AssembleParams,
+  ctx: { imagePaths: string[]; geo: OutputGeometry; stagedAudio: string; outputPath: string }
+): Promise<void> {
+  const jobDir = path.join(VIDEO_DIR_ROOT, job.id)
+  const normDir = path.join(jobDir, 'norm')
+  fs.mkdirSync(normDir, { recursive: true })
+
+  const N = ctx.imagePaths.length
+  const geo = ctx.geo
+
+  // ── Compute the display timeline (EXACT chunk lock) ──
+  const hasSegments = Array.isArray(params.segments) && params.segments.length >= N
+  const segments = hasSegments ? (params.segments as string[]).slice(0, N) : new Array(N).fill('')
+  const chunkTimings =
+    Array.isArray(params.chunkTimings) && params.chunkTimings.length >= N
+      ? (params.chunkTimings as ChunkTiming[]).slice(0, N)
+      : null
+
+  const titleCardEnabled =
+    !!params.titleCardEnabled &&
+    typeof params.titleCardText === 'string' &&
+    params.titleCardText.trim().length > 0
+  const titleCardText = titleCardEnabled ? (params.titleCardText as string).trim() : ''
+  const outroEnabled =
+    !!params.outroEnabled &&
+    typeof params.outroCtaText === 'string' &&
+    params.outroCtaText.trim().length > 0
+  const outroCtaText = outroEnabled ? (params.outroCtaText as string).trim() : ''
+  const highlightsEnabled =
+    !!params.textHighlightsEnabled &&
+    Array.isArray(params.textHighlights) &&
+    params.textHighlights.length > 0
+  const highlightByIndex = new Map<number, string>()
+  if (highlightsEnabled) {
+    for (const h of params.textHighlights as TextHighlight[]) {
+      if (
+        typeof h.segmentIndex === 'number' &&
+        h.segmentIndex >= 0 &&
+        h.segmentIndex < N &&
+        typeof h.text === 'string' &&
+        h.text.trim().length > 0
+      ) {
+        highlightByIndex.set(h.segmentIndex, h.text.trim())
+      }
+    }
+  }
+  job.textHighlightsApplied = highlightsEnabled && highlightByIndex.size > 0
+  job.textHighlightsCount = highlightByIndex.size
+  job.titleCardApplied = titleCardEnabled
+  job.titleCardText = titleCardEnabled ? titleCardText : undefined
+  job.outroApplied = outroEnabled
+  job.outroCtaText = outroEnabled ? outroCtaText : undefined
+  job.kenBurnsApplied = false // fast pipeline = static slideshow (speed priority)
+  job.transitionsApplied = false // hard cuts — no xfade windows
+
+  const captionsEnabled = !!params.captionsEnabled && (hasSegments || !!chunkTimings)
+  const karaokeEnabled =
+    captionsEnabled &&
+    !!chunkTimings &&
+    chunkTimings.some((c) => Array.isArray(c.words) && c.words.length > 0)
+  job.captionsApplied = captionsEnabled
+  job.wordSyncApplied = karaokeEnabled
+  job.variablePacingApplied =
+    (Array.isArray(params.segments) && params.segments.length >= N) ||
+    (Array.isArray(params.chunkTimings) && params.chunkTimings.length >= N)
+
+  const audioDelay = titleCardEnabled ? TITLE_CARD_DURATION : 0
+  const outroDur = outroEnabled ? OUTRO_DURATION : 0
+  const totalDuration = audioDelay + params.audioDuration + outroDur
+
+  // Per-image display windows on the video timeline. EXACT mode: image i is
+  // shown from the moment chunk i's narration starts (audio-relative, + title
+  // delay) until chunk i+1 starts; gaps hold the previous image; image 0
+  // absorbs any leading silence; the last image absorbs the tail. Sum of the
+  // image windows is EXACTLY audioDuration → the concat list lines up with the
+  // voiceover to the millisecond (the 1000% image↔voice sync requirement).
+  const imageWindows: { startSec: number; endSec: number }[] = []
+  if (chunkTimings) {
+    for (let i = 0; i < N; i++) {
+      const start = i === 0 ? audioDelay : audioDelay + chunkTimings[i].startMs / 1000
+      const end =
+        i === N - 1
+          ? audioDelay + params.audioDuration
+          : audioDelay + chunkTimings[i + 1].startMs / 1000
+      imageWindows.push({ startSec: start, endSec: Math.max(start + 0.1, end) })
+    }
+  } else {
+    const durations = hasSegments
+      ? computeVariableDurations(segments, params.audioDuration)
+      : computeFixedDurations(N, params.audioDuration)
+    let cursor = audioDelay
+    for (let i = 0; i < N; i++) {
+      imageWindows.push({ startSec: cursor, endSec: cursor + durations[i] })
+      cursor += durations[i]
+    }
+  }
+
+  console.log(
+    `[video] Job ${job.id}: FAST single-pass pipeline — ${N} images, ` +
+      `${params.audioDuration.toFixed(1)}s audio, ${geo.label}, ` +
+      `preset=${fastEncoderProfile(geo, params.audioDuration).preset}, ` +
+      `pacing=${chunkTimings ? 'EXACT (chunk-timed)' : hasSegments ? 'VARIABLE' : 'FIXED'}, ` +
+      `karaoke=${karaokeEnabled ? 'ON' : 'off'}, titleCard=${titleCardEnabled ? 'ON' : 'off'}, ` +
+      `highlights=${job.textHighlightsApplied ? `ON (${highlightByIndex.size})` : 'off'}, ` +
+      `outro=${outroEnabled ? 'ON' : 'off'}, music=${params.musicPath ? 'ON' : 'off'}`
+  )
+
+  // ── Stage A: normalize every image ONCE (parallel worker pool) ──
+  job.stage = 'assembling'
+  const tStageA = Date.now()
+  interface NormTask {
+    idx: number
+    src: string
+    dst: string
+    blurred: boolean
+  }
+  const normTasks: NormTask[] = []
+  if (titleCardEnabled) {
+    normTasks.push({
+      idx: -1,
+      src: ctx.imagePaths[0],
+      dst: path.join(normDir, 'title.jpg'),
+      blurred: true
+    })
+  }
+  for (let i = 0; i < N; i++) {
+    normTasks.push({
+      idx: i,
+      src: ctx.imagePaths[i],
+      dst: path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
+      blurred: false
+    })
+  }
+  if (outroEnabled) {
+    normTasks.push({
+      idx: -2,
+      src: ctx.imagePaths[N - 1],
+      dst: path.join(normDir, 'outro.jpg'),
+      blurred: true
+    })
+  }
+
+  const workers = Math.min(PASS1_PARALLEL_WORKERS, normTasks.length)
+  let normDone = 0
+  let nextNorm = 0
+  const runNormWorker = async (): Promise<void> => {
+    while (true) {
+      const t = normTasks[nextNorm++]
+      if (!t) return
+      const args = buildFastNormalizeArgs(t.src, t.dst, geo, t.blurred)
+      try {
+        await runFFmpeg(args)
+      } catch (firstErr) {
+        // One retry (transient decode hiccup), then hard failure — the
+        // pipeline guarantees every staged image encodes.
+        try {
+          await runFFmpeg(args)
+        } catch (err2) {
+          throw new Error(
+            `Stage A could not normalize image ${t.idx < 0 ? '(card background)' : `#${t.idx + 1}`}: ${
+              err2 instanceof Error ? err2.message : String(err2)
+            } (first attempt: ${firstErr instanceof Error ? firstErr.message : String(firstErr)})`
+          )
+        }
+      }
+      normDone++
+      job.progress = Math.min(8, Math.round((normDone / normTasks.length) * 8))
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, workers) }, () => runNormWorker()))
+  const stageAMs = Date.now() - tStageA
+  console.log(
+    `[video] Job ${job.id}: Stage A done — ${normTasks.length} images normalized in ` +
+      `${(stageAMs / 1000).toFixed(1)}s (${(stageAMs / normTasks.length).toFixed(0)}ms/image, ` +
+      `${workers} workers)`
+  )
+
+  // ── Build the global ASS + concat list ──
+  const assPath = captionsEnabled || titleCardEnabled || outroEnabled || job.textHighlightsApplied
+    ? path.join(jobDir, 'captions-global.ass')
+    : null
+  if (assPath) {
+    const ass = buildFastGlobalAss({
+      chunks: captionsEnabled ? chunkTimings : null,
+      audioDelaySec: audioDelay,
+      totalDurationSec: totalDuration,
+      title: titleCardEnabled ? { text: titleCardText, durationSec: TITLE_CARD_DURATION } : undefined,
+      outro: outroEnabled
+        ? { ctaText: outroCtaText, startSec: totalDuration - OUTRO_DURATION }
+        : undefined,
+      highlights: [...highlightByIndex.entries()].map(([i, text]) => ({
+        startSec: imageWindows[i]?.startSec ?? 0,
+        text
+      })),
+      segments: captionsEnabled ? segments : undefined,
+      imageWindows
+    })
+    fs.writeFileSync(assPath, ass, 'utf-8')
+  }
+
+  const listPath = path.join(jobDir, 'fast-list.txt')
+  const entries: FastListEntry[] = []
+  if (titleCardEnabled) {
+    entries.push({ path: path.join(normDir, 'title.jpg'), duration: TITLE_CARD_DURATION })
+  }
+  for (let i = 0; i < N; i++) {
+    entries.push({
+      path: path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
+      duration: Math.max(0.1, imageWindows[i].endSec - imageWindows[i].startSec)
+    })
+  }
+  if (outroEnabled) {
+    entries.push({ path: path.join(normDir, 'outro.jpg'), duration: OUTRO_DURATION })
+  }
+  writeFastConcatList(listPath, entries)
+
+  // ── Stage B: ONE video-only encode over the whole timeline (stable — no
+  // audio branch in the filtergraph; see the OOM note on buildFastVideoArgs) ──
+  const profile = fastEncoderProfile(geo, params.audioDuration)
+  const silentPath = path.join(jobDir, 'silent.mp4')
+  const encodeArgs = buildFastVideoArgs({
+    listPath,
+    assPath,
+    outputPath: silentPath,
+    totalDuration,
+    geo,
+    preset: profile.preset,
+    crf: profile.crf,
+    threads: ENCODE_THREADS
+  })
+
+  const tStageB = Date.now()
+  await runFFmpeg(encodeArgs, (secondsEncoded) => {
+    const pct = Math.min(1, secondsEncoded / Math.max(1, totalDuration))
+    job.progress = Math.min(85, Math.round(8 + pct * 77))
+    if (job.startedAt && secondsEncoded > 1) {
+      const elapsed = Math.max(0.1, (Date.now() - tStageB) / 1000)
+      const rate = secondsEncoded / elapsed
+      const remaining = Math.max(0, totalDuration - secondsEncoded)
+      job.etaSeconds = Math.max(1, Math.round(remaining / Math.max(0.1, rate) + 5))
+    }
+  })
+  const stageBMs = Date.now() - tStageB
+  console.log(
+    `[video] Job ${job.id}: Stage B (single video-only encode) done in ${(stageBMs / 1000).toFixed(1)}s — ` +
+      `${(totalDuration / Math.max(0.1, stageBMs / 1000)).toFixed(2)}× realtime ` +
+      `(${profile.preset}+stillimage, ${entries.length} timeline entries)`
+  )
+
+  // ── Stage C: mux voiceover (+ music ducking / title delay / outro pad) into
+  // the silent video with STREAM-COPY video — the battle-tested legacy
+  // buildConcatArgs command (video copies instantly, so the audio filtergraph
+  // never outruns the muxer — the OOM-free shape). ──
+  const muxListPath = path.join(jobDir, 'mux-list.txt')
+  fs.writeFileSync(
+    muxListPath,
+    `file '${silentPath.replace(/'/g, "'\\''")}'\n`,
+    'utf-8'
+  )
+  const muxArgs = buildConcatArgs(
+    muxListPath,
+    ctx.stagedAudio,
+    ctx.outputPath,
+    totalDuration,
+    params.musicPath,
+    audioDelay,
+    outroDur
+  )
+  const tStageC = Date.now()
+  try {
+    await runFFmpeg(muxArgs, (secondsEncoded) => {
+      const pct = Math.min(1, secondsEncoded / Math.max(1, totalDuration))
+      job.progress = Math.min(98, Math.round(85 + pct * 13))
+    })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    throw new Error(`Stage C (audio mux) failed: ${msg}`)
+  }
+  const stageCMs = Date.now() - tStageC
+  console.log(
+    `[video] Job ${job.id}: Stage C (audio mux, stream-copy video) done in ${(stageCMs / 1000).toFixed(1)}s` +
+      `${params.musicPath ? ' + music ducking' : ''}${titleCardEnabled ? ' + title-card delay' : ''}${outroEnabled ? ' + outro pad' : ''}`
+  )
+
+  // ── Finalize (probe + job fields + cleanup) ──
+  job.stage = 'finalizing'
+  job.progress = 99
+
+  if (!fs.existsSync(ctx.outputPath)) {
+    throw new Error('FFmpeg finished but the output MP4 is missing.')
+  }
+  const stat = fs.statSync(ctx.outputPath)
+  if (stat.size < 10000) {
+    throw new Error(
+      `The output MP4 is suspiciously small (${stat.size} bytes). The encode likely failed.`
+    )
+  }
+
+  const measuredDuration = await probeDuration(ctx.outputPath)
+  const measuredGeo = await probeVideoGeometry(ctx.outputPath)
+  if (measuredGeo) {
+    job.videoWidth = measuredGeo.width
+    job.videoHeight = measuredGeo.height
+    const matches = measuredGeo.width === geo.w && measuredGeo.height === geo.h
+    console.log(
+      `[video] Job ${job.id} geometry: ${measuredGeo.width}×${measuredGeo.height} (${measuredGeo.codec})` +
+        ` — expected ${geo.w}×${geo.h} → ${matches ? 'MATCH ✓' : 'MISMATCH ✗'}`
+    )
+  }
+
+  job.videoPath = ctx.outputPath
+  job.fileSize = stat.size
+  job.videoDuration = Math.round((measuredDuration || params.audioDuration) * 10) / 10
+  job.progress = 100
+  job.stage = 'done'
+  job.status = 'done'
+  job.doneAt = Date.now()
+  job.etaSeconds = undefined
+
+  const totalMs = Date.now() - (job.startedAt ?? Date.now())
+  console.log(
+    `[video] Job ${job.id} DONE (fast pipeline): ${(stat.size / (1024 * 1024)).toFixed(2)}MB, ` +
+      `${job.videoDuration}s, ${N} images, ${geo.label} — total wall-clock ${(totalMs / 1000).toFixed(1)}s ` +
+      `(${(totalDuration / Math.max(0.1, totalMs / 1000)).toFixed(2)}× realtime)`
+  )
+
+  // Clean intermediates (the output MP4 is self-contained).
+  try {
+    if (fs.existsSync(normDir)) fs.rmSync(normDir, { recursive: true, force: true })
+    if (fs.existsSync(listPath)) fs.unlinkSync(listPath)
+    if (fs.existsSync(silentPath)) fs.unlinkSync(silentPath)
+    if (fs.existsSync(muxListPath)) fs.unlinkSync(muxListPath)
+    if (assPath && fs.existsSync(assPath)) fs.unlinkSync(assPath)
+  } catch {
+    /* ignore cleanup errors */
+  }
 }
 
 export async function runVideoAssembly(job: VideoJob, params: AssembleParams): Promise<void> {
@@ -2359,6 +3049,21 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
 
     // Stage the audio into the job dir (so the path is stable + discoverable).
     fs.copyFileSync(params.audioPath, stagedAudio)
+
+    // ── FAST SINGLE-PASS PIPELINE (2026-10 speed fix — see the big comment
+    // block above). ONE normalize pass + ONE full-timeline encode replaces the
+    // 387-clip Pass-1 + smart-cut Pass-2 machinery (which measured ~4h for a
+    // 20-minute / 387-image video on this 2-core box). Set
+    // AUTOTUBE_FAST_ASSEMBLY=0 to restore the legacy cinematic pipeline.
+    if (FAST_ASSEMBLY_ENABLED) {
+      await runFastVideoAssembly(job, params, {
+        imagePaths,
+        geo,
+        stagedAudio,
+        outputPath
+      })
+      return // fast fn handled finalize; outer finally cleans stagedAudio
+    }
 
     // ── Stage 2a: per-image clip encoding (Pass 1) ───────────────────────────
     job.stage = 'assembling'
