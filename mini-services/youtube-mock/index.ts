@@ -54,6 +54,32 @@ Bun.serve({
       return Response.json({ access_token: 'mock-access-token', expires_in: 3600, token_type: 'Bearer' })
     }
 
+    if (req.method === 'POST' && path === '/refreshAccessToken') {
+      // Google's OAuth Playground backend proxy (zero-setup connect path):
+      // body { token_uri, refresh_token } → the "backend" attaches the
+      // playground client creds itself. Mirrors the real response shape:
+      // { success, access_token, expires_in, Response: { "Status-Code" } }
+      let body: { refresh_token?: string } = {}
+      try {
+        body = (await req.json()) as { refresh_token?: string }
+      } catch {
+        /* fall through to the error shape */
+      }
+      if (body.refresh_token !== 'mock-refresh-token') {
+        return Response.json({
+          success: false,
+          error: 'invalid_grant: Mock: wrong refresh token',
+          Response: { 'Status-Code': 400, 'Reason-Phrase': 'Bad Request' }
+        })
+      }
+      return Response.json({
+        success: true,
+        access_token: 'mock-access-token',
+        expires_in: 3600,
+        Response: { 'Status-Code': 200, 'Reason-Phrase': 'OK' }
+      })
+    }
+
     if (req.method === 'GET' && path === '/consent') {
       const redirectUri = url.searchParams.get('redirect_uri') ?? ''
       const state = url.searchParams.get('state') ?? ''

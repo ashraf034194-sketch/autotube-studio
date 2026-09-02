@@ -34,9 +34,12 @@ function setupGuidePage(redirectUri: string): NextResponse {
   h1{font-size:18px;margin:0 0 12px}
   ol{padding-left:20px;margin:12px 0} li{margin:8px 0}
   .hint{color:#a3a3a3;font-size:13px}
+  .free{color:#34d399;font-size:13px;margin:8px 0}
+  .alt{border:1px solid #262626;border-radius:8px;padding:12px;margin-top:12px;font-size:13px}
 </style></head><body><div class="card">
-<h1>⚡ One-time app setup needed</h1>
-<p>One-click connect needs the app's own Google OAuth client (end users never see it).</p>
+<h1>⚡ One-time app setup (optional)</h1>
+<p class="free">✔ 100% free — no bank card, no billing, no credit card at any step.</p>
+<p>This unlocks the extra-fast <b>1-click</b> connect (end users never see it). You can also skip ALL of this — connect with just your Google account via <a href="https://developers.google.com/oauthplayground" style="color:#60a5fa">Google's OAuth Playground</a>.</p>
 <ol>
   <li>Open <b>console.cloud.google.com</b> → new project → enable <b>YouTube Data API v3</b>.</li>
   <li>OAuth consent screen → External → add the Google accounts you want to connect with as <b>test users</b>.</li>
@@ -45,6 +48,7 @@ function setupGuidePage(redirectUri: string): NextResponse {
   <li>Restart the dev server → try Connect again. (Optional: <code>YOUTUBE_API_KEY</code> makes channel lookups exact.)</li>
 </ol>
 <p class="hint">After this one-time setup, every user connects with just a channel link + one click. Close this tab when done.</p>
+<div class="alt">💡 <b>No setup at all?</b> Back in AutoTube, use the <b>Zero-setup connect</b> card — Google's own OAuth Playground, only your Google account, no Cloud Console, no card.</div>
 </div></body></html>`
   return new NextResponse(html, {
     status: 200,

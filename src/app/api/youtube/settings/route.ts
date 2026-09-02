@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
-import { appClientCredentials } from '@/lib/youtube/oauth'
+import { appClientCredentials, playgroundClientCredentials } from '@/lib/youtube/oauth'
 import { fetchMyChannel } from '@/lib/youtube/upload'
 
 export const runtime = 'nodejs'
@@ -11,9 +11,17 @@ export const dynamic = 'force-dynamic'
  *
  *  GET    — connection status (never returns the secrets themselves) +
  *           appConfigured (one-click connect available?)
- *  POST   — ADVANCED manual connect { clientId, clientSecret, refreshToken }.
- *           The normal path is one-click OAuth (/api/youtube/oauth/start) —
- *           this stays for users who already have tokens from elsewhere.
+ *  POST   — connect with a key. THREE modes, auto-detected:
+ *             1. ZERO-SETUP (default): { refreshToken } only — the key from
+ *                Google's own OAuth Playground. No Google Cloud Console, no
+ *                project, no bank card — we verify it against the Playground's
+ *                public client and store it as authMode "playground".
+ *             2. ENV app client: { refreshToken } with GOOGLE_CLIENT_ID /
+ *                GOOGLE_CLIENT_SECRET set → authMode "manual" + env creds.
+ *             3. ADVANCED: { clientId, clientSecret, refreshToken } for users
+ *                who already have their own OAuth pair.
+ *           Optional channel display context (from the lookup card):
+ *           { channelUrl, handle, avatar, subscribers }.
  *  DELETE — disconnect (clears stored credentials; scheduled uploads stop)
  *
  * The credentials live in the on-disk SQLite db, so the connection survives
@@ -54,6 +62,10 @@ export async function POST(req: NextRequest) {
     clientSecret?: string
     refreshToken?: string
     defaultPrivacy?: string
+    channelUrl?: string
+    handle?: string
+    avatar?: string
+    subscribers?: string
   }
   try {
     body = await req.json()
@@ -61,22 +73,10 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 })
   }
 
-  const clientId = body.clientId?.trim() ?? ''
-  const clientSecret = body.clientSecret?.trim() ?? ''
   const refreshToken = body.refreshToken?.trim() ?? ''
   if (!refreshToken) {
     return NextResponse.json(
-      { error: 'Manual connect needs at least a Refresh Token (use one-click connect for the easy path).' },
-      { status: 400 }
-    )
-  }
-  // Client ID/Secret: use the given ones, else the app's env credentials.
-  const envCreds = appClientCredentials()
-  const effectiveClientId = clientId || envCreds?.clientId || ''
-  const effectiveClientSecret = clientSecret || envCreds?.clientSecret || ''
-  if (!effectiveClientId || !effectiveClientSecret) {
-    return NextResponse.json(
-      { error: 'Client ID + Client Secret are required for manual connect (or set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET).' },
+      { error: 'Paste your Google key (refresh token) — get one in 4 clicks from developers.google.com/oauthplayground, no setup needed.' },
       { status: 400 }
     )
   }
@@ -85,47 +85,90 @@ export async function POST(req: NextRequest) {
       ? body.defaultPrivacy
       : 'public'
 
+  // Detect the connection mode:
+  //   provided pair  → manual
+  //   env app client → manual (stored pair empty; env-first at upload time)
+  //   nothing else   → ZERO-SETUP Playground key (Google's own public client)
+  const providedId = body.clientId?.trim() ?? ''
+  const providedSecret = body.clientSecret?.trim() ?? ''
+  const envCreds = appClientCredentials()
+  let clientId: string
+  let clientSecret: string
+  let authMode: 'manual' | 'playground'
+  if (providedId && providedSecret) {
+    clientId = providedId
+    clientSecret = providedSecret
+    authMode = 'manual'
+  } else if (envCreds) {
+    clientId = ''
+    clientSecret = ''
+    authMode = 'manual'
+  } else {
+    const pg = playgroundClientCredentials()
+    clientId = pg.clientId
+    clientSecret = pg.clientSecret
+    authMode = 'playground'
+  }
+  const effectiveEnvCreds = envCreds ?? null
+
+  // Optional display context from the lookup card (channel URL the user
+  // typed / found — purely informational).
+  const ctx = {
+    channelUrl: body.channelUrl?.trim() || null,
+    handle: body.handle?.trim() || null,
+    avatar: body.avatar?.trim() || null,
+    subscribers: body.subscribers?.trim() || null
+  }
+
   // Verify against the real API BEFORE saving anything misleading.
   try {
     const channel = await fetchMyChannel({
-      clientId: effectiveClientId,
-      clientSecret: effectiveClientSecret,
-      refreshToken
+      clientId: clientId || effectiveEnvCreds?.clientId || '',
+      clientSecret: clientSecret || effectiveEnvCreds?.clientSecret || '',
+      refreshToken,
+      // zero-setup keys refresh via Google's own Playground proxy
+      ...(authMode === 'playground' ? { viaPlayground: true } : {})
     })
     await db.youtubeSettings.upsert({
       where: { id: 'singleton' },
       create: {
         id: 'singleton',
-        authMode: 'manual',
-        clientId: effectiveClientId,
-        clientSecret: effectiveClientSecret,
+        authMode,
+        clientId: authMode === 'manual' ? clientId || null : null,
+        clientSecret: authMode === 'manual' ? clientSecret || null : null,
         refreshToken,
         channelId: channel.channelId,
         channelTitle: channel.channelTitle,
+        ...ctx,
         defaultPrivacy
       },
       update: {
-        authMode: 'manual',
-        clientId: effectiveClientId,
-        clientSecret: effectiveClientSecret,
+        authMode,
+        clientId: authMode === 'manual' ? clientId || null : null,
+        clientSecret: authMode === 'manual' ? clientSecret || null : null,
         refreshToken,
         channelId: channel.channelId,
         channelTitle: channel.channelTitle,
+        ...ctx,
         defaultPrivacy,
         connectedAt: new Date()
       }
     })
     return NextResponse.json({
       ok: true,
+      authMode,
       channelId: channel.channelId,
       channelTitle: channel.channelTitle
     })
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'Verification failed — check the key.'
+    // Google rejects the (rotated) Playground client with invalid_client —
+    // point the user to the other connect paths instead of a dead end.
+    const hint = /invalid_client|unauthorized_client/i.test(message)
+      ? ' Google changed the Playground key — use the 1-click Connect (free, no card) instead.'
+      : ''
     return NextResponse.json(
-      {
-        ok: false,
-        error: err instanceof Error ? err.message : 'Verification failed — check the credentials.'
-      },
+      { ok: false, error: `${message.slice(0, 400)}${hint}` },
       { status: 400 }
     )
   }

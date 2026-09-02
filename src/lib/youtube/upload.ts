@@ -23,11 +23,18 @@ const execFileAsync = promisify(execFile)
 
 const OAUTH_BASE = () => process.env.YOUTUBE_OAUTH_BASE || 'https://oauth2.googleapis.com'
 const API_BASE = () => process.env.YOUTUBE_API_BASE || 'https://www.googleapis.com'
+/** Google's own OAuth Playground (the zero-setup connect path). */
+const PLAYGROUND_BASE = () =>
+  process.env.YOUTUBE_PLAYGROUND_BASE || 'https://developers.google.com/oauthplayground'
 
 export interface YoutubeCredentials {
   clientId: string
   clientSecret: string
   refreshToken: string
+  /** ZERO-SETUP mode: the refresh token was issued to Google's own OAuth
+   *  Playground client — refresh it via the Playground's public backend
+   *  proxy (no client secret exists on our side). */
+  viaPlayground?: boolean
 }
 
 export interface YoutubeUploadSpec {
@@ -58,11 +65,20 @@ const gTok = globalThis as unknown as { __ytTokenCache?: Map<string, CachedToken
 const tokenCache = (gTok.__ytTokenCache ??= new Map<string, CachedToken>())
 
 /** Exchange the refresh token for a fresh access token. Cached until ~1 min
- *  before expiry so a scheduler tick never pays the round-trip twice. */
+ *  before expiry so a scheduler tick never pays the round-trip twice.
+ *
+ *  Zero-setup (Playground) keys are refreshed through Google's own
+ *  Playground backend proxy (POST /refreshAccessToken) — that endpoint
+ *  attaches the Playground's client credentials itself, so no secret is
+ *  ever needed or stored. Regular keys go directly to oauth2.googleapis.com. */
 export async function getAccessToken(creds: YoutubeCredentials): Promise<string> {
   const key = creds.refreshToken
   const cached = tokenCache.get(key)
   if (cached && Date.now() < cached.expiresAt) return cached.token
+
+  if (creds.viaPlayground) {
+    return refreshViaPlayground(key)
+  }
 
   const res = await fetch(`${OAUTH_BASE()}/token`, {
     method: 'POST',
@@ -88,6 +104,47 @@ export async function getAccessToken(creds: YoutubeCredentials): Promise<string>
   }
   const expiresIn = typeof data.expires_in === 'number' ? data.expires_in : 3600
   tokenCache.set(key, {
+    token: data.access_token,
+    expiresAt: Date.now() + Math.max(60, expiresIn - 60) * 1000
+  })
+  return data.access_token
+}
+
+// ── zero-setup refresh — Google's own OAuth Playground proxy ──────────────
+
+/** Refresh a Playground-issued key via the Playground's public backend.
+ *  This is the exact call the Playground page's own "Refresh access token"
+ *  button makes — Google's backend signs it with the Playground client. */
+async function refreshViaPlayground(refreshToken: string): Promise<string> {
+  const res = await fetch(`${PLAYGROUND_BASE()}/refreshAccessToken`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'google-oauth-playground',
+      Referer: `${PLAYGROUND_BASE()}/`,
+      Origin: new URL(PLAYGROUND_BASE()).origin
+    },
+    body: JSON.stringify({
+      token_uri: `${OAUTH_BASE()}/token`,
+      refresh_token: refreshToken
+    }),
+    signal: AbortSignal.timeout(30_000)
+  })
+  const data = (await res.json().catch(() => ({}))) as {
+    success?: boolean
+    access_token?: string
+    expires_in?: number
+    error?: string
+    Response?: { 'Status-Code'?: number }
+  }
+  const proxyStatus = data.Response?.['Status-Code'] ?? res.status
+  if (!data.access_token || (proxyStatus && proxyStatus >= 400)) {
+    throw new Error(
+      `Token exchange failed (${proxyStatus}): ${data.error ?? 'unknown OAuth error'}`
+    )
+  }
+  const expiresIn = typeof data.expires_in === 'number' ? data.expires_in : 3600
+  tokenCache.set(refreshToken, {
     token: data.access_token,
     expiresAt: Date.now() + Math.max(60, expiresIn - 60) * 1000
   })

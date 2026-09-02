@@ -95,8 +95,28 @@ export function appClientCredentials(): { clientId: string; clientSecret: string
   return null
 }
 
-/** Resolve credentials for an upload: env (oauth app) first, then the
- * manually stored pair. Throws a friendly error when neither exists. */
+// ── ZERO-SETUP path — Google's own OAuth Playground client ─────────────────
+//
+// developers.google.com/oauthplayground is Google's OFFICIAL tool. A user can
+// mint a refresh token for THEIR OWN Google account there WITHOUT creating a
+// Google Cloud project, an OAuth client, or any billing/bank card — just
+// their Google login + one "Allow". Token refreshes go through the
+// Playground's own public backend proxy (upload.ts → refreshViaPlayground),
+// which attaches Google's Playground client credentials itself — so NO
+// client secret is ever needed or stored on our side. The id below is the
+// Playground's real public client (verified live from its authorize_uri);
+// env-overridable if Google ever rotates it.
+const PLAYGROUND_CLIENT_ID =
+  process.env.GOOGLE_PLAYGROUND_CLIENT_ID?.trim() || '407408718192.apps.googleusercontent.com'
+const PLAYGROUND_CLIENT_SECRET = process.env.GOOGLE_PLAYGROUND_CLIENT_SECRET?.trim() || ''
+
+export function playgroundClientCredentials(): { clientId: string; clientSecret: string } {
+  return { clientId: PLAYGROUND_CLIENT_ID, clientSecret: PLAYGROUND_CLIENT_SECRET }
+}
+
+/** Resolve upload credentials by connection mode: zero-setup (Playground)
+ * tokens always refresh with the Playground client; oauth/manual use env
+ * (app client) first, then the stored pair. */
 export async function resolveUploadCredentials(): Promise<{
   clientId: string
   clientSecret: string
@@ -105,6 +125,18 @@ export async function resolveUploadCredentials(): Promise<{
   const settings = await db.youtubeSettings.findUnique({ where: { id: 'singleton' } })
   if (!settings?.refreshToken) {
     throw new Error('YouTube channel is not connected.')
+  }
+  // zero-setup connection — always refresh with the Playground client
+  if (settings.authMode === 'playground') {
+    const pg = playgroundClientCredentials()
+    return {
+      clientId: pg.clientId,
+      clientSecret: '',
+      refreshToken: settings.refreshToken,
+      // refresh goes through Google's own Playground backend proxy —
+      // no client secret exists or is needed on our side
+      viaPlayground: true
+    }
   }
   const envCreds = appClientCredentials()
   const clientId = envCreds?.clientId ?? settings.clientId ?? ''

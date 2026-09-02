@@ -41,15 +41,19 @@ import { formatMb } from '@/components/video-download-buttons'
  *                      in SQLite → the background scheduler
  *                      (src/lib/youtube/scheduler.ts, started at server boot)
  *                      uploads at the chosen time SERVER-SIDE — the laptop can
- *                      be off. Channel connection = channel URL + ONE click:
- *                      the user pastes their channel link, we look it up from
- *                      public data, then Google's official page asks for ONE
- *                      "Allow" (required by Google security — no tool can
- *                      upload without the owner's one-time permission). After
- *                      that the refresh token is stored server-side and every
- *                      future upload is headless. No Client ID / Secret /
- *                      Token is ever typed by the user (an advanced manual
- *                      form exists as a fallback).
+ *                      be off. Channel connection needs ZERO setup: the user
+ *                      pastes their channel link (public lookup shows which
+ *                      channel it is), then either (a) zero-setup — 4 clicks
+ *                      on Google's own OAuth Playground with their Google
+ *                      account and one pasted key (NO Google Cloud Console,
+ *                      no project, no bank card), or (b) 1-click Google
+ *                      "Allow" when the app's own OAuth client is configured
+ *                      (free, optional, admin-only). One "Allow" is Google's
+ *                      security rule — only the channel owner can permit
+ *                      uploads to a channel. After that the refresh token is
+ *                      stored server-side and every future upload is
+ *                      headless. The user never types a Client ID / Secret
+ *                      (an advanced form exists as a fallback).
  *
  * Steps 1-2 need no credentials (content prep) — only the final upload does.
  */
@@ -105,22 +109,25 @@ interface SeoPack {
   thumbnailConcept: string
 }
 
-const MANUAL_STEPS: [string, string][] = [
+/** Zero-setup connect steps — Google's own OAuth Playground. No Google
+ *  Cloud Console, no project, no bank card — only the user's Google
+ *  account (one "Allow"), then one pasted key. */
+const PLAYGROUND_STEPS: [string, string][] = [
   [
-    'console.cloud.google.com',
-    'New project → APIs → enable "YouTube Data API v3".'
+    'Open the OAuth Playground',
+    "Google's own official page — the link above opens it in a new tab."
   ],
   [
-    'OAuth consent screen',
-    'External → add your Google account as a test user.'
+    'Paste the scope & press "Authorize APIs"',
+    'In the "Input your own scopes" box (bottom-left of step 1), paste the scope shown below, then press Authorize APIs.'
   ],
   [
-    'Create OAuth client (Desktop app)',
-    'Copy the Client ID and Client Secret.'
+    'Sign in & press "Allow"',
+    'Choose the Google account that OWNS your channel — Google asks one time for permission (its security rule: only the owner can allow uploads).'
   ],
   [
-    'developers.google.com/oauthplayground',
-    'Gear → "Use your own OAuth credentials" → paste ID + Secret → scope "youtube.upload" + "youtube.force-ssl" → Authorize → Exchange → copy the Refresh Token.'
+    'Exchange & copy the key',
+    'Press "Exchange authorization code for tokens", then copy the long value next to refresh_token — it starts with "1//".'
   ]
 ]
 
@@ -156,6 +163,8 @@ export function YoutubePublish({
   const [clientId, setClientId] = useState('')
   const [clientSecret, setClientSecret] = useState('')
   const [refreshToken, setRefreshToken] = useState('')
+  // zero-setup Playground key (paste-only connect — no Cloud Console)
+  const [playgroundToken, setPlaygroundToken] = useState('')
   const [connecting, setConnecting] = useState(false)
   const [connectError, setConnectError] = useState<string | null>(null)
 
@@ -385,11 +394,25 @@ export function YoutubePublish({
     }
   }, [looking, channelInput])
 
+  /** Scroll the zero-setup key card into view (primary path when the app's
+   *  own 1-click client is not configured). */
+  const revealPlayground = useCallback(() => {
+    requestAnimationFrame(() => {
+      document.getElementById('yt-playground')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+  }, [])
+
   /** Step 2 — open Google's official "Allow" page (the ONLY manual step;
    *  required by Google so strangers can't upload to channels they don't
    *  own). The callback stores the refresh token — fully headless after. */
   const connectOneClick = useCallback(() => {
     if (!found) return
+    // app not configured for 1-click → the zero-setup key path is primary
+    // (the 1-click setup guide page stays out of sight entirely)
+    if (settings?.appConfigured === false) {
+      revealPlayground()
+      return
+    }
     const params = new URLSearchParams()
     if (found.channelId) params.set('channelId', found.channelId)
     if (found.title) params.set('channelTitle', found.title)
@@ -400,7 +423,41 @@ export function YoutubePublish({
     const url = `/api/youtube/oauth/start${params.size ? `?${params.toString()}` : ''}`
     window.open(url, '_blank', 'noopener,noreferrer')
     setAuthWaiting(true)
-  }, [found])
+  }, [found, settings?.appConfigured, revealPlayground])
+
+  /** ZERO-SETUP connect — the refresh token from Google's own OAuth
+   *  Playground (their Google account + one "Allow", nothing else). */
+  const connectPlayground = useCallback(async () => {
+    const token = playgroundToken.trim()
+    if (!token) {
+      setConnectError('Paste the Google key from step 4 first (it starts with "1//").')
+      return
+    }
+    setConnecting(true)
+    setConnectError(null)
+    try {
+      const res = await fetch('/api/youtube/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          refreshToken: token,
+          ...(found?.url ? { channelUrl: found.url } : {}),
+          ...(found?.handle ? { handle: found.handle } : {}),
+          ...(found?.avatar ? { avatar: found.avatar } : {}),
+          ...(found?.subscribers ? { subscribers: found.subscribers } : {})
+        })
+      })
+      const data = (await res.json()) as { ok?: boolean; error?: string }
+      if (!res.ok || data.ok === false) throw new Error(data.error || 'Verification failed.')
+      setShowConnect(false)
+      setPlaygroundToken('')
+      await refresh()
+    } catch (err) {
+      setConnectError(err instanceof Error ? err.message : 'Verification failed.')
+    } finally {
+      setConnecting(false)
+    }
+  }, [playgroundToken, found, refresh])
 
   /** Advanced fallback — paste tokens directly (for exotic setups). */
   const connectManual = useCallback(async () => {
@@ -480,6 +537,103 @@ export function YoutubePublish({
   )
 
   const seoBusy = seoPhase !== null
+
+  // Zero-setup connect card — Google's own OAuth Playground key. Rendered
+  // as the PRIMARY path when the app's own 1-click client is not configured
+  // (no Google Cloud Console, no project, no bank card — the setup guide
+  // page never appears), and inside Advanced otherwise.
+  const playgroundCard = (
+    <div id="yt-playground" className="space-y-2.5 rounded-md border border-emerald-500/25 bg-emerald-500/[0.05] p-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-500/10">
+          <Sparkles className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+        </span>
+        <p className="text-xs font-semibold">Zero-setup connect</p>
+        <Badge
+          variant="outline"
+          className="border-emerald-500/25 bg-emerald-500/10 text-[10px] text-emerald-500"
+        >
+          no Cloud Console · no bank card
+        </Badge>
+      </div>
+      <p className="text-[11px] leading-relaxed text-muted-foreground">
+        Uses Google&apos;s own official{' '}
+        <a
+          className="font-medium text-foreground underline"
+          href="https://developers.google.com/oauthplayground"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          OAuth Playground
+          <ExternalLink className="ml-1 inline h-3 w-3 align-[-1px]" aria-hidden="true" />
+        </a>{' '}
+        — connect with only your Google account, one time.
+      </p>
+      <ol className="space-y-2 text-[11px] leading-relaxed text-muted-foreground">
+        {PLAYGROUND_STEPS.map(([name, detail], i) => (
+          <li key={name} className="flex gap-2">
+            <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[10px] tabular-nums">
+              {i + 1}
+            </span>
+            <span>
+              <span className="font-medium text-foreground">{name}</span> — {detail}
+            </span>
+          </li>
+        ))}
+      </ol>
+      <p className="text-[11px] text-muted-foreground">
+        Scope to paste in step 2:{' '}
+        <code
+          className="cursor-pointer rounded bg-muted px-1.5 py-0.5 text-[10px] break-all"
+          title="Click to select, then copy"
+          onClick={(e) => {
+            const range = document.createRange()
+            range.selectNodeContents(e.currentTarget)
+            const sel = window.getSelection()
+            sel?.removeAllRanges()
+            sel?.addRange(range)
+          }}
+        >
+          https://www.googleapis.com/auth/youtube.force-ssl
+        </code>
+      </p>
+      <div className="space-y-1">
+        <Label htmlFor="yt-playground-token" className="text-xs">
+          Google key <span className="text-muted-foreground">(from step 4)</span>
+        </Label>
+        <div className="flex gap-2">
+          <Input
+            id="yt-playground-token"
+            type="password"
+            value={playgroundToken}
+            onChange={(e) => setPlaygroundToken(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void connectPlayground()
+            }}
+            placeholder="1//0g…"
+            className="h-9 text-xs"
+            autoComplete="off"
+          />
+          <Button
+            type="button"
+            size="sm"
+            className="h-9 shrink-0"
+            disabled={connecting || !playgroundToken.trim()}
+            onClick={() => void connectPlayground()}
+          >
+            {connecting ? (
+              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : null}
+            Connect
+          </Button>
+        </div>
+      </div>
+      <p className="text-[11px] leading-relaxed text-muted-foreground">
+        The key works only for the Google account that created it — strangers can&apos;t use it for
+        your channel.
+      </p>
+    </div>
+  )
 
   return (
     <div className="space-y-3 rounded-lg border bg-background/60 p-4">
@@ -637,10 +791,12 @@ export function YoutubePublish({
                     type="button"
                     size="sm"
                     className="h-9 w-full"
-                    onClick={connectOneClick}
+                    onClick={settings?.appConfigured === false ? revealPlayground : connectOneClick}
                   >
                     <ArrowRight className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
-                    Connect this channel — 1 click
+                    {settings?.appConfigured === false
+                      ? 'Connect with a Google key — zero setup'
+                      : 'Connect this channel — 1 click'}
                   </Button>
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
                     Google will ask <span className="font-medium text-foreground">one time</span> for permission —
@@ -651,36 +807,28 @@ export function YoutubePublish({
                 </div>
               )}
 
-              {settings?.appConfigured === false && (
-                <p className="rounded-md border border-amber-500/25 bg-amber-500/10 p-2 text-[11px] leading-relaxed text-amber-600 dark:text-amber-500">
-                  One-time app setup needed first (admin): press Connect — the page that opens shows the exact
-                  steps. After that, every user connects with just a channel link + 1 click.
+              {/* ZERO-SETUP primary path — no Cloud Console, no bank card,
+                  no setup guide page ever appears for the user */}
+              {settings?.appConfigured === false && playgroundCard}
+
+              {connectError && (
+                <p className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive" role="alert">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {connectError}
                 </p>
               )}
 
               <details className="group">
                 <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground">
                   <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-                  Advanced — connect with tokens instead
+                  Advanced — already have your own Client ID / Secret?
                 </summary>
                 <div className="mt-2 space-y-2">
-                  <details className="group">
-                    <summary className="cursor-pointer list-none text-[11px] text-muted-foreground hover:text-foreground">
-                      How to get these 3 values — one-time, ~5 minutes →
-                    </summary>
-                    <ol className="mt-2 space-y-2 text-xs leading-relaxed text-muted-foreground">
-                      {MANUAL_STEPS.map(([name, detail], i) => (
-                        <li key={name} className="flex gap-2">
-                          <span className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border text-[10px] tabular-nums">
-                            {i + 1}
-                          </span>
-                          <span>
-                            <span className="font-medium text-foreground">{name}</span> — {detail}
-                          </span>
-                        </li>
-                      ))}
-                    </ol>
-                  </details>
+                  {settings?.appConfigured !== false && playgroundCard}
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Only for users who already have their own OAuth pair (e.g. made for another
+                    tool) — everyone else connects above without any setup.
+                  </p>
                   <div className="space-y-2">
                     <div className="space-y-1">
                       <Label htmlFor="yt-client-id" className="text-xs">Client ID</Label>
@@ -734,12 +882,6 @@ export function YoutubePublish({
                       'Save & Connect'
                     )}
                   </Button>
-                  {connectError && (
-                    <p className="flex items-start gap-1.5 text-xs leading-relaxed text-destructive" role="alert">
-                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      {connectError}
-                    </p>
-                  )}
                 </div>
               </details>
 
