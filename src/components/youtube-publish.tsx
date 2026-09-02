@@ -785,7 +785,7 @@ export function YoutubePublish({
                     )}
                   </div>
                   {found.note && (
-                    <p className="text-[11px] leading-relaxed text-amber-600 dark:text-amber-500">{found.note}</p>
+                    <p className="text-[11px] leading-relaxed text-neon">{found.note}</p>
                   )}
                   <Button
                     type="button"
@@ -942,7 +942,7 @@ export function YoutubePublish({
           </p>
         )}
         {seoSource === 'fallback' && (
-          <p className="text-[11px] text-amber-600 dark:text-amber-500">
+          <p className="text-[11px] text-neon">
             AI writer was busy — a basic pack was filled in locally. You can edit or retry.
           </p>
         )}
@@ -1143,7 +1143,7 @@ function ScheduledRowView({ row, onCancel }: { row: ScheduledRow; onCancel: () =
             Published
           </Badge>
         ) : status === 'uploading' ? (
-          <Badge variant="outline" className="border-amber-500/25 bg-amber-500/10 text-[10px] text-amber-500">
+          <Badge variant="outline" className="border-neon/25 bg-neon/10 text-[10px] text-neon">
             <Loader2 className="mr-1 h-3 w-3 animate-spin" aria-hidden="true" />
             Uploading
           </Badge>
