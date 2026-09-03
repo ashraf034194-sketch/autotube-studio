@@ -6,6 +6,7 @@ import {
   BookOpen,
   Clapperboard,
   Heart,
+  FolderOpen,
   ImageIcon,
   LayoutDashboard,
   Loader2,
@@ -25,8 +26,10 @@ import {
   SheetTrigger
 } from '@/components/ui/sheet'
 import { StudioTool, type StudioVariant } from '@/components/studio/studio-tool'
+import { BuildView } from '@/components/views/build-view'
 import { DashboardView } from '@/components/views/dashboard-view'
 import { GuideView } from '@/components/views/guide-view'
+import { ProjectsView } from '@/components/views/projects-view'
 import { WizardView } from '@/components/views/wizard-view'
 import { YoutubeView } from '@/components/views/youtube-view'
 import { WhyUsView } from '@/components/views/why-us-view'
@@ -48,7 +51,11 @@ const NAV: {
 }[] = [
   {
     group: 'Overview',
-    items: [{ key: 'dashboard', label: 'Dashboard', short: 'Dashboard', icon: LayoutDashboard, desc: 'Status & quick actions' }]
+    items: [
+      { key: 'dashboard', label: 'Dashboard', short: 'Dashboard', icon: LayoutDashboard, desc: 'Status & quick actions' },
+      { key: 'projects', label: 'Recent Projects', short: 'Projects', icon: FolderOpen, desc: 'All your videos in one place' },
+      { key: 'build', label: 'Video Build', short: 'Build', icon: Clapperboard, desc: 'Watch the live build' }
+    ]
   },
   {
     group: 'Create a video',
@@ -72,8 +79,10 @@ const NAV: {
 ]
 
 const PAGE_TITLES: Record<AppPage, string> = {
+  build: 'Video Build',
   create: 'Create a Video',
   dashboard: 'Dashboard',
+  projects: 'Recent Projects',
   google: 'Google Images → Video',
   flow: 'Flow Studio → Video',
   youtube: 'YouTube Connect',
@@ -183,7 +192,9 @@ export function AppShell() {
               transition={{ duration: 0.25 }}
             >
               {page === 'create' && <WizardView onNavigate={navigate} />}
+              {page === 'build' && <BuildView onNavigate={navigate} />}
               {page === 'dashboard' && <DashboardView onNavigate={navigate} />}
+              {page === 'projects' && <ProjectsView onNavigate={navigate} />}
               {page === 'guide' && <GuideView />}
               {page === 'youtube' && <YoutubeView />}
               {page === 'why' && <WhyUsView onNavigate={navigate} />}
@@ -295,9 +306,9 @@ function SidebarContent({
         {run && (
           <button
             type="button"
-            onClick={() => onNavigate(run.imageSource === 'search' ? 'google' : 'flow')}
+            onClick={() => onNavigate('build')}
             className="mt-2 flex w-full items-center gap-2.5 rounded-lg border border-neon/30 bg-neon/[0.06] px-2.5 py-2 text-left transition-colors hover:bg-neon/10"
-            aria-label="Active run — open its studio page"
+            aria-label="Active run — open the live build page"
           >
             {runLive ? (
               <Loader2 className="h-4 w-4 shrink-0 animate-spin text-neon" aria-hidden="true" />

@@ -496,7 +496,6 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
   }, [])
 
   const elapsed = run ? Math.max(0, Math.round(((run.doneAt ?? nowTick) - run.createdAt) / 1000)) : 0
-  const runPage: AppPage = run?.imageSource === 'search' ? 'google' : 'flow'
   const imgPct =
     run && run.imagesTotal > 0 ? Math.round((run.imagesDone / run.imagesTotal) * 100) : null
 
@@ -615,9 +614,22 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
                 size="sm"
                 variant={run.status === 'completed' ? 'default' : 'outline'}
                 className={run.status === 'completed' ? 'neon-glow' : 'border-neon/40 text-neon hover:bg-neon/10'}
-                onClick={() => onNavigate(runPage)}
+                onClick={() => {
+                  // Take the user straight to the live build floor — the
+                  // dedicated build page (works from any page, and the
+                  // sidebar "Run in progress" chip lands there too).
+                  try {
+                    if (run.runId) {
+                      window.localStorage.setItem('autotube.build.runId', run.runId)
+                    }
+                  } catch {
+                    /* storage unavailable — the build view falls back to the
+                     * wizard's run id key */
+                  }
+                  onNavigate('build')
+                }}
               >
-                Open the {runPage === 'google' ? 'Google Images' : 'Flow Studio'} page
+                Watch the live build
                 <ArrowRight className="ml-1.5 h-4 w-4" aria-hidden="true" />
               </Button>
             </CardContent>

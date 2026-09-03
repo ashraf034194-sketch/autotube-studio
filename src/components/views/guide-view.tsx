@@ -8,7 +8,9 @@ import {
   ImageIcon,
   KeyRound,
   Lightbulb,
+  Laptop,
   Mic,
+  MoonStar,
   Palette,
   Rocket,
   Sparkles,
@@ -101,6 +103,24 @@ const SOURCE_CARDS = [
   }
 ]
 
+const CLOSE_GO_STEPS = [
+  {
+    icon: Laptop,
+    title: 'Close your browser — nothing stops',
+    body: 'The moment you press Start, the whole build moves to the server. Every stage — rewrite, voiceover, images, video — keeps running without this tab, so closing the browser (or shutting your laptop) changes nothing.'
+  },
+  {
+    icon: MoonStar,
+    title: 'Sleep, travel, come back tomorrow',
+    body: 'Your video finishes on its own and uploads to your channel at the time you picked — even overnight, even with the laptop off. Scheduled uploads live in the database and a background scheduler on the server does the upload for you.'
+  },
+  {
+    icon: Clapperboard,
+    title: 'Find it again in one click',
+    body: 'Come back any time: the sidebar “Run in progress” chip and the Recent Projects page both take you straight back to the live build. Finished and published videos live forever in Recent Projects — thumbnail, YouTube link, and all.'
+  }
+]
+
 const FAQ = [
   {
     q: 'How long can my script be?',
@@ -116,7 +136,11 @@ const FAQ = [
   },
   {
     q: 'Does publishing upload my video even if I close the browser?',
-    a: 'Yes. Scheduled uploads are stored in the database and a background scheduler on the server uploads them at the chosen time — your laptop can be off. Connect your channel once on the YouTube page and every future upload is headless.'
+    a: 'Yes — the entire pipeline, not just publishing, runs on the server. Close the browser or shut your laptop right after pressing Start: the video still gets made (rewrite, voiceover, images, assembly) and uploads at the time you picked. Scheduled uploads are stored in the database and a background scheduler uploads them — your laptop can be off. Come back any time via Recent Projects → “Watch build”, or the sidebar “Run in progress” chip.'
+  },
+  {
+    q: 'I navigated to another page during a build — where is my video?',
+    a: 'Open “Video Build” in the sidebar (or click the “Run in progress” chip, or “Watch build” on any Recent Projects card). The dedicated build page reattaches to the live run and shows the full studio floor — agents, handoffs, and the current stage — no matter where you went in between.'
   },
   {
     q: 'What is the difference between 1080p and 4K?',
@@ -285,6 +309,53 @@ export function GuideView() {
                 prompts; abstract filler becomes weak visuals either way.
               </p>
             </div>
+          </CardContent>
+        </Card>
+      </motion.section>
+
+      {/* Close & Go — you can walk away */}
+      <motion.section
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.4, delay: 0.2 }}
+        aria-labelledby="closego-heading"
+      >
+        <h3 id="closego-heading" className="mb-3 text-sm font-semibold uppercase tracking-wider text-muted-foreground">
+          Close & Go — it finishes without you
+        </h3>
+        <Card className="border-emerald-500/30 bg-emerald-500/[0.04]">
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base text-emerald-500">
+              Start the video, close the laptop — it still gets made & published
+            </CardTitle>
+            <CardDescription>
+              The build is not tied to your browser or your laptop — here is exactly how it works.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="pt-0">
+            <ol className="space-y-2.5">
+              {CLOSE_GO_STEPS.map((s, i) => (
+                <li key={s.title} className="flex gap-3 rounded-lg border border-emerald-500/20 bg-background/60 p-3">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-500">
+                    <s.icon className="h-4 w-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold">
+                      {i + 1} · {s.title}
+                    </p>
+                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{s.body}</p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+            <p className="mt-3 rounded-lg bg-background/80 p-3 text-xs leading-relaxed text-muted-foreground">
+              <span className="font-semibold text-foreground">Good to know:</span> the live build
+              view is kept in memory for 4 hours after the run (so you can watch the replay), while
+              the finished MP4 and its YouTube upload record are permanent — Recent Projects keeps
+              them even after a restart. If a build ever needs attention, the failed stage tells
+              you exactly what happened, and “Retry with the same settings” restarts it in one
+              click.
+            </p>
           </CardContent>
         </Card>
       </motion.section>

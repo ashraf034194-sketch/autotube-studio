@@ -670,6 +670,26 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                 <p className="mt-1 text-xs text-muted-foreground">
                   Everything runs on the server — no need to keep this page open.
                 </p>
+                <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                  <span className="text-emerald-500/90">Need to step away?</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        if (runId) {
+                          window.localStorage.setItem('autotube.build.runId', runId)
+                        }
+                      } catch {
+                        /* storage unavailable — falls back to the wizard key */
+                      }
+                      onNavigate('build')
+                    }}
+                    className="font-medium text-neon underline decoration-neon/40 underline-offset-2 transition-colors hover:text-foreground hover:decoration-neon"
+                  >
+                    Open the live build page instead
+                  </button>
+                  — the sidebar “Run in progress” chip and Recent Projects bring you back too.
+                </div>
               </div>
             </CardContent>
           </Card>
