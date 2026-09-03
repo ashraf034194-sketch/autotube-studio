@@ -492,6 +492,22 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     if (mode === 'pick' && !whenLocal) setWhenLocal(defaultWhenLocal())
   }, [whenLocal])
 
+  // ── Step-4 time auto-heal (user-reported: "picked date & time but Next
+  //    does nothing") ── A stale draft-restored or past time value kept
+  //    Next silently disabled. The moment step 4 is entered (or pick-mode
+  //    is switched on), a value that is no longer in the future refreshes
+  //    to the next free slot. A MANUALLY picked past time is NOT
+  //    overwritten — it gets the amber explanation + one-click fix below
+  //    instead, so the user always sees why Next is waiting.
+  useEffect(() => {
+    if (step !== 4 || asap) return
+    const t = new Date(whenLocal).getTime()
+    const stale = !whenLocal || Number.isNaN(t) || t <= Date.now() - 60_000
+    if (stale) setWhenLocal(defaultWhenLocal())
+    // NOTE: whenLocal intentionally not a dep — heal on entry/mode-switch
+    // only; a manual (possibly past) pick is never fought, the hint owns it.
+  }, [step, asap])
+
   // ── START AUTOPILOT ──
   async function startAutopilot(): Promise<void> {
     if (starting || runId) return
@@ -855,6 +871,12 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   const voiceName = VOICES.find((v) => v.id === voice)?.name ?? voice
   const lookLabel = look === 'flow' ? 'Auto · AI images' : 'Real photos · Google'
 
+  // Step-4 picked-time validity (only in pick mode) — drives the amber
+  // explanation under the date-time input.
+  const whenTime = whenLocal ? new Date(whenLocal).getTime() : NaN
+  const whenInvalid =
+    !asap && step === 4 && (Number.isNaN(whenTime) || whenTime <= Date.now() - 60_000)
+
   return (
     <section aria-labelledby="wizard-heading" className="space-y-5">
       <div>
@@ -1194,8 +1216,23 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                           value={whenLocal}
                           min={toLocalInputValue(new Date())}
                           onChange={(e) => setWhenLocal(e.target.value)}
+                          aria-invalid={whenInvalid}
                           className="h-11 w-full max-w-xs rounded-lg border border-neon/20 bg-card px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40"
                         />
+                        {whenInvalid && (
+                          <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-500">
+                            <span aria-live="polite">
+                              That time is in the past — pick a future time so Next unlocks.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setWhenLocal(defaultWhenLocal())}
+                              className="font-medium underline decoration-amber-500/40 underline-offset-2 transition-colors hover:text-foreground"
+                            >
+                              Use the next free slot
+                            </button>
+                          </p>
+                        )}
                       </div>
                       <div>
                         <p className="mb-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
