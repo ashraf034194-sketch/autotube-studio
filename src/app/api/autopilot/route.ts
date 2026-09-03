@@ -40,6 +40,7 @@ import {
   INTERNAL_BASE,
   jsonGET,
   jsonPOST,
+  logOfficeEvent,
   makeStages,
   updateStage,
   type AutopilotJobInternal
@@ -818,6 +819,16 @@ export async function POST(req: NextRequest) {
   }
   autopilotJobs.set(job.id, job)
 
+  // Agent Office opens the job: the studio-wide line the whole floor sees.
+  logOfficeEvent(
+    job,
+    'system',
+    'info',
+    `New job on the floor — the studio team is on it (${
+      imageSource === 'search' ? 'real-photo mode' : 'AI-image mode'
+    })`
+  )
+
   // Search mode: relabel the prompts/images stages — keywords instead of
   // prompts, real Google photos instead of Flow AI generation.
   if (imageSource === 'search') {
@@ -966,6 +977,7 @@ export async function GET(req: NextRequest) {
     settings: job.settings,
     ...(job.publishPlan ? { publishPlan: job.publishPlan } : {}),
     ...(job.publish ? { publish: job.publish } : {}),
+    office: job.office ?? [],
     stages: job.stages,
     live: job.live,
     artifacts: job.artifacts,

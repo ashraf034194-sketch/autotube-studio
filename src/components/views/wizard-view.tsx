@@ -7,12 +7,8 @@ import {
   ArrowRight,
   Camera,
   Check,
-  Clapperboard,
   Download,
-  ImageIcon,
   Loader2,
-  Mic,
-  Palette,
   Play,
   ShieldCheck,
   WandSparkles,
@@ -22,15 +18,14 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { Progress } from '@/components/ui/progress'
 import { Textarea } from '@/components/ui/textarea'
+import { AgentOffice, OfficePreviewDemo } from '@/components/office/agent-office'
 import { useToast } from '@/hooks/use-toast'
 import { publishRun, type RunInfo } from '@/lib/ui/run-store'
 import type { AppPage } from '@/lib/ui/pages'
 import type {
   AutopilotSettings,
   AutopilotSnapshot,
-  AutopilotStage,
   AutopilotStageKey,
   ImageSource
 } from '@/lib/autopilot/types'
@@ -77,23 +72,6 @@ const STEPS: { label: string; heading: string }[] = [
   { label: 'Schedule', heading: 'When should it go live?' },
   { label: 'Start', heading: 'Review & start' }
 ]
-
-/** Friendly, jargon-free labels for the live stage checklist. */
-const STAGE_FRIENDLY: Record<AutopilotStageKey, string> = {
-  rewrite: 'Script polished',
-  voiceover: 'Voice recorded',
-  prompts: 'Visuals planned',
-  images: 'Images created',
-  video: 'Video edited'
-}
-
-const STAGE_ICONS: Record<AutopilotStageKey, typeof WandSparkles> = {
-  rewrite: WandSparkles,
-  voiceover: Mic,
-  prompts: Palette,
-  images: ImageIcon,
-  video: Clapperboard
-}
 
 interface BridgeStatusLite {
   ok?: boolean
@@ -150,29 +128,6 @@ function formatElapsed(seconds: number): string {
   const s = Math.max(0, seconds)
   const m = Math.floor(s / 60)
   return `${m}:${String(s % 60).padStart(2, '0')}`
-}
-
-/** Overall 0-100 progress: done stages count 1/5 each; the images stage
- *  counts fractionally by completed/total and video by its own %. */
-function overallProgress(snap: AutopilotSnapshot): number {
-  let sum = 0
-  for (const st of snap.stages) {
-    if (st.status === 'done') {
-      sum += 1
-    } else if (st.status === 'active') {
-      if (st.key === 'images') {
-        const total = snap.live.images.total
-        sum += total > 0 ? Math.min(1, snap.live.images.completed / total) : 0.1
-      } else if (st.key === 'video' && st.progress != null) {
-        sum += Math.min(1, Math.max(0, st.progress) / 100)
-      } else if (st.key === 'voiceover' && snap.live.voiceover.totalChunks > 0) {
-        sum += Math.min(1, snap.live.voiceover.completedChunks / snap.live.voiceover.totalChunks)
-      } else if (st.key === 'rewrite') {
-        sum += 0.5
-      }
-    }
-  }
-  return Math.round((sum / snap.stages.length) * 100)
 }
 
 /** Keep polling while the run is live, or up to 10 min past completion
@@ -269,6 +224,17 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   // Live external states
   const [channel, setChannel] = useState<ChannelStatusLite | null>(null)
   const [bridge, setBridge] = useState<BridgeStatusLite | null>(null)
+
+  // Office preview (?office=preview) — a clearly-labeled simulated floor so
+  // the team can be met BEFORE starting a real run (no server work happens).
+  const [officePreview, setOfficePreview] = useState(false)
+  useEffect(() => {
+    try {
+      if (window.location.search.includes('office=preview')) setOfficePreview(true)
+    } catch {
+      /* ignore */
+    }
+  }, [])
 
   // Start / run
   const [starting, setStarting] = useState(false)
@@ -709,6 +675,11 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
           </Card>
         )}
 
+        {/* ── THE AGENT OFFICE — the live studio floor ──
+            One desk per specialist; each hands work to the next (the flying
+            packages + the studio feed below show every handoff). */}
+        <AgentOffice snap={snap} now={nowTick} aiPaused={aiPaused} aiChecking={aiChecking} />
+
         {/* ── FAILURE ── */}
         {snap?.status === 'failed' && (
           <Card className="border-destructive/40 bg-destructive/[0.06]">
@@ -824,129 +795,36 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
           </Card>
         )}
 
-        {/* ── STAGE CHECKLIST + PROGRESS (running / awaiting_images) ── */}
-        {(snap === null || snap.status === 'running' || snap.status === 'awaiting_images') && (
-          <Card>
-            <CardContent className="space-y-4 p-4 sm:p-6">
-              <div>
-                <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
-                  <span>Overall progress</span>
-                  <span className="tabular-nums text-neon">
-                    {snap ? `${overallProgress(snap)}%` : 'Starting…'}
-                  </span>
-                </div>
-                <Progress
-                  value={snap ? overallProgress(snap) : 0}
-                  aria-label="Overall autopilot progress"
-                />
-              </div>
-
-              <ol className="space-y-2.5" aria-label="Autopilot stage checklist">
-                {(snap?.stages ?? []).map((st: AutopilotStage) => {
-                  const Icon = STAGE_ICONS[st.key]
-                  const done = st.status === 'done'
-                  const active = st.status === 'active'
-                  const errored = st.status === 'error'
-                  return (
-                    <li
-                      key={st.key}
-                      className={`flex items-start gap-3 rounded-lg border p-3 transition-colors ${
-                        done
-                          ? 'border-emerald-500/25 bg-emerald-500/[0.04]'
-                          : active
-                            ? 'border-neon/30 bg-neon/[0.05]'
-                            : 'border-border/60 bg-card'
-                      }`}
-                    >
-                      <span
-                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
-                          done
-                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
-                            : active
-                              ? 'border-neon/30 bg-neon/10 text-neon'
-                              : 'border-border text-muted-foreground/60'
-                        }`}
-                      >
-                        {done ? (
-                          <Check className="h-4 w-4" aria-hidden="true" />
-                        ) : active ? (
-                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                        ) : (
-                          <Icon className="h-4 w-4" aria-hidden="true" />
-                        )}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <p
-                          className={`text-sm font-medium ${
-                            done ? 'text-foreground' : active ? 'text-foreground' : 'text-muted-foreground/70'
-                          }`}
-                        >
-                          {STAGE_FRIENDLY[st.key]}
-                          {st.key === 'images' && snap && snap.live.images.total > 0 && (
-                            <span className="ml-2 rounded-full border border-neon/25 bg-neon/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-neon">
-                              {snap.live.images.completed}/{snap.live.images.total}
-                            </span>
-                          )}
-                          {st.key === 'video' && st.progress != null && (
-                            <span className="ml-2 text-[11px] font-medium tabular-nums text-neon">
-                              {Math.max(0, Math.min(100, st.progress))}%
-                            </span>
-                          )}
-                        </p>
-                        {active && st.detail && (
-                          <p className="mt-0.5 truncate text-xs text-muted-foreground" title={st.detail}>
-                            {st.detail}
-                          </p>
-                        )}
-                        {st.key === 'images' && active && snap && snap.live.images.total > 0 && (
-                          <div className="mt-2 flex items-center gap-3">
-                            <span className="shrink-0 text-[11px] font-medium tabular-nums text-neon">
-                              {snap.live.images.completed}/{snap.live.images.total} images
-                            </span>
-                            <Progress
-                              value={Math.min(
-                                100,
-                                Math.round(
-                                  (snap.live.images.completed / snap.live.images.total) * 100
-                                )
-                              )}
-                              aria-label={`Images generated: ${snap.live.images.completed} of ${snap.live.images.total}`}
-                              className="h-1.5 min-w-0 flex-1"
-                            />
-                          </div>
-                        )}
-                      </div>
-                      {errored && (
-                        <span className="text-xs font-medium text-destructive">failed</span>
-                      )}
-                    </li>
-                  )
-                })}
-                {snap === null && (
-                  <li className="flex items-center gap-3 rounded-lg border border-neon/30 bg-neon/[0.05] p-3">
-                    <Loader2 className="h-4 w-4 animate-spin text-neon" aria-hidden="true" />
-                    <p className="text-sm text-muted-foreground">Waking the autopilot…</p>
-                  </li>
-                )}
-              </ol>
-
-              {aiPaused && (
-                <p className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] p-3 text-xs leading-relaxed text-amber-500">
-                  <Camera className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  The AI studio is paused — your video finishes with real photos automatically, so
-                  nothing to do here.
-                </p>
-              )}
-              {aiChecking && (
-                <p className="flex items-start gap-2 rounded-lg border border-border/60 bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
-                  <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
-                  Checking the AI studio… images start filling automatically once it responds.
-                </p>
-              )}
-            </CardContent>
-          </Card>
-        )}
       </motion.section>
+    )
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // OFFICE PREVIEW (?office=preview) — meet the team without starting a run
+  // ══════════════════════════════════════════════════════════════════════════
+  if (officePreview && !runId) {
+    return (
+      <section className="space-y-5" aria-label="Studio team preview">
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="text-2xl font-bold tracking-tight sm:text-3xl">
+            Meet your <span className="neon-text">studio team</span>
+          </h2>
+          <Button
+            type="button"
+            variant="outline"
+            className="ml-auto h-10"
+            onClick={() => setOfficePreview(false)}
+          >
+            <ArrowLeft className="mr-1.5 h-4 w-4" aria-hidden="true" />
+            Back to the wizard
+          </Button>
+        </div>
+        <p className="max-w-2xl text-sm text-muted-foreground">
+          This is a simulated preview — nobody is actually working yet. Start a real video and this
+          same floor builds YOUR video: watch the desks light up and the work travel down the line.
+        </p>
+        <OfficePreviewDemo />
+      </section>
     )
   }
 

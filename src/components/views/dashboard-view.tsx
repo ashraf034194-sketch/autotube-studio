@@ -32,6 +32,7 @@ import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
 import { subscribeRun, type RunInfo, runStatusLabel } from '@/lib/ui/run-store'
+import { OfficeStrip } from '@/components/office/agent-office'
 import type { AppPage } from '@/lib/ui/pages'
 
 interface DashboardViewProps {
@@ -596,6 +597,8 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
               )}
             </CardHeader>
             <CardContent className="space-y-3 pt-0">
+              {/* the pocket office — 6 avatar dots, status rings per desk */}
+              <OfficeStrip run={run} />
               {imgPct !== null && run.status !== 'completed' && run.status !== 'failed' && (
                 <div>
                   <div className="mb-1.5 flex items-center justify-between text-xs text-muted-foreground">

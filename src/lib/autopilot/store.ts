@@ -16,7 +16,9 @@ import {
   type AutopilotJob,
   type AutopilotSettings,
   type AutopilotStage,
-  type AutopilotStageKey
+  type AutopilotStageKey,
+  type OfficeAgentKey,
+  type OfficeEvent
 } from '@/lib/autopilot/types'
 
 // ── Job store ────────────────────────────────────────────────────────────────
@@ -84,6 +86,61 @@ export function makeStages(): AutopilotStage[] {
   }))
 }
 
+// ── The Agent Office feed ────────────────────────────────────────────────────
+//
+// One honest, append-only server-side log of what every desk started /
+// finished / handed over / failed. Ring-buffered (last MAX_OFFICE_EVENTS)
+// so a 250-image run can never bloat the snapshot. The event id counter
+// lives on globalThis so hot-reload never resets ordering mid-run.
+
+const MAX_OFFICE_EVENTS = 60
+const gOffice = globalThis as unknown as { __officeEventSeq?: number }
+
+/** "Clocking in" lines — what each desk says when work begins (flow mode). */
+const OFFICE_START_FLOW: Record<AutopilotStageKey, string> = {
+  rewrite: 'Clocking in — polishing your script into YouTube shape',
+  voiceover: 'In the voice booth — recording the narration chunk by chunk',
+  prompts: 'Writing the visual prompt for every scene of the script',
+  images: 'Running the image farm — scenes generate in parallel',
+  video: 'At the editing desk — assembling the final cut'
+}
+
+/** Search-mode voice (real photos instead of AI generation). */
+const OFFICE_START_SEARCH: Record<AutopilotStageKey, string> = {
+  ...OFFICE_START_FLOW,
+  prompts: 'Scouting the keywords that will find real photos',
+  images: 'Photo scouts dispatched — fetching real photos in parallel'
+}
+
+/** Handoff lines — logged on the RECEIVING desk when work moves down the
+ *  chain ("polished script → the voice booth"). */
+const OFFICE_HANDOFF_FLOW: Record<AutopilotStageKey, string> = {
+  rewrite: 'Job handed to the script desk',
+  voiceover: 'Polished script handed to the voice booth',
+  prompts: 'Narration handed to the art director',
+  images: 'Visual plan handed to the image farm',
+  video: 'Images + narration handed to the editing suite'
+}
+
+const OFFICE_HANDOFF_SEARCH: Record<AutopilotStageKey, string> = {
+  ...OFFICE_HANDOFF_FLOW,
+  prompts: 'Narration handed to the photo scouts',
+  images: 'Keywords handed to the photo scouts'
+}
+
+export function logOfficeEvent(
+  job: AutopilotJob,
+  agent: OfficeAgentKey,
+  kind: OfficeEvent['kind'],
+  text: string
+): void {
+  const seq = (gOffice.__officeEventSeq ??= 0) + 1
+  gOffice.__officeEventSeq = seq
+  const events = (job.office ??= [])
+  events.push({ id: seq, t: Date.now(), agent, kind, text })
+  if (events.length > MAX_OFFICE_EVENTS) events.splice(0, events.length - MAX_OFFICE_EVENTS)
+}
+
 export function findStage(job: AutopilotJob, key: AutopilotStageKey): AutopilotStage {
   return job.stages.find((s) => s.key === key)!
 }
@@ -94,6 +151,23 @@ export function beginStage(job: AutopilotJob, key: AutopilotStageKey, detail: st
   s.detail = detail
   s.progress = null
   s.startedAt = Date.now()
+  // ── Agent Office: the desk starts working, and if the previous desk in
+  // the chain just finished, this moment IS the visible handoff.
+  const search = job.settings.imageSource === 'search'
+  logOfficeEvent(job, key, 'start', (search ? OFFICE_START_SEARCH : OFFICE_START_FLOW)[key])
+  const chain: AutopilotStageKey[] = ['rewrite', 'voiceover', 'prompts', 'images', 'video']
+  const prevKey = chain[chain.indexOf(key) - 1]
+  if (prevKey) {
+    const prev = job.stages.find((st) => st.key === prevKey)
+    if (prev && prev.status === 'done') {
+      logOfficeEvent(
+        job,
+        key,
+        'handoff',
+        (search ? OFFICE_HANDOFF_SEARCH : OFFICE_HANDOFF_FLOW)[key] ?? 'Work handed down the line'
+      )
+    }
+  }
 }
 
 export function updateStage(
@@ -115,6 +189,9 @@ export function finishStage(job: AutopilotJob, key: AutopilotStageKey, detail: s
   s.detail = detail
   s.progress = 100
   s.doneAt = Date.now()
+  // ── Agent Office: the desk wraps up (the detail line is already the
+  // perfect human summary — "Script polished — 812 words → 779").
+  logOfficeEvent(job, key, 'done', detail)
 }
 
 export function failJob(job: AutopilotJobInternal, key: AutopilotStageKey, message: string): void {
@@ -126,6 +203,7 @@ export function failJob(job: AutopilotJobInternal, key: AutopilotStageKey, messa
   job.failedStage = key
   job.error = message
   job.doneAt = Date.now()
+  logOfficeEvent(job, key, 'error', message)
   console.error(`[autopilot ${job.id}] FAILED at "${key}": ${message}`)
 }
 
@@ -352,6 +430,14 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
     )
     job.status = 'completed'
     job.doneAt = Date.now()
+    logOfficeEvent(
+      job,
+      'system',
+      'info',
+      job.publishPlan
+        ? 'Final cut delivered — the publisher takes it from here'
+        : 'Job delivered — the video is ready to download'
+    )
 
     // Pre-set publish plan → finalize NOW, fully server-side (SEO pack +
     // viral thumbnail + persistent file copy + the ScheduledUpload row).

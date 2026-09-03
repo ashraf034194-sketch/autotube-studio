@@ -25,7 +25,7 @@ import { db } from '@/lib/db'
 import { buildYoutubeSeoPack } from '@/lib/youtube/seo'
 import { generateViralThumbnail, THUMBNAIL_ROOT } from '@/lib/youtube/thumbnail'
 import { getVideoOutputPath } from '@/lib/video-assembly'
-import type { AutopilotJobInternal } from './store'
+import { logOfficeEvent, type AutopilotJobInternal } from './store'
 
 /** Persistent video store (same lifetime as the SQLite db + thumbnails). */
 const PERSISTED_VIDEO_ROOT = path.join(process.cwd(), 'db', 'videos')
@@ -61,6 +61,8 @@ export async function finalizeScheduledPublish(
 
     // ── 1 — AI SEO pack (LLM, direct server call) ──
     publish.status = 'seo'
+    logOfficeEvent(job, 'publish', 'handoff', 'Final cut handed to the publisher')
+    logOfficeEvent(job, 'publish', 'start', 'Writing the title, description & tags (SEO pack)')
     const { pack } = await buildYoutubeSeoPack({
       script: script.slice(0, 40_000),
       ...(durationSeconds ? { durationSeconds } : {})
@@ -69,6 +71,7 @@ export async function finalizeScheduledPublish(
 
     // ── 2 — viral thumbnail (AI image, direct call — best-effort) ──
     publish.status = 'thumbnail'
+    logOfficeEvent(job, 'publish', 'info', 'Painting the viral thumbnail')
     let thumbnailPath: string | null = null
     try {
       const thumb = await generateViralThumbnail({
@@ -121,6 +124,14 @@ export async function finalizeScheduledPublish(
       }
     })
     publish.uploadId = row.id
+    logOfficeEvent(
+      job,
+      'publish',
+      'done',
+      `Upload booked — the server posts it at the exact scheduled time (${new Date(
+        plan.scheduledAt
+      ).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })})`
+    )
 
     const when = new Date(plan.scheduledAt).toISOString()
     console.log(
@@ -131,6 +142,12 @@ export async function finalizeScheduledPublish(
   } catch (err) {
     publish.status = 'failed'
     publish.error = err instanceof Error ? err.message : String(err)
+    logOfficeEvent(
+      job,
+      'publish',
+      'error',
+      `Could not book the upload — ${publish.error} (the finished video is still downloadable)`
+    )
     console.error(`[autopilot ${job.id}] publish finalize FAILED: ${publish.error}`)
   }
 }

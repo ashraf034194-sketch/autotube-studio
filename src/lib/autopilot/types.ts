@@ -235,6 +235,8 @@ export interface AutopilotJob {
   publishPlan?: PublishPlan
   /** Live state once the run completed with a publishPlan. */
   publish?: PublishState
+  /** Agent-Office activity feed (see OfficeEvent below). */
+  office?: OfficeEvent[]
   stages: AutopilotStage[]
   live: {
     voiceover: VoiceoverLive
@@ -255,6 +257,8 @@ export interface AutopilotSnapshot {
   settings: AutopilotSettings
   publishPlan?: PublishPlan
   publish?: PublishState
+  /** Agent-Office activity feed (kept newest-last; UI renders newest-first). */
+  office?: OfficeEvent[]
   stages: AutopilotStage[]
   live: AutopilotJob['live']
   artifacts: AutopilotArtifacts
@@ -279,3 +283,40 @@ export const STAGE_LABELS_SEARCH: Record<AutopilotStageKey, string> = {
   images: 'Real photos · direct web fetch',
   video: 'Assembling final video'
 }
+
+// ── The Agent Office (live studio floor) ──────────────────────────────────────
+//
+// Every pipeline step is personified as a named studio specialist who sits
+// at a desk with a computer (the UI renders them side by side — parallel
+// work is visible, and one agent handing work to the next is an EVENT the
+// user can watch). The server keeps an honest, append-only feed of what
+// each agent started / finished / handed over / failed — the office floor
+// in the browser just replays it live.
+
+/** Which agent (desk) an office event belongs to. Stage keys map 1:1 to
+ *  desks; 'publish' is the post-video publisher; 'system' is the studio
+ *  itself (job opened / delivered lines). */
+export type OfficeAgentKey = AutopilotStageKey | 'publish' | 'system'
+
+export interface OfficeEvent {
+  /** Monotonic id (events arrive in id order; the UI tracks the last seen). */
+  id: number
+  /** Epoch-ms when it happened. */
+  t: number
+  agent: OfficeAgentKey
+  kind: 'start' | 'handoff' | 'done' | 'error' | 'info'
+  /** Human one-liner (no agent name inside — the UI adds the name plate). */
+  text: string
+}
+
+/** Execution order of the desks — used to attribute handoffs (the event is
+ *  logged on the RECEIVING agent; the giver is the previous desk that just
+ *  finished). 'publish' follows 'video'. */
+export const OFFICE_CHAIN: OfficeAgentKey[] = [
+  'rewrite',
+  'voiceover',
+  'prompts',
+  'images',
+  'video',
+  'publish'
+]
