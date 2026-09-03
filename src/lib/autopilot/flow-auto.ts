@@ -69,6 +69,9 @@ export interface FlowAutoRun {
   doneAt: number | null
   stopRequested: boolean
   finishing: boolean
+  /** Per-slot failure budget — a slot that keeps failing is marked error and
+   *  skipped instead of re-enqueueing forever (live-observed infinite loop). */
+  slotAttempts: Map<number, number>
   /** HANDS-OFF FALLBACK: the real-photos fallback already fired for this run
    *  (guards against retry loops once the image job switched to search mode). */
   fallbackTried?: boolean
@@ -97,6 +100,27 @@ function log(run: FlowAutoRun, msg: string): void {
   run.logs.push({ t: Date.now(), msg })
   if (run.logs.length > 100) run.logs.shift()
   console.log(`[flow-auto ${run.autopilotId.slice(0, 8)}] ${msg}`)
+}
+
+/** Per-slot failure budget: after 3 failures the slot is marked error so the
+ *  engine moves on (the hands-off fallback later fills it with real photos).
+ *  Without this the worker re-enqueues the SAME pending slot forever — the
+ *  live-observed infinite loop that ground one slot 12+ times. */
+function budgetSlotFailure(
+  run: FlowAutoRun,
+  imageJob: NonNullable<ReturnType<typeof getFlowImageJob>>,
+  index: number
+): void {
+  const attempts = (run.slotAttempts.get(index) ?? 0) + 1
+  run.slotAttempts.set(index, attempts)
+  if (attempts >= 3) {
+    const slot = imageJob.slots.find((s) => s.index === index)
+    if (slot && slot.status === 'pending') {
+      slot.status = 'error'
+      slot.error = `Generation failed ${attempts} times — ${(run.lastError ?? 'unknown error').slice(0, 120)}`
+    }
+    log(run, `Slot ${index + 1}: failed ${attempts} times — marked failed, moving on (real photos will cover it).`)
+  }
 }
 
 export function getFlowAutoRun(autopilotId: string): FlowAutoRun | undefined {
@@ -147,6 +171,15 @@ export async function startFlowAuto(
     return { ok: false, error: 'The image job is not ready for generation (prompts missing).' }
   }
 
+  // A restart (e.g. after the studio was reconnected) retries the slots the
+  // previous attempt marked failed — reset them so the engine walks them.
+  for (const slot of imageJob.slots) {
+    if (slot.status === 'error') {
+      slot.status = 'pending'
+      slot.error = null
+    }
+  }
+
   const status = await getBridgeStatus()
   if (!status.ok || status.offline) {
     return {
@@ -183,7 +216,8 @@ export async function startFlowAuto(
     startedAt: Date.now(),
     doneAt: null,
     stopRequested: false,
-    finishing: false
+    finishing: false,
+    slotAttempts: new Map<number, number>()
   }
   flowAutoRuns.set(autopilotId, run)
   log(run, `Engine started — ${run.total} slots, bridge mode "${run.mode}".`)
@@ -255,6 +289,7 @@ async function worker(run: FlowAutoRun): Promise<void> {
           run.lastError = 'Flow Bridge went offline — remaining slots stay pending (manual upload still works).'
           break
         }
+        budgetSlotFailure(run, imageJob, next.index)
         continue
       }
 
@@ -326,7 +361,7 @@ async function worker(run: FlowAutoRun): Promise<void> {
         // 'needs-login'), so it is confirmed against the live bridge state.
         if (
           run.mode === 'real' &&
-          /login required|login now|prompt box was not found|may not be secure/i.test(taskError)
+          /login required|login now|prompt box was not found|may not be secure|session ended/i.test(taskError)
         ) {
           const stLogin = await getBridgeStatus()
           if ((stLogin.mode ?? 'real') !== 'simulation' && stLogin.loginState !== 'ready') {
@@ -336,43 +371,11 @@ async function worker(run: FlowAutoRun): Promise<void> {
             break
           }
         }
+        budgetSlotFailure(run, imageJob, next.index)
       }
 
       run.currentSlot = null
       run.currentPrompt = null
-    }
-
-    // ── HANDS-OFF FALLBACK (login death) ──────────────────────────────────
-    // The video must still finish and upload at the exact scheduled time even
-    // when the AI studio session dies mid-run: silently hand the remaining
-    // slots to the Google-photos engine (flow-settings autoFallback, default
-    // ON) instead of leaving the run failed.
-    if (
-      run.status === 'error' &&
-      !run.fallbackTried &&
-      /login required|prompt box was not found|may not be secure/i.test(run.lastError ?? '')
-    ) {
-      run.fallbackTried = true
-      log(run, 'AI studio unavailable — finishing with real photos so the video still completes.')
-      try {
-        const fb = await tryFlowFallback(
-          run.autopilotId,
-          'Google login required mid-run'
-        )
-        if (fb.ok) {
-          run.status = 'stopped'
-          run.lastError = null
-          log(run, 'Photo engine took over — the remaining slots are being filled with real photos.')
-          // The SEARCH run is now the live engine — drop this flow-run shell
-          // from the registry so GET /api/flow-bridge/auto reports the search
-          // run (with the "finishing with real photos" badge) instead.
-          flowAutoRuns.delete(run.autopilotId)
-        } else {
-          log(run, `Fallback unavailable: ${fb.error}`)
-        }
-      } catch (err) {
-        log(run, `Fallback failed: ${err instanceof Error ? err.message : String(err)}`)
-      }
     }
 
     // ── finalization ────────────────────────────────────────────────────────
@@ -405,10 +408,61 @@ async function worker(run: FlowAutoRun): Promise<void> {
         log(run, `Stopped — ${completed}/${total} images were generated. Press "Assemble video" or restart auto-generation.`)
       } else if (completed > 0) {
         run.status = 'partial'
-        log(run, `${completed}/${total} images — press "Assemble video" to continue with these, or restart auto-generation for the rest.`)
+        log(run, `${completed}/${total} AI images generated — handing the remaining slots to the photo engine (automatic).`)
       } else {
         run.status = 'error'
         if (!run.lastError) run.lastError = 'No images were generated.'
+      }
+    }
+
+    // ── HANDS-OFF FALLBACK (login death OR unfinished slots) ───────────────
+    // Whatever went wrong (session died, Flow UI changed, generation keeps
+    // failing), the video must still finish and upload at the EXACT scheduled
+    // time: the remaining slots are handed to the Google-photos engine
+    // (flow-settings autoFallback, default ON). Slots the engine marked
+    // 'error' are reset to pending first — the photo engine walks pending
+    // slots only. Runs the user stopped deliberately are left alone.
+    if (
+      !run.fallbackTried &&
+      ((run.status === 'error' &&
+        /login required|prompt box was not found|may not be secure|session ended/i.test(
+          run.lastError ?? ''
+        )) ||
+        run.status === 'partial')
+    ) {
+      run.fallbackTried = true
+      log(
+        run,
+        'AI studio could not finish every image — completing the rest with real photos so the video still uploads on time.'
+      )
+      try {
+        const imageJob2 = getFlowImageJob(run.imageJobId)
+        if (imageJob2) {
+          for (const slot of imageJob2.slots) {
+            if (slot.status === 'error') {
+              slot.status = 'pending'
+              slot.error = null
+            }
+          }
+        }
+        const reason =
+          run.status === 'partial'
+            ? 'some AI images could not be generated'
+            : (run.lastError ?? 'the AI studio stopped mid-run').slice(0, 90)
+        const fb = await tryFlowFallback(run.autopilotId, reason)
+        if (fb.ok) {
+          run.status = 'stopped'
+          run.lastError = null
+          log(run, 'Photo engine took over — the remaining slots are being filled with real photos.')
+          // The SEARCH run is now the live engine — drop this flow-run shell
+          // from the registry so GET /api/flow-bridge/auto reports the search
+          // run (with the honest "finishing with real photos" badge) instead.
+          flowAutoRuns.delete(run.autopilotId)
+        } else {
+          log(run, `Fallback unavailable: ${fb.error}`)
+        }
+      } catch (err) {
+        log(run, `Fallback failed: ${err instanceof Error ? err.message : String(err)}`)
       }
     }
   } catch (err) {
@@ -484,6 +538,12 @@ export async function tryFlowFallback(
 
   const res = await startSearchAuto(autopilotId)
   if (res.ok) {
+    // Drop any dead flow-run shell so GET /api/flow-bridge/auto reports THIS
+    // engine (with the honest fallback badge) instead of a stale error.
+    const shell = flowAutoRuns.get(autopilotId)
+    if (shell && shell.status !== 'running' && shell.status !== 'starting') {
+      flowAutoRuns.delete(autopilotId)
+    }
     return { ok: true, fallback: true }
   }
   return { ok: false, error: `${reason} — photo fallback also unavailable: ${res.error}` }

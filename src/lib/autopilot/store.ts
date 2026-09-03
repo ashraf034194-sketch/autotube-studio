@@ -9,6 +9,7 @@
 
 import { NextRequest, NextResponse } from 'next/server'
 import { POST as videoPOST, GET as videoGET } from '@/app/api/video/route'
+import { bridgeControl } from '@/lib/flow-bridge'
 import { finalizeScheduledPublish } from './publish-finalize'
 import {
   STAGE_LABELS,
@@ -191,6 +192,12 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
   }
   try {
     beginStage(job, 'video', 'Preparing clips, captions and music…')
+    // FREE THE RAM first: video assembly (ffmpeg + sharp) needs headroom and
+    // the bridge's background Chromium holds hundreds of MB. Live-observed:
+    // a 21-image 1080p assembly OOM-killed the whole dev server while the
+    // Chromium sat idle. Closing it is invisible — the persistent profile
+    // keeps the login and it relaunches on demand.
+    void bridgeControl('close-browser').catch(() => {})
     const videoStart = await callRoute(
       videoPOST,
       jsonPOST(`${INTERNAL_BASE}/api/video`, {

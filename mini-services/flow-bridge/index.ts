@@ -545,8 +545,13 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
       if (/This browser or app may not be secure|Try using a different browser/i.test(content)) {
         void healBlockedProfile()
       }
+    } else if (url.includes('flow.google.com/about')) {
+      // The /about marketing page is PUBLIC — being on it proves NOTHING
+      // about the login (a dead session lands exactly here after relaunch;
+      // live-observed false 'ready' that started the engine signed-out).
+      value = 'unknown'
     } else if (url.includes('flow.google.com')) {
-      // Being INSIDE the Flow app means Google SSO already accepted us.
+      // Inside the actual Flow app (project/workspace) — Google SSO accepted.
       value = 'ready'
     } else if (url.includes('labs.google') || !/^https?:/i.test(url)) {
       // Marketing landing page / blank tab — no signal either way.
@@ -854,6 +859,194 @@ async function firstVisible(selectors: string[], timeoutMs: number): Promise<Ele
   }
 }
 
+/** Magic-byte sniff → file extension for captured image bytes. */
+function sniffImageExt(b64: string): string {
+  if (b64.startsWith('/9j/')) return 'jpg'
+  if (b64.startsWith('iVBOR')) return 'png'
+  if (b64.startsWith('R0lGOD')) return 'gif'
+  if (b64.startsWith('UklGR')) return 'webp'
+  return 'png'
+}
+
+/** Snapshot every loaded, real <img> src on the page (tile detection). */
+async function snapshotImageSrcs(): Promise<Set<string>> {
+  try {
+    const srcs = (await S.page!.evaluate(() =>
+      Array.from(document.images)
+        .filter((i) => i.complete && i.naturalWidth > 4)
+        .map((i) => i.currentSrc || i.src)
+        .filter(Boolean)
+    )) as string[]
+    return new Set<string>(srcs)
+  } catch {
+    return new Set<string>()
+  }
+}
+
+interface CapturedImage {
+  b64: string
+  ext: string
+}
+
+/**
+ * STILL-IMAGE mode switch (Task 33): Flow's output pill defaults to VIDEO
+ * ("Video · 360p · 8s") — minutes per asset and the wrong type for a video
+ * slideshow. Clicks the pill and picks the Image option. Best-effort and
+ * non-fatal: every failure is logged and the run continues (worst case Flow
+ * produces video tiles whose poster frames still get captured).
+ */
+async function ensureImageMode(): Promise<boolean> {
+  try {
+    const pill = await S.page!.evaluate(() => {
+      const match = (label: string): boolean =>
+        /^(image|photo|still)s?\b/i.test(label) || /^(video|veo)\b/i.test(label)
+      const walk = (el: Element): string | null => {
+        const own = el.children.length === 0 ? (el.textContent ?? '').trim() : ''
+        const label = (el.getAttribute('aria-label') ?? own).trim()
+        if (label && match(label)) return label
+        for (const c of Array.from(el.children)) {
+          const hit = walk(c)
+          if (hit) return hit
+        }
+        return null
+      }
+      const candidates = Array.from(
+        document.querySelectorAll('button, [role="button"], [class*="mode" i]')
+      )
+      for (const b of candidates) {
+        const r = b.getBoundingClientRect()
+        if (r.width < 2 || r.height < 2) continue
+        if (r.y < window.innerHeight * 0.5) continue // the bottom input bar
+        const hit = walk(b)
+        if (hit) return hit
+      }
+      return null
+    })
+    if (!pill) {
+      console.warn('[flow-bridge] image-mode: output pill not found — continuing as-is')
+      return false
+    }
+    if (/^(image|photo|still)/i.test(pill)) return true // already still-image
+    // Open the mode menu by clicking the pill.
+    const opened = await S.page!.evaluate(() => {
+      const match = (label: string): boolean => /^(video|veo)\b/i.test(label)
+      const walk = (el: Element): HTMLElement | null => {
+        const own = el.children.length === 0 ? (el.textContent ?? '').trim() : ''
+        const label = (el.getAttribute('aria-label') ?? own).trim()
+        if (label && match(label)) return el as HTMLElement
+        for (const c of Array.from(el.children)) {
+          const hit = walk(c)
+          if (hit) return hit
+        }
+        return null
+      }
+      const candidates = Array.from(
+        document.querySelectorAll('button, [role="button"], [class*="mode" i]')
+      )
+      for (const b of candidates) {
+        const r = b.getBoundingClientRect()
+        if (r.width < 2 || r.height < 2) continue
+        if (r.y < window.innerHeight * 0.5) continue
+        const hit = walk(b)
+        if (hit) {
+          const clickable = (hit.closest('button, [role="button"]') as HTMLElement | null) ?? hit
+          clickable.click()
+          return clickable
+        }
+      }
+      return null
+    })
+    if (!opened) return false
+    await sleep(700)
+    // Pick the "Image" option from the opened menu/listbox.
+    const picked = await S.page!.evaluate(() => {
+      const opts = Array.from(
+        document.querySelectorAll(
+          '[role="menuitem"], [role="option"], [role="menuitemradio"], [role="menuitemcheckbox"], button, [role="button"]'
+        )
+      )
+      for (const o of opts) {
+        const r = o.getBoundingClientRect()
+        if (r.width < 2 || r.height < 2) continue
+        const label = ((o.getAttribute('aria-label') ?? '') + ' ' + (o.textContent ?? ''))
+          .trim()
+          .toLowerCase()
+        if (/^(an? )?(image|photo|still)s?\b/.test(label) && label.length < 60) {
+          ;(o as HTMLElement).click()
+          return label
+        }
+      }
+      return null
+    })
+    await sleep(700)
+    if (!picked) {
+      console.warn('[flow-bridge] image-mode: menu opened but no Image option matched')
+      await S.page!.keyboard.press('Escape').catch(() => undefined)
+      return false
+    }
+    console.log(`[flow-bridge] image-mode: switched to "${picked}"`)
+    return true
+  } catch (err) {
+    console.warn(
+      '[flow-bridge] image-mode best-effort failed:',
+      err instanceof Error ? err.message : String(err)
+    )
+    return false
+  }
+}
+
+/**
+ * Wait for a NEW loaded tile image (src not in the before-set), then fetch
+ * its bytes IN-PAGE (blob:/https: are same-origin inside the page) — no
+ * download button, no hover games. Returns null on timeout.
+ */
+async function waitForNewImage(
+  before: Set<string>,
+  timeoutMs: number
+): Promise<CapturedImage | null> {
+  const rejected = new Set<string>()
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      const srcs = (await S.page!.evaluate(() =>
+        Array.from(document.images)
+          .filter((i) => i.complete && i.naturalWidth > 200 && (i.currentSrc || i.src))
+          .map((i) => i.currentSrc || i.src)
+      )) as string[]
+      const fresh = srcs.find((s) => !before.has(s) && !rejected.has(s))
+      if (fresh) {
+        const b64 = await S.page!.evaluate(async (url: string) => {
+          try {
+            const res = await fetch(url, { credentials: 'include' })
+            if (!res.ok) return null
+            const blob = await res.blob()
+            return await new Promise<string | null>((resolve) => {
+              const fr = new FileReader()
+              fr.onload = () => {
+                const s = String(fr.result)
+                const i = s.indexOf(',')
+                resolve(i >= 0 ? s.slice(i + 1) : null)
+              }
+              fr.onerror = () => resolve(null)
+              fr.readAsDataURL(blob)
+            })
+          } catch {
+            return null
+          }
+        }, fresh)
+        if (b64 && b64.length > 3000) {
+          return { b64, ext: sniffImageExt(b64) }
+        }
+        rejected.add(fresh) // spinner/placeholder or failed fetch — keep waiting
+      }
+    } catch {
+      /* transient — keep polling */
+    }
+    if (Date.now() > deadline) return null
+    await sleep(900)
+  }
+}
+
 async function runReal(t: Task): Promise<void> {
   await ensureBrowser()
   if (!S.page) throw new Error(S.lastError || 'Browser is not running.')
@@ -865,15 +1058,47 @@ async function runReal(t: Task): Promise<void> {
     )
   }
 
-  // If we're still sitting on the landing/marketing page, hop into the app.
-  const url = S.page?.url() ?? ''
-  if (!url.includes('flow.google')) {
-    try {
-      await S.page.goto(selStr('flowAppUrl', 'https://flow.google.com/'), { waitUntil: 'domcontentloaded', timeout: 30_000 })
-    } catch {
-      /* stay where we are — the selectors below may still find a prompt box */
+  // Be in the PROJECT workspace (prompt box + media grid + mode pill). The
+  // public marketing pages have none of these — hop to the project URL from
+  // selectors.json; a bounce to /about means the session died → honest
+  // login-required error (the app's fallback engine takes over from there).
+  let url = S.page?.url() ?? ''
+  if (!url.includes('flow.google.com/project')) {
+    const projectUrl = selStr('flowProjectUrl', '')
+    if (projectUrl) {
+      try {
+        await withTimeout(
+          S.page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+          35_000,
+          'opening the Flow project'
+        )
+      } catch {
+        /* fall back to the app root below */
+      }
+    }
+    url = S.page?.url() ?? ''
+    if (/flow\.google\.com\/about/.test(url)) {
+      // Signed-out sessions bounce to the public marketing page.
+      throw new Error(
+        'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes), or this run can finish with real photos instead.'
+      )
+    }
+    if (!url.includes('flow.google.com')) {
+      try {
+        await S.page.goto(selStr('flowAppUrl', 'https://flow.google.com/'), { waitUntil: 'domcontentloaded', timeout: 30_000 })
+      } catch {
+        /* stay where we are — the selectors below may still find a prompt box */
+      }
     }
   }
+
+  // STILL-IMAGE output (Task 33): Flow defaults to VIDEO output (minutes per
+  // asset, wrong type for a slideshow). Best-effort, non-fatal switch.
+  await ensureImageMode()
+
+  // Snapshot the currently loaded tile images — the NEW generation is the
+  // <img> that appears after submit and was not in this set.
+  const before = await snapshotImageSrcs()
 
   // Optional mode pre-toggle (e.g. "ingredients / image mode") — best effort.
   for (const s of selList('ingredientToggleSelectors')) {
@@ -922,10 +1147,30 @@ async function runReal(t: Task): Promise<void> {
     }
   }
 
-  // Wait for Flow to hand us the image via a browser download event.
-  const file = await waitForDownload(t.id, selNum('generateTimeoutMs', 150_000))
+  // ── CAPTURE (Task 33): the generated tile's <img> is fetched IN-PAGE
+  // (blob:/https: are same-origin there) and written straight to disk — no
+  // download button needed. The browser-download event stays as a fallback
+  // (manual clicks in the live view also land there while a task waits).
+  const shot = await waitForNewImage(before, selNum('generateTimeoutMs', 150_000))
+  if (shot) {
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true })
+    const file = path.join(DOWNLOAD_DIR, `${t.id}.${shot.ext}`)
+    fs.writeFileSync(file, Buffer.from(shot.b64, 'base64'))
+    if (fs.statSync(file).size >= 2000) {
+      t.file = file
+      t.ext = shot.ext
+      console.log(
+        `[flow-bridge] image ${t.id} captured in-page (${Math.round(shot.b64.length / 1024)} KB b64)`
+      )
+      return
+    }
+    console.warn(`[flow-bridge] image ${t.id} in-page capture too small — trying the download fallback`)
+  }
+  const file = await waitForDownload(t.id, 25_000)
   if (!fs.existsSync(file) || fs.statSync(file).size < 1000) {
-    throw new Error('The downloaded file looks empty — retry this image.')
+    throw new Error(
+      'The generated image could not be captured — Flow may still be busy or its UI changed. Check the live view; downloads are still captured while a task waits.'
+    )
   }
   t.file = file
   t.ext = path.extname(file).slice(1).toLowerCase() || 'png'
@@ -990,6 +1235,48 @@ async function handleRequest(req: Request): Promise<Response> {
     if (!buf) return new Response('No live page yet', { status: 503 })
     return new Response(new Uint8Array(buf), {
       headers: { 'content-type': 'image/jpeg', 'cache-control': 'no-store' }
+    })
+  }
+
+  // GET /api/debug/boxes?q=text — LIVE DOM inspection for selector tuning
+  // (dev tool). Returns visible elements whose own-ish text or aria-label
+  // contains the query, with their rects. Excluded: huge containers (>60% of
+  // the viewport) so matches stay actionable.
+  if (req.method === 'GET' && p.startsWith('/api/debug/boxes')) {
+    if (!S.page) return json({ error: 'Browser is not running.' }, 503)
+    const q = (url.searchParams.get('q') ?? '').trim().toLowerCase().slice(0, 100)
+    const boxes = await S.page.evaluate((needle: string) => {
+      const res: Array<Record<string, unknown>> = []
+      const walk = (el: Element): void => {
+        const text = (el.textContent ?? '').trim().replace(/\s+/g, ' ').slice(0, 90)
+        const aria = el.getAttribute('aria-label')
+        if (
+          needle.length > 0 &&
+          (text.toLowerCase().includes(needle) || (aria ?? '').toLowerCase().includes(needle))
+        ) {
+          const r = el.getBoundingClientRect()
+          if (r.width > 2 && r.height > 2 && r.width * r.height < window.innerWidth * window.innerHeight * 0.6) {
+            res.push({
+              tag: el.tagName.toLowerCase(),
+              text: text.slice(0, 70),
+              aria: aria ?? null,
+              children: el.children.length,
+              rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) }
+            })
+          }
+        }
+        for (const c of Array.from(el.children)) walk(c)
+      }
+      walk(document.body)
+      return res.slice(0, 50)
+    }, q)
+    return json({
+      ok: true,
+      query: q,
+      url: S.page.url(),
+      viewport: { w: VIEWPORT.width, h: VIEWPORT.height },
+      count: boxes.length,
+      boxes
     })
   }
 
@@ -1075,6 +1362,19 @@ async function handleRequest(req: Request): Promise<Response> {
           'googleSigninUrl',
           'https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fflow.google.com%2F&hl=en'
         )
+        await S.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 })
+        S.loginCache = { value: 'unknown', at: 0 }
+        return json({ ok: true, url: S.page?.url() ?? null })
+      }
+      if (action === 'goto') {
+        // Restricted navigation — only flow.google.com pages (dev/debug aid:
+        // jump straight to the project workspace from the live view).
+        const target = String(body.url ?? '')
+        if (!/^https:\/\/flow\.google\.com\//.test(target)) {
+          return json({ error: 'Only https://flow.google.com/… URLs are allowed.' }, 400)
+        }
+        await ensureBrowser()
+        if (!S.page) return json({ error: S.lastError || 'Browser is not running.' }, 503)
         await S.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 })
         S.loginCache = { value: 'unknown', at: 0 }
         return json({ ok: true, url: S.page?.url() ?? null })

@@ -42,11 +42,22 @@ export async function GET(req: NextRequest) {
   }
 
   const flowRun = getFlowAutoRun(autopilotId)
+  const searchRun = getSearchAutoRun(autopilotId)
+  // A live photo-fallback run outranks a dead/stopped flow-run shell (the
+  // shell would otherwise shadow the actual engine with a stale error).
+  if (
+    flowRun &&
+    searchRun &&
+    (searchRun.status === 'running' || searchRun.status === 'starting') &&
+    flowRun.status !== 'running' &&
+    flowRun.status !== 'starting'
+  ) {
+    return NextResponse.json({ ...serializeSearchRun(searchRun), autopilotId, fallback: true })
+  }
   if (flowRun) return NextResponse.json(serializeRun(flowRun))
 
   // A fallback run (photo engine) answers with the same status union plus
   // a fallback flag so the Flow pause UI can badge it honestly.
-  const searchRun = getSearchAutoRun(autopilotId)
   if (searchRun) {
     return NextResponse.json({
       ...serializeSearchRun(searchRun),

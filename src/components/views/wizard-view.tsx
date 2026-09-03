@@ -43,6 +43,11 @@ import type {
 
 const MIN_CHARS = 50
 
+/** The wizard's active run id — survives navigation (the live screen or
+ *  the completed-video card is restored on return instead of the project
+ *  "disappearing" when the user navigates away and comes back). */
+const RUN_ID_KEY = 'autotube.wizard.runId'
+
 const VOICES: { id: string; name: string; descriptor: string }[] = [
   { id: 'en-US-ChristopherNeural', name: 'Christopher', descriptor: 'deep male narrator' },
   { id: 'en-US-AndrewNeural', name: 'Andrew', descriptor: 'warm male' },
@@ -219,11 +224,33 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   // Start / run
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
-  const [runId, setRunId] = useState<string | null>(null)
+  const [runId, setRunIdState] = useState<string | null>(null)
   const [snap, setSnap] = useState<AutopilotSnapshot | null>(null)
   const [nowTick, setNowTick] = useState(() => Date.now())
 
   const lastPublishedRef = useRef<string | null>(null)
+
+  // ── Run persistence (Task 33): the wizard remembers its run across
+  // navigation — leaving and coming back resumes the live screen or the
+  // completion card instead of losing the video. Cleared on 404 / reset.
+  const setRunId = useCallback((id: string | null) => {
+    setRunIdState(id)
+    try {
+      if (id) window.localStorage.setItem(RUN_ID_KEY, id)
+      else window.localStorage.removeItem(RUN_ID_KEY)
+    } catch {
+      /* storage unavailable — in-memory only */
+    }
+  }, [])
+
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(RUN_ID_KEY)
+      if (stored) setRunIdState(stored)
+    } catch {
+      /* storage unavailable — in-memory only */
+    }
+  }, [])
 
   // ── Script stats ──
   const words = useMemo(
@@ -305,8 +332,19 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
           }
           next = stillPolling(data)
         } else if (res.status === 404) {
-          // Run expired server-side — keep the last snapshot, stop polling.
+          // Run expired server-side — forget it and return to the wizard.
           next = false
+          if (alive) {
+            try {
+              window.localStorage.removeItem(RUN_ID_KEY)
+            } catch {
+              /* ignore */
+            }
+            lastPublishedRef.current = null
+            publishRun(null)
+            setSnap(null)
+            setRunIdState(null)
+          }
         }
       } catch {
         /* transient network blip — retry */
@@ -446,7 +484,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     setRunId(null)
     setSnap(null)
     setStartError(null)
-  }, [])
+  }, [setRunId])
 
   const resetAll = useCallback(() => {
     resetRun()
@@ -639,6 +677,10 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                   Make another video
                 </Button>
               </div>
+              <p className="text-xs text-muted-foreground">
+                This screen stays put — come back here anytime to re-download the video or open
+                your channel.
+              </p>
             </CardContent>
           </Card>
         )}
