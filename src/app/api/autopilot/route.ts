@@ -524,9 +524,9 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
             beginStage(
               job,
               'images',
-              `Generating ${data.total} AI images with Google Flow — automatic, no copy-paste needed.`
+              `Generating ${data.total} AI images with Google Flow — rapid-fire parallel batch, images land as they finish.`
             )
-            job.live.images.currentLabel = `Generating ${data.total} AI images with Google Flow`
+            job.live.images.currentLabel = `Generating ${data.total} AI images with Google Flow (parallel batch)`
           }
 
           // Store the resume context (server-side only) and pause the run.

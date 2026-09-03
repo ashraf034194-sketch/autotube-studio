@@ -148,3 +148,70 @@ export async function bridgeImage(id: string): Promise<Buffer | null> {
     return null
   }
 }
+
+// ── Rapid-fire batch (Task 34) ───────────────────────────────────────────────
+// The bridge's parallel generation path: every prompt is fired back-to-back
+// at the real Flow prompt box (exactly what a manual "Flow agent" user does),
+// and finished images are harvested as they land. Item statuses stay in the
+// bridge's task registry, so bridgeTask()/bridgeImage() keep working per item.
+
+export interface BridgeBatchItemStatus {
+  id: string
+  status: 'queued' | 'running' | 'done' | 'error'
+  error?: string | null
+}
+
+export interface BridgeBatchStatus {
+  ok: boolean
+  active?: boolean
+  phase?: 'idle' | 'starting' | 'submitting' | 'collecting' | 'done' | 'error'
+  total?: number
+  submitted?: number
+  done?: number
+  failed?: number
+  error?: string | null
+  lastError?: string | null
+  items?: BridgeBatchItemStatus[]
+}
+
+/** Fire a whole batch of prompts at once (parallel Flow generation). */
+export async function bridgeBatchStart(
+  items: { id: string; prompt: string }[]
+): Promise<{ ok: boolean; batchId?: string; merged?: boolean; total?: number; error?: string }> {
+  try {
+    // 120s: the bridge may need to relaunch Chromium + navigate first.
+    const res = await bridgeFetch(
+      '/api/generate-batch',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ items })
+      },
+      120_000
+    )
+    const json = (await res.json()) as Record<string, unknown>
+    return { ...json, ok: res.ok && json.ok === true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'bridge unreachable' }
+  }
+}
+
+/** Live progress of the active batch (one poll → every item's status). */
+export async function bridgeBatchStatus(): Promise<BridgeBatchStatus> {
+  try {
+    const res = await bridgeFetch('/api/generate-batch/status', undefined, 8000)
+    if (!res.ok) {
+      let msg = `bridge returned HTTP ${res.status}`
+      try {
+        const j = (await res.json()) as { error?: string }
+        if (j.error) msg = j.error
+      } catch {
+        /* keep default */
+      }
+      return { ok: false, error: msg }
+    }
+    return (await res.json()) as BridgeBatchStatus
+  } catch {
+    return { ok: false, error: 'bridge unreachable' }
+  }
+}

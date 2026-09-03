@@ -106,6 +106,36 @@ interface Waiter {
   timer: ReturnType<typeof setTimeout>
 }
 
+// ─── RAPID-FIRE BATCH (Task 34) ───────────────────────────────────────────────
+// The manual "Flow agent" workflow a power user performs: fire ALL prompts at
+// the prompt box back-to-back (Flow queues them itself), then harvest the
+// images from the media grid as they land. One image at a time (the old
+// sequential worker) wastes the whole queue parallelism — the batch engine
+// submits every prompt within seconds and collects finished tiles while the
+// rest are still generating.
+//
+//   POST /api/generate-batch  { items: [{id, prompt}, …] }  → one job, N images
+//   GET  /api/generate-batch/status                          → live progress
+//
+// Item statuses live in the SAME S.tasks registry the single-task API uses,
+// so GET /api/generate/:id + GET /api/image/:id work unchanged for callers.
+interface BatchJob {
+  /** ordered task ids — FIFO assignment maps landed images back to prompts */
+  ids: string[]
+  /** index of the next id that has not been submitted yet */
+  submitIdx: number
+  phase: 'starting' | 'submitting' | 'collecting' | 'done' | 'error'
+  startedAt: number
+  /** soft deadline — extended by each submit; capped by batchMaxMs */
+  deadline: number
+  /** every img src already accounted for (before-snapshot + collected) */
+  seen: Set<string>
+  /** consecutive polls with all items terminal — grace for late appends */
+  terminalPolls: number
+  stopped: boolean
+  error?: string
+}
+
 interface BridgeState {
   mode: 'real' | 'simulation'
   context: BrowserContext | null
@@ -129,6 +159,14 @@ interface BridgeState {
   sessionEmail?: string | null
   sessionValid?: boolean
   lastSessionSync?: number
+  // rapid-fire batch (Task 34) — active parallel generation job, if any
+  batch?: BatchJob | null
+  // last time the session probe navigated an 'unknown' page to the project
+  // (Task 34: flips a live saved session to 'ready' without user action)
+  lastSessionProbe?: number
+  // last time a /api/control navigation ran (login / open-app / goto) — the
+  // idle CPU guard must NOT blank a page the user is actively looking at
+  lastUserNav?: number
 }
 
 const g = globalThis as unknown as { __flowBridge?: BridgeState }
@@ -154,6 +192,12 @@ const S: BridgeState = (g.__flowBridge ??= {
   sessionValid: false,
   lastSessionSync: 0
 })
+
+// Hot-reload safety: a bridge process upgraded from the pre-batch code keeps
+// its globalThis state WITHOUT the new fields — attach them lazily.
+if (S.batch === undefined) S.batch = null
+if (S.lastSessionProbe === undefined) S.lastSessionProbe = 0
+if (S.lastUserNav === undefined) S.lastUserNav = 0
 
 // Boot-time session hint: if a cookie-transfer session was saved earlier, its
 // email shows up in /api/status even before any browser launch.
@@ -388,13 +432,19 @@ async function launch(target: 'flow' | 'signin' = 'flow'): Promise<void> {
       console.warn('[flow-bridge] session cookie restore skipped:', err instanceof Error ? err.message : String(err))
     }
     try {
+      // IDLE COST = ZERO (Task 34): the old default loaded the Flow landing
+      // page here — a heavy animated marketing page that burned ~75% CPU and
+      // ~1GB RAM on a 4GB box (live-observed OOM-kills of this process, plus
+      // 20× slowdown of everything else). The page now parks on about:blank;
+      // every real action (login, open-app, batch, probe) navigates
+      // explicitly to where it needs to be.
       await S.page.goto(
         target === 'signin'
           ? selStr(
               'googleSigninUrl',
               'https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fflow.google.com%2F&hl=en'
             )
-          : selStr('flowLandingUrl', 'https://labs.google/fx/tools/flow'),
+          : 'about:blank',
         { waitUntil: 'domcontentloaded', timeout: 45_000 }
       )
       console.log('[flow-bridge] initial page loaded:', S.page.url())
@@ -563,6 +613,65 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
   } catch {
     value = 'unknown'
   }
+
+  // ── SESSION PROBE (Task 34) ──
+  // A freshly relaunched browser sits on the landing page ('unknown') even
+  // when the SAVED cookie-transfer session is alive — the app then shows
+  // "AI studio paused" although generation would work. One honest navigation
+  // per minute (never mid-generation) resolves it: a live session lands on
+  // the project page, a dead one bounces to /about.
+  if (
+    value === 'unknown' &&
+    Date.now() - (S.lastSessionProbe ?? 0) > 60_000 &&
+    !S.batch &&
+    !S.workerBusy &&
+    !S.activeId &&
+    fs.existsSync(SESSION_COOKIES_PATH)
+  ) {
+    S.lastSessionProbe = Date.now()
+    const projectUrl = selStr('flowProjectUrl', '')
+    if (projectUrl) {
+      try {
+        await withTimeout(
+          S.page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 20_000 }),
+          25_000,
+          'session probe (saved session + unknown login state)'
+        )
+        // Let Google's client-side bounce settle — a DEAD session redirects
+        // to /about (or accounts.google.com) 0.5-2s AFTER domcontentloaded,
+        // so classifying immediately false-positives 'ready' (live-observed).
+        await sleep(1800)
+        const url2 = S.page?.url() ?? ''
+        if (url2.includes('accounts.google.com')) {
+          value = 'needs-login'
+          console.log('[flow-bridge] session probe: bounced to Google sign-in — session is DEAD')
+        } else if (url2.includes('flow.google.com/project')) {
+          value = 'ready'
+          console.log('[flow-bridge] session probe: saved session is LIVE (project page reached)')
+        } else if (url2.includes('flow.google.com/about')) {
+          value = 'needs-login'
+          console.log('[flow-bridge] session probe: saved session is DEAD (bounced to /about)')
+        }
+        // IDLE CPU PARK: marketing pages burn ~75% CPU while sitting idle.
+        // A dead session has nothing to show — park on about:blank (zero CPU)
+        // until the user reconnects or a batch navigates.
+        if (value === 'needs-login') {
+          try {
+            await withTimeout(
+              S.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 10_000 }),
+              12_000,
+              'idle park after dead-session probe'
+            )
+          } catch {
+            /* best effort */
+          }
+        }
+      } catch {
+        /* probe is best-effort — the cached 'unknown' stands */
+      }
+    }
+  }
+
   if (value === 'ready') S.healCount = 0 // a working login resets the heal budget
   S.loginCache = { value, at: Date.now() }
   return value
@@ -594,6 +703,37 @@ async function statusPayload(): Promise<Record<string, unknown>> {
     }
   }
   const ls = await loginState()
+
+  // ── IDLE CPU GUARD (Task 34) ──
+  // The Flow landing + /about marketing pages run heavy animations that burn
+  // ~75% CPU (renderer + GPU) while the bridge sits idle — starving ffmpeg
+  // and slowing EVERYTHING (live-observed: sim images 20× slower). While
+  // idle (no batch, no worker, no active task, no user navigation in the
+  // last 90s) and not logged in, park the page on about:blank. The connect
+  // flow and every generation re-navigate explicitly, so nothing is lost.
+  if (
+    ls !== 'ready' &&
+    !S.batch &&
+    !S.workerBusy &&
+    !S.activeId &&
+    S.page &&
+    Date.now() - (S.lastUserNav ?? 0) > 90_000
+  ) {
+    const url = S.page.url() ?? ''
+    if (/labs\.google|flow\.google\.com\/about/.test(url)) {
+      try {
+        await withTimeout(
+          S.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 10_000 }),
+          12_000,
+          'idle CPU park'
+        )
+        console.log('[flow-bridge] idle CPU guard: parked the marketing page on about:blank')
+      } catch {
+        /* best effort */
+      }
+    }
+  }
+
   // Refresh session-cookies.json from the live profile at most every 10 min
   // (fire-and-forget + fully guarded — can never break this endpoint).
   void syncSessionCookiesIfHealthy()
@@ -1176,6 +1316,325 @@ async function runReal(t: Task): Promise<void> {
   t.ext = path.extname(file).slice(1).toLowerCase() || 'png'
 }
 
+// ─── RAPID-FIRE BATCH ENGINE (Task 34) ────────────────────────────────────────
+//
+// Mirrors the manual "Flow agent" workflow: submit EVERY prompt back-to-back
+// (Flow's own queue parallelizes generation), then harvest tiles from the
+// media grid as they land. Total time ≈ submission time (~1-2s per prompt) +
+// the LAST image's generation time — instead of N × full generation.
+
+/** In-page byte fetch of an <img> src → base64 (same-origin blob/https). */
+async function fetchImageB64(url: string): Promise<string | null> {
+  if (!S.page) return null
+  try {
+    const b64 = (await S.page.evaluate(async (u: string) => {
+      try {
+        const res = await fetch(u, { credentials: 'include' })
+        if (!res.ok) return null
+        const blob = await res.blob()
+        return await new Promise<string | null>((resolve) => {
+          const fr = new FileReader()
+          fr.onload = () => {
+            const s = String(fr.result)
+            const i = s.indexOf(',')
+            resolve(i >= 0 ? s.slice(i + 1) : null)
+          }
+          fr.onerror = () => resolve(null)
+          fr.readAsDataURL(blob)
+        })
+      } catch {
+        return null
+      }
+    }, url)) as string | null
+    return b64 && b64.length > 3000 ? b64 : null
+  } catch {
+    return null
+  }
+}
+
+/** One rapid-fire submission: focus box → type → Enter (NO wait for the image). */
+async function submitPromptOnce(prompt: string): Promise<boolean> {
+  if (!S.page) return false
+  const box = await firstVisible(selList('promptBoxSelectors'), 6000)
+  if (!box) return false
+  try {
+    await box.click({ timeout: 5000 })
+  } catch {
+    /* box may re-render — keyboard path below still works */
+  }
+  try {
+    await box.fill('', { timeout: 3000 })
+  } catch {
+    /* contenteditable quirk — keyboard fallback clears it */
+  }
+  try {
+    await box.fill(prompt, { timeout: 5000 })
+  } catch {
+    try {
+      await S.page.keyboard.press('Control+A')
+      await S.page.keyboard.press('Delete')
+      await S.page.keyboard.type(prompt, { delay: 4 })
+    } catch {
+      return false
+    }
+  }
+  await sleep(selNum('batchSettleMs', 350))
+  try {
+    await S.page.keyboard.press('Enter')
+  } catch {
+    return false
+  }
+  // Explicit submit button (Enter is usually enough; be safe, never blocking).
+  const btn = await firstVisible(selList('submitButtonSelectors'), 1500)
+  if (btn) {
+    try {
+      await btn.click({ timeout: 2500 })
+    } catch {
+      /* Enter already submitted */
+    }
+  }
+  return true
+}
+
+/** Harvest pass: every NEW real tile on the page is fetched in-page and
+ *  assigned FIFO to the oldest submitted-but-imageless task. */
+async function collectPass(job: BatchJob): Promise<void> {
+  if (!S.page) return
+  let srcs: string[] = []
+  try {
+    srcs = (await S.page.evaluate(() =>
+      Array.from(document.images)
+        .filter((i) => i.complete && i.naturalWidth > 200 && (i.currentSrc || i.src))
+        .map((i) => i.currentSrc || i.src)
+    )) as string[]
+  } catch {
+    return // transient evaluate failure — next poll retries
+  }
+  for (const src of srcs) {
+    if (job.seen.has(src)) continue
+    job.seen.add(src)
+    const b64 = await fetchImageB64(src)
+    if (!b64) continue // spinner/placeholder or failed fetch — discard (never retried)
+    // FIFO: first task in submission order still waiting for its image.
+    const target = job.ids
+      .map((id) => S.tasks.get(id))
+      .find((t) => t && t.status === 'running')
+    if (!target) return // all submitted tasks already have images — extra tiles ignored
+    fs.mkdirSync(DOWNLOAD_DIR, { recursive: true })
+    const ext = sniffImageExt(b64)
+    const file = path.join(DOWNLOAD_DIR, `${target.id}.${ext}`)
+    fs.writeFileSync(file, Buffer.from(b64, 'base64'))
+    if (fs.statSync(file).size >= 2000) {
+      target.file = file
+      target.ext = ext
+      target.status = 'done'
+      target.doneAt = Date.now()
+      const done = job.ids.filter((i) => S.tasks.get(i)?.status === 'done').length
+      console.log(
+        `[flow-bridge] batch: image ${target.id} captured (${done}/${job.ids.length})`
+      )
+    }
+    // undersized write → leave the task 'running'; the next fresh tile claims it
+  }
+}
+
+/** The batch engine — owns the Flow tab until every item lands or times out. */
+async function runBatch(): Promise<void> {
+  const job = S.batch
+  if (!job) return
+
+  // ── SIMULATION: fast placeholder frames, no browser needed ──
+  if (S.mode === 'simulation') {
+    // The page is never used in sim mode — park it so a spinning marketing
+    // page cannot starve the ffmpeg workers (live-observed 20× slowdown).
+    if (S.page) {
+      try {
+        await withTimeout(
+          S.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 10_000 }),
+          12_000,
+          'sim-mode CPU park'
+        )
+      } catch {
+        /* best effort */
+      }
+    }
+    job.phase = 'submitting'
+    for (const id of job.ids) {
+      if (job.stopped) break
+      const t = S.tasks.get(id)
+      if (!t || t.status === 'done' || t.status === 'error') continue
+      t.status = 'running'
+      try {
+        await runSimulation(t)
+        t.status = 'done'
+      } catch (err) {
+        t.status = 'error'
+        t.error = err instanceof Error ? err.message : String(err)
+      }
+      await sleep(250)
+    }
+    job.phase = 'done'
+    S.batch = null
+    return
+  }
+
+  // ── REAL: browser + login + project workspace + image mode, ONCE ──
+  job.phase = 'starting'
+  try {
+    await ensureBrowser()
+    if (!S.page) throw new Error(S.lastError || 'Browser is not running.')
+    const ls = await loginState()
+    if (ls === 'needs-login') {
+      throw new Error(
+        'Google login required — press "Sign in with Google" in the app, then retry. This run can also finish with real photos instead.'
+      )
+    }
+    // Be inside the PROJECT workspace (same logic as runReal).
+    let url = S.page.url() ?? ''
+    if (!url.includes('flow.google.com/project')) {
+      const projectUrl = selStr('flowProjectUrl', '')
+      if (projectUrl) {
+        try {
+          await withTimeout(
+            S.page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+            35_000,
+            'opening the Flow project'
+          )
+        } catch {
+          /* fall back to the app root below */
+        }
+      }
+      url = S.page.url() ?? ''
+      if (/flow\.google\.com\/about/.test(url)) {
+        throw new Error(
+          'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes).'
+        )
+      }
+      if (!url.includes('flow.google.com')) {
+        try {
+          await S.page.goto(selStr('flowAppUrl', 'https://flow.google.com/'), {
+            waitUntil: 'domcontentloaded',
+            timeout: 30_000
+          })
+        } catch {
+          /* stay — the prompt-box selectors may still find a box */
+        }
+      }
+    }
+    await ensureImageMode()
+    job.seen = await snapshotImageSrcs()
+    job.deadline = Math.max(job.deadline, Date.now() + 60_000)
+    console.log(`[flow-bridge] batch START — ${job.ids.length} prompts, rapid-fire mode`)
+
+    // ── main loop: submit what's queued, collect what landed ──
+    job.phase = 'submitting'
+    let consecutiveBoxFails = 0
+    for (;;) {
+      if (job.stopped) break
+
+      // 1) submit every not-yet-submitted item (late appends included)
+      while (job.submitIdx < job.ids.length) {
+        if (job.stopped) break
+        const id = job.ids[job.submitIdx]
+        const t = S.tasks.get(id)
+        if (!t || t.status === 'done' || t.status === 'error') {
+          job.submitIdx++
+          continue
+        }
+        if (t.status === 'queued') {
+          let submitted = false
+          const retries = Math.max(1, selNum('batchSubmitRetries', 3))
+          for (let r = 0; r < retries && !submitted && !job.stopped; r++) {
+            submitted = await submitPromptOnce(t.prompt)
+            if (!submitted) await sleep(1500)
+          }
+          if (submitted) {
+            t.status = 'running'
+            consecutiveBoxFails = 0
+            // each submission gets its own landing window
+            job.deadline = Math.max(job.deadline, Date.now() + selNum('batchItemCollectMs', 150_000))
+            console.log(
+              `[flow-bridge] batch: submitted ${id} (${job.submitIdx + 1}/${job.ids.length}) — "${t.prompt.slice(0, 60)}…"`
+            )
+          } else {
+            t.status = 'error'
+            t.error =
+              "Flow's prompt box was not found — Flow's UI may have changed (or the session ended). Edit promptBoxSelectors in mini-services/flow-bridge/selectors.json."
+            consecutiveBoxFails++
+          }
+        }
+        job.submitIdx++
+        await sleep(selNum('batchSettleMs', 350))
+        // 3 misses in a row smells like a dead session — check login honestly
+        if (consecutiveBoxFails >= 3) {
+          const ls2 = await loginState()
+          if (ls2 !== 'ready') {
+            throw new Error(
+              'Google login required — the Flow session ended mid-batch. Reconnect Google Flow from the app (one-time, ~2 minutes).'
+            )
+          }
+          consecutiveBoxFails = 0 // session fine — keep trying the remaining items
+        }
+      }
+
+      // 2) harvest freshly-landed tiles
+      await collectPass(job)
+
+      // 3) terminal check (with a short grace so late appends still join)
+      const pending = job.ids.filter((id) => {
+        const t = S.tasks.get(id)
+        return t && t.status !== 'done' && t.status !== 'error'
+      })
+      if (pending.length === 0) {
+        job.terminalPolls++
+        if (job.terminalPolls >= Math.max(2, selNum('batchGracePolls', 5))) break
+      } else {
+        job.terminalPolls = 0
+      }
+
+      // 4) phase + deadlines — the hard cap SCALES with the batch size (a
+      // 250-image run at Flow's natural pace needs an hour, not 15 minutes).
+      job.phase = job.submitIdx >= job.ids.length ? 'collecting' : 'submitting'
+      const hardCap = Math.max(
+        selNum('batchMaxMs', 900_000),
+        120_000 + job.ids.length * 15_000
+      )
+      if (Date.now() > Math.min(job.deadline, job.startedAt + hardCap)) {
+        for (const id of pending) {
+          const t = S.tasks.get(id)
+          if (t) {
+            t.status = 'error'
+            t.error = 'Timed out waiting for this image to land in Flow (batch deadline).'
+          }
+        }
+        console.warn(
+          `[flow-bridge] batch deadline hit — ${pending.length} images never landed`
+        )
+        break
+      }
+      await sleep(selNum('batchPollMs', 700))
+    }
+    job.phase = 'done'
+    const done = job.ids.filter((id) => S.tasks.get(id)?.status === 'done').length
+    console.log(`[flow-bridge] batch DONE — ${done}/${job.ids.length} images in ${Math.round((Date.now() - job.startedAt) / 1000)}s`)
+  } catch (err) {
+    job.phase = 'error'
+    job.error = err instanceof Error ? err.message : String(err)
+    // remaining non-terminal tasks fail with the batch's honest reason
+    for (const id of job.ids) {
+      const t = S.tasks.get(id)
+      if (t && t.status !== 'done' && t.status !== 'error') {
+        t.status = 'error'
+        t.error = job.error
+      }
+    }
+    S.lastError = job.error
+    console.warn(`[flow-bridge] batch FAILED: ${job.error.slice(0, 200)}`)
+  } finally {
+    S.batch = null // the next batch may start immediately
+  }
+}
+
 // ─── queue worker (one generation at a time — Flow's natural pace) ────────────
 function ensureWorker(): void {
   if (S.workerBusy) return
@@ -1339,6 +1798,7 @@ async function handleRequest(req: Request): Promise<Response> {
       if (action === 'login' || action === 'open-app') {
         await ensureBrowser()
         if (!S.page) return json({ error: S.lastError || 'Browser is not running.' }, 503)
+        S.lastUserNav = Date.now()
         const target = action === 'login'
           ? selStr('flowLandingUrl', 'https://labs.google/fx/tools/flow')
           : selStr('flowAppUrl', 'https://flow.google.com/')
@@ -1358,6 +1818,7 @@ async function handleRequest(req: Request): Promise<Response> {
         // form when nothing is remembered, so one URL covers all cases.
         await ensureBrowser()
         if (!S.page) return json({ error: S.lastError || 'Browser is not running.' }, 503)
+        S.lastUserNav = Date.now()
         const target = selStr(
           'googleSigninUrl',
           'https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fflow.google.com%2F&hl=en'
@@ -1375,6 +1836,7 @@ async function handleRequest(req: Request): Promise<Response> {
         }
         await ensureBrowser()
         if (!S.page) return json({ error: S.lastError || 'Browser is not running.' }, 503)
+        S.lastUserNav = Date.now()
         await S.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 })
         S.loginCache = { value: 'unknown', at: 0 }
         return json({ ok: true, url: S.page?.url() ?? null })
@@ -1483,9 +1945,135 @@ async function handleRequest(req: Request): Promise<Response> {
       mode: S.mode,
       createdAt: Date.now()
     })
+
+    // RAPID-FIRE MERGE (Task 34): a single task arriving while a batch is
+    // live joins THE BATCH — never the sequential worker (two writers on one
+    // Flow tab would fight over the prompt box).
+    const active =
+      S.batch && ['starting', 'submitting', 'collecting'].includes(S.batch.phase)
+        ? S.batch
+        : null
+    if (active) {
+      if (!active.ids.includes(id)) active.ids.push(id)
+      active.deadline = Math.max(
+        active.deadline,
+        Math.min(Date.now() + 90_000, active.startedAt + selNum('batchMaxMs', 900_000))
+      )
+      active.terminalPolls = 0
+      return json({ ok: true, merged: true, total: active.ids.length })
+    }
+
     S.queue.push(id)
     ensureWorker()
     return json({ ok: true, queued: S.queue.length, mode: S.mode })
+  }
+
+  // POST /api/generate-batch — rapid-fire parallel submission (Task 34):
+  // { items: [{ id, prompt }, …] } → every prompt fired back-to-back at the
+  // real Flow prompt box (Flow's own queue parallelizes generation), images
+  // harvested as they land. Item statuses stay in S.tasks so the existing
+  // GET /api/generate/:id + GET /api/image/:id callers work unchanged.
+  if (req.method === 'POST' && p === '/api/generate-batch') {
+    let body: { items?: Array<{ id?: string; prompt?: string }> }
+    try {
+      body = (await req.json()) as { items?: Array<{ id?: string; prompt?: string }> }
+    } catch {
+      return json({ error: 'Invalid JSON body.' }, 400)
+    }
+    const raw = Array.isArray(body.items) ? body.items.slice(0, 300) : []
+    if (raw.length === 0) return json({ error: 'items[] required (max 300 per batch).' }, 400)
+
+    const clean: { id: string; prompt: string }[] = []
+    for (const it of raw) {
+      const id = String(it?.id ?? '')
+      const prompt = String(it?.prompt ?? '')
+      if (!/^[A-Za-z0-9:_-]{1,120}$/.test(id)) {
+        return json({ error: `Invalid id "${id.slice(0, 40)}" — must match ^[A-Za-z0-9:_-]{1,120}$.` }, 400)
+      }
+      if (!prompt || prompt.length > 4000) {
+        return json({ error: `Prompt required for ${id} (max 4000 chars).` }, 400)
+      }
+      clean.push({ id, prompt })
+    }
+
+    // Upsert tasks (done ones keep their images; error ones are retried).
+    const ids: string[] = []
+    for (const it of clean) {
+      const existing = S.tasks.get(it.id)
+      if (existing && existing.status === 'done') continue
+      if (existing && (existing.status === 'queued' || existing.status === 'running')) {
+        if (!ids.includes(it.id)) ids.push(it.id)
+        continue
+      }
+      S.tasks.set(it.id, {
+        id: it.id,
+        prompt: it.prompt,
+        status: 'queued',
+        mode: S.mode,
+        createdAt: Date.now()
+      })
+      ids.push(it.id)
+    }
+    if (ids.length === 0) return json({ ok: true, alreadyDone: true, total: 0 })
+
+    // Another batch already running → MERGE (multi-run / multi-user traffic
+    // serializes submission but keeps parallel collection on ONE Flow tab).
+    const active =
+      S.batch && ['starting', 'submitting', 'collecting'].includes(S.batch.phase)
+        ? S.batch
+        : null
+    if (active) {
+      for (const id of ids) if (!active.ids.includes(id)) active.ids.push(id)
+      active.deadline = Math.max(
+        active.deadline,
+        Math.min(
+          Date.now() + 90_000 + 60_000 * ids.length,
+          active.startedAt + selNum('batchMaxMs', 900_000)
+        )
+      )
+      active.terminalPolls = 0
+      console.log(`[flow-bridge] batch MERGE — +${ids.length} items → ${active.ids.length} total`)
+      return json({ ok: true, merged: true, total: active.ids.length })
+    }
+
+    S.batch = {
+      ids,
+      submitIdx: 0,
+      phase: 'starting',
+      startedAt: Date.now(),
+      deadline: Date.now() + 90_000,
+      seen: new Set<string>(),
+      terminalPolls: 0,
+      stopped: false
+    }
+    void runBatch()
+    return json({ ok: true, total: ids.length, mode: S.mode })
+  }
+
+  // GET /api/generate-batch/status — live progress of the active batch
+  // (idle when none). One poll returns every item's status — far less chatty
+  // than N per-task polls.
+  if (req.method === 'GET' && p === '/api/generate-batch/status') {
+    const job = S.batch
+    if (!job) {
+      const lastError = S.lastError
+      return json({ ok: true, active: false, phase: 'idle', lastError })
+    }
+    const items = job.ids.map((id) => {
+      const t = S.tasks.get(id)
+      return { id, status: t?.status ?? 'queued', error: t?.error ?? null }
+    })
+    return json({
+      ok: true,
+      active: true,
+      phase: job.phase,
+      total: job.ids.length,
+      submitted: job.submitIdx,
+      done: items.filter((i) => i.status === 'done').length,
+      failed: items.filter((i) => i.status === 'error').length,
+      error: job.error ?? null,
+      items
+    })
   }
 
   // GET /api/generate/:id — task status (id is decodeURIComponent'd so
@@ -1532,6 +2120,8 @@ async function handleRequest(req: Request): Promise<Response> {
         'GET /api/frame',
         'POST /api/control',
         'POST /api/generate',
+        'POST /api/generate-batch',
+        'GET /api/generate-batch/status',
         'GET /api/generate/:id',
         'GET /api/image/:id'
       ]

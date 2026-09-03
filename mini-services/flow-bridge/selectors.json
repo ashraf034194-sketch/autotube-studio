@@ -17,5 +17,13 @@
   ],
   "ingredientToggleSelectors": [],
   "generateTimeoutMs": 150000,
-  "settleMs": 900
+  "settleMs": 900,
+
+  "_comment_batch": "Rapid-fire batch engine (Task 34) — mirrors the manual Flow-agent workflow: fire ALL prompts back-to-back, harvest images as they land.",
+  "batchSettleMs": 350,
+  "batchPollMs": 700,
+  "batchItemCollectMs": 150000,
+  "batchMaxMs": 900000,
+  "batchSubmitRetries": 3,
+  "batchGracePolls": 5
 }

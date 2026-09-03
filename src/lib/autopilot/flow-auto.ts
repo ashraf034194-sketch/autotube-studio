@@ -33,6 +33,8 @@ import {
   type AutopilotJobInternal
 } from '@/lib/autopilot/store'
 import {
+  bridgeBatchStart,
+  bridgeBatchStatus,
   bridgeControl,
   bridgeEnqueue,
   bridgeImage,
@@ -72,6 +74,10 @@ export interface FlowAutoRun {
   /** Per-slot failure budget — a slot that keeps failing is marked error and
    *  skipped instead of re-enqueueing forever (live-observed infinite loop). */
   slotAttempts: Map<number, number>
+  /** RAPID-FIRE BATCH (Task 34): last time the bridge refused a batch start
+   *  (older bridge / busy / auth) — throttles re-attempts for 60s while the
+   *  sequential fallback keeps working. */
+  batchRefusedAt?: number
   /** HANDS-OFF FALLBACK: the real-photos fallback already fired for this run
    *  (guards against retry loops once the image job switched to search mode). */
   fallbackTried?: boolean
@@ -238,6 +244,184 @@ export function stopFlowAuto(autopilotId: string): { ok: boolean; error?: string
 
 // ── worker ───────────────────────────────────────────────────────────────────
 
+/** Shared pause-state guard: the autopilot job must still be awaiting images. */
+function runContext(
+  run: FlowAutoRun
+): {
+  job: AutopilotJobInternal
+  imageJob: NonNullable<ReturnType<typeof getFlowImageJob>>
+} | null {
+  const job = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+  if (!job || job.status !== 'awaiting_images') {
+    log(run, 'The autopilot job left the awaiting state — engine halting.')
+    run.status = 'stopped'
+    return null
+  }
+  const imageJob = getFlowImageJob(run.imageJobId)
+  if (!imageJob) {
+    run.status = 'error'
+    run.lastError = 'The image job expired while auto-generating.'
+    return null
+  }
+  return { job, imageJob }
+}
+
+/**
+ * RAPID-FIRE BATCH (Task 34) — the parallel "Flow agent" path.
+ *
+ * Fires EVERY pending prompt at the bridge in ONE call; the bridge types them
+ * back-to-back into the real Flow prompt box (Flow's own queue parallelizes
+ * generation) and harvests finished tiles as they land. This watcher mirrors
+ * each landed image into the autopilot run the moment it is saved.
+ *
+ * Returns true when the batch path ran (win or lose — the run's outcome is
+ * decided by the shared finalization), false when the bridge refused and the
+ * caller should fall back to one-by-one generation.
+ */
+async function startBatchEngine(
+  run: FlowAutoRun,
+  imageJob: NonNullable<ReturnType<typeof getFlowImageJob>>,
+  pendingSlots: Array<{ index: number }>
+): Promise<boolean> {
+  // Throttle re-attempts after a refusal (older bridge / busy / auth).
+  if (run.batchRefusedAt && Date.now() - run.batchRefusedAt < 60_000) return false
+
+  const items = pendingSlots
+    .map((slot) => ({
+      id: `${run.imageJobId}-${slot.index}`,
+      index: slot.index,
+      prompt: imageJob.prompts[slot.index] ?? ''
+    }))
+    .filter((it) => it.prompt.length > 0)
+  if (items.length < 2) return false
+
+  // Chunked submission: the bridge accepts up to 300 items per call — larger
+  // runs (150-250 images) POST in chunks and MERGE into the running batch.
+  const CHUNK = 100
+  let st: Awaited<ReturnType<typeof bridgeBatchStart>> = { ok: false }
+  for (let i = 0; i < items.length; i += CHUNK) {
+    const chunk = items.slice(i, i + CHUNK).map(({ id, prompt }) => ({ id, prompt }))
+    const r = await bridgeBatchStart(chunk)
+    if (i === 0) st = r
+    if (!r.ok) {
+      run.batchRefusedAt = Date.now()
+      log(
+        run,
+        `Rapid-fire batch unavailable (${r.error ?? 'bridge refused'}) — generating one-by-one instead.`
+      )
+      return false
+    }
+  }
+
+  run.currentSlot = null
+  run.currentPrompt = null
+  log(
+    run,
+    st.merged
+      ? `Rapid-fire batch engaged — ${items.length} prompts joined the batch already running (${st.total ?? '?'} total).`
+      : `Rapid-fire batch engaged — all ${items.length} prompts fired at Flow in parallel (agent-style).`
+  )
+
+  const resolved = new Set<string>()
+  // Watcher budget SCALES with the batch: a 250-image run at Flow's natural
+  // pace legitimately needs an hour+ (per-item ~20s + startup headroom).
+  const deadline =
+    Date.now() +
+    (run.mode === 'simulation'
+      ? Math.max(5 * 60_000, 10_000 * items.length)
+      : Math.max(25 * 60_000, 25_000 * items.length + 5 * 60_000))
+  let pollFails = 0
+
+  for (;;) {
+    if (run.stopRequested) break
+    const ctx = runContext(run)
+    if (!ctx) break
+    const { imageJob: ij } = ctx
+
+    const bst = await bridgeBatchStatus()
+    if (!bst.ok) {
+      pollFails++
+      const offline = await getBridgeStatus()
+      if (!offline.ok || offline.offline) {
+        run.status = 'error'
+        run.lastError =
+          'Flow Bridge went offline mid-batch — remaining slots stay pending (manual upload still works).'
+        break
+      }
+      if (pollFails >= 5) {
+        run.status = 'error'
+        run.lastError = bst.error ?? 'Lost track of the rapid-fire batch.'
+        break
+      }
+    } else {
+      pollFails = 0
+      const statusMap = new Map((bst.items ?? []).map((i) => [i.id, i]))
+      for (const it of items) {
+        if (resolved.has(it.id)) continue
+        const item = statusMap.get(it.id)
+        if (!item) continue
+
+        if (item.status === 'done') {
+          const bytes = await bridgeImage(it.id)
+          const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+          if (bytes && jobNow && jobNow.status === 'awaiting_images') {
+            const save = await saveFlowImage(
+              run.imageJobId,
+              it.index,
+              bytes,
+              `flow-bridge-${it.index + 1}.png`
+            )
+            if (save.ok) {
+              resolved.add(it.id)
+              run.doneCount++
+              ij.currentLabel = `Rapid-fire generation — ${ij.completed}/${ij.total} AI images landed`
+              mirrorToAutopilot(jobNow, 'bridge')
+              log(run, `Slot ${it.index + 1}/${run.total} — image landed and saved (batch).`)
+            } else {
+              resolved.add(it.id)
+              run.failedCount++
+              run.lastError = save.error || 'Saving the image failed.'
+              budgetSlotFailure(run, ij, it.index)
+              log(run, `Slot ${it.index + 1}: save failed — ${run.lastError}`)
+            }
+          } else if (jobNow && jobNow.status !== 'awaiting_images') {
+            resolved.add(it.id) // run moved on — runContext halts next tick
+          }
+          // bytes temporarily unavailable → retry on the next poll (rare)
+        } else if (item.status === 'error') {
+          resolved.add(it.id)
+          run.failedCount++
+          const errText = item.error ?? 'Generation failed in the batch.'
+          run.lastError = errText
+          log(run, `Slot ${it.index + 1}: ${errText}`)
+          budgetSlotFailure(run, ij, it.index)
+        }
+      }
+
+      // Batch lifecycle ended (all images landed / timed out / failed)?
+      if (bst.phase === 'done' || bst.phase === 'error' || bst.active === false) {
+        if (bst.error) {
+          run.lastError = bst.error
+          if (/login required|prompt box was not found|may not be secure|session ended/i.test(bst.error)) {
+            run.status = 'error'
+            log(run, `Batch died — ${bst.error}`)
+          }
+        }
+        break
+      }
+    }
+
+    if (resolved.size >= items.length) break // every item accounted for
+    if (Date.now() > deadline) {
+      log(run, 'Batch deadline reached — unresolved slots stay pending (real photos can cover them).')
+      break
+    }
+    await sleep(1500)
+  }
+
+  return true
+}
+
 async function worker(run: FlowAutoRun): Promise<void> {
   try {
     run.status = 'running'
@@ -245,22 +429,22 @@ async function worker(run: FlowAutoRun): Promise<void> {
       if (run.stopRequested) break
 
       // The autopilot job must still be paused and waiting.
-      const job = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
-      if (!job || job.status !== 'awaiting_images') {
-        log(run, 'The autopilot job left the awaiting state — engine halting.')
-        run.status = 'stopped'
-        break
+      const ctx = runContext(run)
+      if (!ctx) break
+      const { imageJob } = ctx
+
+      const pendingSlots = imageJob.slots.filter((s) => s.status === 'pending')
+      if (pendingSlots.length === 0) break // every slot filled — success path
+
+      // ── RAPID-FIRE PATH (Task 34): 2+ pending slots → one parallel batch ──
+      if (pendingSlots.length >= 2) {
+        const batchRan = await startBatchEngine(run, imageJob, pendingSlots)
+        if (batchRan) break // the batch watcher owned the run to its end
       }
 
-      const imageJob = getFlowImageJob(run.imageJobId)
-      if (!imageJob) {
-        run.status = 'error'
-        run.lastError = 'The image job expired while auto-generating.'
-        break
-      }
-
-      const next = imageJob.slots.find((s) => s.status === 'pending')
-      if (!next) break // every slot filled — success path
+      // ── SEQUENTIAL FALLBACK: one slot at a time (single leftover slot, or
+      // the bridge refused the batch — older bridge / busy / throttled) ──
+      const next = pendingSlots[0]
       const prompt = imageJob.prompts[next.index]
       if (!prompt) {
         run.failedCount++
