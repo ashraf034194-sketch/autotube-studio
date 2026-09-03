@@ -1,0 +1,1278 @@
+'use client'
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import {
+  ArrowLeft,
+  ArrowRight,
+  Camera,
+  Check,
+  Clapperboard,
+  Download,
+  ImageIcon,
+  Loader2,
+  Mic,
+  Palette,
+  Play,
+  ShieldCheck,
+  WandSparkles,
+  X,
+  Youtube
+} from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent } from '@/components/ui/card'
+import { Progress } from '@/components/ui/progress'
+import { Textarea } from '@/components/ui/textarea'
+import { useToast } from '@/hooks/use-toast'
+import { publishRun, type RunInfo } from '@/lib/ui/run-store'
+import type { AppPage } from '@/lib/ui/pages'
+import type {
+  AutopilotSettings,
+  AutopilotSnapshot,
+  AutopilotStage,
+  AutopilotStageKey,
+  ImageSource
+} from '@/lib/autopilot/types'
+
+// ── The SIMPLE front door ────────────────────────────────────────────────────
+//
+// script → voice → look (AI vs real photos) → channel + schedule → START
+// AUTOPILOT → close the laptop. Zero technical jargon: no cookies, no
+// bridges, no sessions — the wizard speaks user, not plumbing.
+
+const MIN_CHARS = 50
+
+const VOICES: { id: string; name: string; descriptor: string }[] = [
+  { id: 'en-US-ChristopherNeural', name: 'Christopher', descriptor: 'deep male narrator' },
+  { id: 'en-US-AndrewNeural', name: 'Andrew', descriptor: 'warm male' },
+  { id: 'en-US-GuyNeural', name: 'Guy', descriptor: 'energetic news anchor' },
+  { id: 'en-US-BrianNeural', name: 'Brian', descriptor: 'smooth male' },
+  { id: 'en-US-AriaNeural', name: 'Aria', descriptor: 'professional female' },
+  { id: 'en-US-MichelleNeural', name: 'Michelle', descriptor: 'warm female' },
+  { id: 'en-GB-RyanNeural', name: 'Ryan', descriptor: 'British male' },
+  { id: 'en-GB-SoniaNeural', name: 'Sonia', descriptor: 'British female' }
+]
+
+const SPEEDS: { value: number; label: string }[] = [
+  { value: 0.85, label: 'Relaxed' },
+  { value: 1.0, label: 'Normal' },
+  { value: 1.15, label: 'Brisk' },
+  { value: 1.3, label: 'Fast' }
+]
+
+const STEPS: { label: string; heading: string }[] = [
+  { label: 'Script', heading: 'Paste your script' },
+  { label: 'Voice', heading: 'Pick the voice' },
+  { label: 'Look', heading: 'How should it look?' },
+  { label: 'Schedule', heading: 'When should it go live?' },
+  { label: 'Start', heading: 'Review & start' }
+]
+
+/** Friendly, jargon-free labels for the live stage checklist. */
+const STAGE_FRIENDLY: Record<AutopilotStageKey, string> = {
+  rewrite: 'Script polished',
+  voiceover: 'Voice recorded',
+  prompts: 'Visuals planned',
+  images: 'Images created',
+  video: 'Video edited'
+}
+
+const STAGE_ICONS: Record<AutopilotStageKey, typeof WandSparkles> = {
+  rewrite: WandSparkles,
+  voiceover: Mic,
+  prompts: Palette,
+  images: ImageIcon,
+  video: Clapperboard
+}
+
+interface BridgeStatusLite {
+  ok?: boolean
+  offline?: boolean
+  loginState?: 'unknown' | 'needs-login' | 'ready'
+  mode?: string
+}
+
+interface ChannelStatusLite {
+  connected: boolean
+  channelTitle: string | null
+}
+
+type Privacy = 'public' | 'unlisted' | 'private'
+
+const PRIVACY_LABELS: Record<Privacy, string> = {
+  public: 'Public',
+  unlisted: 'Unlisted',
+  private: 'Private'
+}
+
+// ── Small helpers ────────────────────────────────────────────────────────────
+
+function formatWhen(epoch: number): string {
+  return new Date(epoch).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  })
+}
+
+function toLocalInputValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours()
+  )}:${pad(date.getMinutes())}`
+}
+
+/** +2h from now, rounded UP to the next half hour. */
+function defaultWhenLocal(): string {
+  const d = new Date(Date.now() + 2 * 3600_000)
+  if (d.getMinutes() === 0 || d.getMinutes() === 30) {
+    d.setSeconds(0, 0)
+  } else if (d.getMinutes() < 30) {
+    d.setMinutes(30, 0, 0)
+  } else {
+    d.setMinutes(60, 0, 0)
+  }
+  return toLocalInputValue(d)
+}
+
+function formatElapsed(seconds: number): string {
+  const s = Math.max(0, seconds)
+  const m = Math.floor(s / 60)
+  return `${m}:${String(s % 60).padStart(2, '0')}`
+}
+
+/** Overall 0-100 progress: done stages count 1/5 each; the images stage
+ *  counts fractionally by completed/total and video by its own %. */
+function overallProgress(snap: AutopilotSnapshot): number {
+  let sum = 0
+  for (const st of snap.stages) {
+    if (st.status === 'done') {
+      sum += 1
+    } else if (st.status === 'active') {
+      if (st.key === 'images') {
+        const total = snap.live.images.total
+        sum += total > 0 ? Math.min(1, snap.live.images.completed / total) : 0.1
+      } else if (st.key === 'video' && st.progress != null) {
+        sum += Math.min(1, Math.max(0, st.progress) / 100)
+      } else if (st.key === 'voiceover' && snap.live.voiceover.totalChunks > 0) {
+        sum += Math.min(1, snap.live.voiceover.completedChunks / snap.live.voiceover.totalChunks)
+      } else if (st.key === 'rewrite') {
+        sum += 0.5
+      }
+    }
+  }
+  return Math.round((sum / snap.stages.length) * 100)
+}
+
+/** Keep polling while the run is live, or up to 10 min past completion
+ *  while the automatic publish is still being prepared. */
+function stillPolling(data: AutopilotSnapshot): boolean {
+  if (data.status === 'running' || data.status === 'awaiting_images') return true
+  if (data.status === 'completed' && data.publishPlan) {
+    const age = Date.now() - (data.doneAt ?? data.createdAt)
+    if (age < 10 * 60_000) {
+      const p = data.publish?.status
+      if (!p || p === 'pending' || p === 'seo' || p === 'thumbnail') return true
+    }
+  }
+  return false
+}
+
+function toRunInfo(data: AutopilotSnapshot): RunInfo {
+  const active = data.stages.find((s) => s.status === 'active') ?? null
+  return {
+    runId: data.id,
+    status: data.status,
+    imageSource: data.settings.imageSource,
+    stage: active?.key ?? null,
+    stageLabel: active?.detail ?? active?.label ?? null,
+    createdAt: data.createdAt,
+    doneAt: data.doneAt ?? null,
+    error: data.error ?? null,
+    imagesDone: data.live.images.completed,
+    imagesTotal: data.live.images.total,
+    publishScheduledAt: data.publishPlan?.scheduledAt ?? null
+  }
+}
+
+// ── The wizard ───────────────────────────────────────────────────────────────
+
+export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
+  const { toast } = useToast()
+
+  // Step state (1-5)
+  const [step, setStep] = useState(1)
+  const [transcript, setTranscript] = useState('')
+  const [voice, setVoice] = useState('en-US-AriaNeural')
+  const [speed, setSpeed] = useState(1.0)
+  const [look, setLook] = useState<ImageSource>('flow')
+  const [asap, setAsap] = useState(true)
+  const [whenLocal, setWhenLocal] = useState('')
+  const [privacy, setPrivacy] = useState<Privacy>('public')
+
+  // Live external states
+  const [channel, setChannel] = useState<ChannelStatusLite | null>(null)
+  const [bridge, setBridge] = useState<BridgeStatusLite | null>(null)
+
+  // Start / run
+  const [starting, setStarting] = useState(false)
+  const [startError, setStartError] = useState<string | null>(null)
+  const [runId, setRunId] = useState<string | null>(null)
+  const [snap, setSnap] = useState<AutopilotSnapshot | null>(null)
+  const [nowTick, setNowTick] = useState(() => Date.now())
+
+  const lastPublishedRef = useRef<string | null>(null)
+
+  // ── Script stats ──
+  const words = useMemo(
+    () => (transcript.trim() ? transcript.trim().split(/\s+/).length : 0),
+    [transcript]
+  )
+  const chars = transcript.length
+  const minutes = words / 150
+  const tooShort = chars > 0 && chars < MIN_CHARS
+
+  // ── Channel status — re-fetched on EVERY entry to step 4 ──
+  useEffect(() => {
+    if (step !== 4) return
+    let cancelled = false
+    fetch('/api/youtube/settings', { cache: 'no-store' })
+      .then((res) => (res.ok ? (res.json() as Promise<ChannelStatusLite & Record<string, unknown>>) : null))
+      .then((data) => {
+        if (!cancelled && data) {
+          setChannel({ connected: data.connected === true, channelTitle: data.channelTitle ?? null })
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [step])
+
+  // ── AI-studio status pill — polled every 12s while step 3 is current ──
+  const imagesStageActive =
+    snap?.stages.find((s) => s.key === 'images')?.status === 'active' ?? false
+  const needBridge =
+    (step === 3 && runId === null) ||
+    (runId !== null &&
+      snap?.settings.imageSource === 'flow' &&
+      (snap?.status === 'running' || snap?.status === 'awaiting_images') &&
+      imagesStageActive)
+
+  useEffect(() => {
+    if (!needBridge) return
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = async () => {
+      try {
+        const res = await fetch('/api/flow-bridge/status', { cache: 'no-store' })
+        if (res.ok && alive) setBridge((await res.json()) as BridgeStatusLite)
+      } catch {
+        /* offline — the paused pill covers it once state is known */
+      }
+      if (alive) timer = setTimeout(tick, 12_000)
+    }
+    void tick()
+    return () => {
+      alive = false
+      if (timer) clearTimeout(timer)
+    }
+  }, [needBridge])
+
+  // ── Run snapshot polling (2.5s while live; up to 10 min past completion
+  //    while the automatic publish is pending/seo/thumbnail) ──
+  useEffect(() => {
+    if (!runId) return
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = async () => {
+      let next = true
+      try {
+        const res = await fetch(`/api/autopilot?id=${encodeURIComponent(runId)}`, {
+          cache: 'no-store'
+        })
+        if (res.ok && alive) {
+          const data = (await res.json()) as AutopilotSnapshot
+          setSnap(data)
+          // Mirror into the shared run store (sidebar + dashboard).
+          const info = toRunInfo(data)
+          const serialized = JSON.stringify(info)
+          if (serialized !== lastPublishedRef.current) {
+            lastPublishedRef.current = serialized
+            publishRun(info)
+          }
+          next = stillPolling(data)
+        } else if (res.status === 404) {
+          // Run expired server-side — keep the last snapshot, stop polling.
+          next = false
+        }
+      } catch {
+        /* transient network blip — retry */
+      }
+      if (alive && next) timer = setTimeout(tick, 2500)
+    }
+    void tick()
+    return () => {
+      alive = false
+      if (timer) clearTimeout(timer)
+    }
+  }, [runId])
+
+  // 1s clock while the run is live (elapsed timer on the status screen).
+  const runLive = snap !== null && (snap.status === 'running' || snap.status === 'awaiting_images')
+  useEffect(() => {
+    if (!runLive) return
+    const id = setInterval(() => setNowTick(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [runLive])
+
+  // ── Navigation ──
+  const canNext = useMemo(() => {
+    switch (step) {
+      case 1:
+        return chars >= MIN_CHARS
+      case 2:
+        return voice !== '' && speed > 0
+      case 3:
+        return look === 'flow' || look === 'search'
+      case 4:
+        if (asap) return true
+        if (!whenLocal) return false
+        const when = new Date(whenLocal)
+        return !Number.isNaN(when.getTime()) && when.getTime() > Date.now() - 60_000
+      default:
+        return true
+    }
+  }, [step, chars, voice, speed, look, asap, whenLocal])
+
+  const goNext = useCallback(() => {
+    setStartError(null)
+    setStep((s) => Math.min(5, s + 1))
+  }, [])
+
+  const goBack = useCallback(() => {
+    setStartError(null)
+    setStep((s) => Math.max(1, s - 1))
+  }, [])
+
+  const chooseSchedule = useCallback((mode: 'asap' | 'pick') => {
+    setAsap(mode === 'asap')
+    if (mode === 'pick' && !whenLocal) setWhenLocal(defaultWhenLocal())
+  }, [whenLocal])
+
+  // ── START AUTOPILOT ──
+  async function startAutopilot(): Promise<void> {
+    if (starting || runId) return
+    if (channel !== null && !channel.connected) {
+      setStartError('Connect your YouTube channel first — the autopilot uploads straight to it.')
+      return
+    }
+    if (chars < MIN_CHARS) {
+      setStartError(`The script needs at least ${MIN_CHARS} characters.`)
+      setStep(1)
+      return
+    }
+    let scheduledAt: number
+    if (asap) {
+      scheduledAt = Date.now() + 5 * 60_000
+    } else {
+      const when = new Date(whenLocal)
+      if (!whenLocal || Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 60_000) {
+        setStartError('Pick a valid future date & time for the upload.')
+        return
+      }
+      scheduledAt = when.getTime()
+    }
+
+    const settings: AutopilotSettings = {
+      imageSource: look,
+      scriptMode: 'rewrite',
+      voice,
+      speed,
+      visualStyle: 'cinematic',
+      customStyle: '',
+      lighting: 'cinematic-light',
+      composition: 'medium-shot',
+      customComposition: '',
+      music: 'none',
+      resolution: '1080p',
+      captions: true,
+      transitions: true,
+      titleCard: true,
+      highlights: true,
+      outro: true
+    }
+
+    setStartError(null)
+    setStarting(true)
+    try {
+      const res = await fetch('/api/autopilot', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          transcript,
+          settings,
+          publishPlan: { scheduledAt: new Date(scheduledAt).toISOString(), privacy }
+        })
+      })
+      const json = (await res.json()) as { autopilotId?: string; error?: string }
+      if (!res.ok || !json.autopilotId) {
+        throw new Error(json.error || 'Could not start the autopilot.')
+      }
+      setSnap(null)
+      lastPublishedRef.current = null
+      setRunId(json.autopilotId)
+      toast({
+        title: 'Autopilot engaged',
+        description: `Your video is being made — you can close this tab. It uploads ${
+          asap ? 'as soon as it is ready' : formatWhen(scheduledAt)
+        }.`
+      })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not start the autopilot.'
+      setStartError(message)
+      toast({ variant: 'destructive', title: 'Could not start', description: message })
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  // ── Reset (Retry after failure / make another video) ──
+  const resetRun = useCallback(() => {
+    publishRun(null)
+    lastPublishedRef.current = null
+    setRunId(null)
+    setSnap(null)
+    setStartError(null)
+  }, [])
+
+  const resetAll = useCallback(() => {
+    resetRun()
+    setTranscript('')
+    setVoice('en-US-AriaNeural')
+    setSpeed(1.0)
+    setLook('flow')
+    setAsap(true)
+    setWhenLocal('')
+    setPrivacy('public')
+    setStep(1)
+  }, [resetRun])
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // LIVE STATUS SCREEN (replaces the steps once the autopilot is started)
+  // ══════════════════════════════════════════════════════════════════════════
+  if (runId) {
+    const elapsed = snap ? Math.max(0, Math.round(((snap.doneAt ?? nowTick) - snap.createdAt) / 1000)) : 0
+    const scheduledAt = snap?.publishPlan?.scheduledAt ?? null
+    const publishStatus = snap?.publish?.status ?? null
+    const video = snap?.artifacts.video ?? null
+    const aiPaused =
+      snap !== null &&
+      snap.settings.imageSource === 'flow' &&
+      imagesStageActive &&
+      (snap.status === 'running' || snap.status === 'awaiting_images') &&
+      bridge !== null &&
+      bridge.loginState !== 'ready'
+
+    return (
+      <motion.section
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.35 }}
+        aria-labelledby="wizard-live-heading"
+        className="space-y-5"
+      >
+        {/* Heading */}
+        <div className="flex flex-wrap items-center gap-3">
+          {snap?.status === 'completed' ? (
+            <h2 id="wizard-live-heading" className="order-2 w-full text-2xl font-bold tracking-tight sm:order-1 sm:w-auto sm:text-3xl">
+              Your video is ready 🎉
+            </h2>
+          ) : snap?.status === 'failed' ? (
+            <h2 id="wizard-live-heading" className="order-2 w-full text-2xl font-bold tracking-tight sm:order-1 sm:w-auto sm:text-3xl">
+              The autopilot hit a snag
+            </h2>
+          ) : (
+            <>
+              <span className="neon-glow order-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-neon/40 bg-neon/10">
+                <Loader2 className="h-5 w-5 animate-spin text-neon" aria-hidden="true" />
+              </span>
+              <h2 id="wizard-live-heading" className="order-2 text-2xl font-bold tracking-tight sm:text-3xl">
+                Your video is being made
+              </h2>
+              {runLive && (
+                <span className="order-3 ml-auto rounded-full border border-neon/30 bg-neon/10 px-2.5 py-1 text-xs font-medium tabular-nums text-neon">
+                  {formatElapsed(elapsed)}
+                </span>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* ── THE GUARANTEE BANNER (visible while anything is still pending) ── */}
+        {snap?.status !== 'failed' && (
+          <Card className="border-emerald-500/40 bg-emerald-500/[0.06]">
+            <CardContent className="flex items-start gap-3 p-4 sm:p-5">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-500/10">
+                <ShieldCheck className="h-5 w-5 text-emerald-500" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold leading-relaxed">
+                  You can close this tab and shut your laptop. The video finishes by itself and
+                  uploads to your channel automatically
+                  {scheduledAt !== null ? ` at ${formatWhen(scheduledAt)}.` : '.'}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Everything runs on the server — no need to keep this page open.
+                </p>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {/* ── FAILURE ── */}
+        {snap?.status === 'failed' && (
+          <Card className="border-destructive/40 bg-destructive/[0.06]">
+            <CardContent className="p-4 sm:p-5">
+              <p className="flex items-start gap-2.5 text-sm leading-relaxed text-destructive">
+                <X className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                {snap.error ?? 'The pipeline hit an error while making your video.'}
+              </p>
+              <div className="mt-4 flex flex-wrap gap-2.5">
+                <Button type="button" onClick={resetRun} className="neon-glow h-11">
+                  Retry with the same settings
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-11 border-neon/40 text-neon hover:bg-neon/10"
+                  onClick={() => onNavigate('dashboard')}
+                >
+                  Back to dashboard
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {/* ── COMPLETION ── */}
+        {snap?.status === 'completed' && (
+          <Card className="border-neon/25 bg-neon/[0.04]">
+            <CardContent className="space-y-4 p-4 sm:p-6">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="outline" className="border-emerald-500/30 bg-emerald-500/10 text-emerald-500">
+                  <Check className="mr-1 h-3 w-3" aria-hidden="true" />
+                  Finished in {formatElapsed(elapsed)}
+                </Badge>
+                {snap.artifacts.voiceover?.durationSeconds != null && (
+                  <Badge variant="outline" className="border-neon/25 bg-neon/10 text-neon">
+                    {Math.round(snap.artifacts.voiceover.durationSeconds)}s voiceover
+                  </Badge>
+                )}
+                {snap.artifacts.imageCount != null && (
+                  <Badge variant="outline" className="border-neon/25 bg-neon/10 text-neon">
+                    {snap.artifacts.imageCount} images
+                  </Badge>
+                )}
+              </div>
+
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm">
+                <Youtube className="h-4 w-4 shrink-0 text-neon" aria-hidden="true" />
+                <span className="font-semibold">
+                  {publishStatus === 'failed'
+                    ? 'The upload could not be scheduled'
+                    : asap
+                      ? 'Going live: ASAP'
+                      : `Going live: ${scheduledAt !== null ? formatWhen(scheduledAt) : 'soon'}`}
+                </span>
+                <span className="text-muted-foreground">
+                  ·{' '}
+                  {publishStatus === 'scheduled'
+                    ? 'upload scheduled — the server does the rest'
+                    : publishStatus === 'failed'
+                      ? snap.publish?.error ?? 'see the error below'
+                      : publishStatus === 'seo'
+                        ? 'writing title & description…'
+                        : publishStatus === 'thumbnail'
+                          ? 'creating the thumbnail…'
+                          : 'preparing the automatic upload…'}
+                  {privacy !== 'public' && ` · ${PRIVACY_LABELS[privacy]}`}
+                </span>
+              </p>
+
+              {video && (
+                <video
+                  controls
+                  preload="metadata"
+                  src={video.fileUrl}
+                  aria-label="Preview of your finished video"
+                  className="w-full rounded-lg border border-neon/20 bg-black"
+                />
+              )}
+
+              <div className="flex flex-wrap gap-2.5">
+                {video && (
+                  <Button type="button" className="neon-glow h-11" asChild>
+                    <a href={video.downloadUrl} download>
+                      <Download className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                      Download the video
+                    </a>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="h-11"
+                  onClick={() => onNavigate('youtube')}
+                >
+                  <Youtube className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                  Open channel
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-11 border-neon/40 text-neon hover:bg-neon/10"
+                  onClick={resetAll}
+                >
+                  Make another video
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {/* ── STAGE CHECKLIST + PROGRESS (running / awaiting_images) ── */}
+        {(snap === null || snap.status === 'running' || snap.status === 'awaiting_images') && (
+          <Card>
+            <CardContent className="space-y-4 p-4 sm:p-6">
+              <div>
+                <div className="mb-2 flex items-center justify-between text-xs text-muted-foreground">
+                  <span>Overall progress</span>
+                  <span className="tabular-nums text-neon">
+                    {snap ? `${overallProgress(snap)}%` : 'Starting…'}
+                  </span>
+                </div>
+                <Progress
+                  value={snap ? overallProgress(snap) : 0}
+                  aria-label="Overall autopilot progress"
+                />
+              </div>
+
+              <ol className="space-y-2.5" aria-label="Autopilot stage checklist">
+                {(snap?.stages ?? []).map((st: AutopilotStage) => {
+                  const Icon = STAGE_ICONS[st.key]
+                  const done = st.status === 'done'
+                  const active = st.status === 'active'
+                  const errored = st.status === 'error'
+                  return (
+                    <li
+                      key={st.key}
+                      className={`flex items-start gap-3 rounded-lg border p-3 transition-colors ${
+                        done
+                          ? 'border-emerald-500/25 bg-emerald-500/[0.04]'
+                          : active
+                            ? 'border-neon/30 bg-neon/[0.05]'
+                            : 'border-border/60 bg-card'
+                      }`}
+                    >
+                      <span
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+                          done
+                            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                            : active
+                              ? 'border-neon/30 bg-neon/10 text-neon'
+                              : 'border-border text-muted-foreground/60'
+                        }`}
+                      >
+                        {done ? (
+                          <Check className="h-4 w-4" aria-hidden="true" />
+                        ) : active ? (
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <Icon className="h-4 w-4" aria-hidden="true" />
+                        )}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p
+                          className={`text-sm font-medium ${
+                            done ? 'text-foreground' : active ? 'text-foreground' : 'text-muted-foreground/70'
+                          }`}
+                        >
+                          {STAGE_FRIENDLY[st.key]}
+                          {st.key === 'images' && snap && snap.live.images.total > 0 && (
+                            <span className="ml-2 rounded-full border border-neon/25 bg-neon/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-neon">
+                              {snap.live.images.completed}/{snap.live.images.total}
+                            </span>
+                          )}
+                          {st.key === 'video' && st.progress != null && (
+                            <span className="ml-2 text-[11px] font-medium tabular-nums text-neon">
+                              {Math.max(0, Math.min(100, st.progress))}%
+                            </span>
+                          )}
+                        </p>
+                        {active && st.detail && (
+                          <p className="mt-0.5 truncate text-xs text-muted-foreground" title={st.detail}>
+                            {st.detail}
+                          </p>
+                        )}
+                      </div>
+                      {errored && (
+                        <span className="text-xs font-medium text-destructive">failed</span>
+                      )}
+                    </li>
+                  )
+                })}
+                {snap === null && (
+                  <li className="flex items-center gap-3 rounded-lg border border-neon/30 bg-neon/[0.05] p-3">
+                    <Loader2 className="h-4 w-4 animate-spin text-neon" aria-hidden="true" />
+                    <p className="text-sm text-muted-foreground">Waking the autopilot…</p>
+                  </li>
+                )}
+              </ol>
+
+              {aiPaused && (
+                <p className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] p-3 text-xs leading-relaxed text-amber-500">
+                  <Camera className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  The AI studio is paused — your video finishes with real photos automatically, so
+                  nothing to do here.
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        )}
+      </motion.section>
+    )
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // THE 5 STEPS
+  // ══════════════════════════════════════════════════════════════════════════
+
+  const voiceName = VOICES.find((v) => v.id === voice)?.name ?? voice
+  const lookLabel = look === 'flow' ? 'Auto · AI images' : 'Real photos · Google'
+
+  return (
+    <section aria-labelledby="wizard-heading" className="space-y-5">
+      <div>
+        <Badge variant="outline" className="mb-3 border-neon/30 bg-neon/10 text-neon">
+          <WandSparkles className="mr-1 h-3 w-3" aria-hidden="true" />
+          The simple way — 5 steps, then walk away
+        </Badge>
+        <h2 id="wizard-heading" className="text-2xl font-bold tracking-tight sm:text-3xl">
+          Create a <span className="neon-text">video</span>
+        </h2>
+      </div>
+
+      {/* Step rail */}
+      <ol className="flex flex-wrap items-center gap-1.5" aria-label="Wizard steps">
+        {STEPS.map((s, i) => {
+          const n = i + 1
+          const state = n < step ? 'done' : n === step ? 'current' : 'todo'
+          return (
+            <li key={s.label}>
+              <span
+                aria-current={state === 'current' ? 'step' : undefined}
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
+                  state === 'done'
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+                    : state === 'current'
+                      ? 'border-neon/50 bg-neon/10 text-neon'
+                      : 'border-border/70 text-muted-foreground/70'
+                }`}
+              >
+                {state === 'done' ? (
+                  <Check className="h-3 w-3" aria-hidden="true" />
+                ) : (
+                  <span className="tabular-nums">{n}</span>
+                )}
+                <span className="hidden sm:inline">{s.label}</span>
+              </span>
+            </li>
+          )
+        })}
+      </ol>
+
+      {/* Step body */}
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={step}
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -8 }}
+          transition={{ duration: 0.22 }}
+        >
+          {step === 1 && (
+            <Card>
+              <CardContent className="space-y-4 p-4 sm:p-6">
+                <div>
+                  <h3 className="text-lg font-semibold">Paste your script</h3>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Any draft works — the autopilot polishes it, records the voiceover, creates the
+                    visuals and edits the video.
+                  </p>
+                </div>
+                <Textarea
+                  value={transcript}
+                  onChange={(e) => setTranscript(e.target.value)}
+                  placeholder="Paste your YouTube script here — the autopilot polishes it, records the voiceover, creates the visuals and edits the video."
+                  aria-label="Your script"
+                  className="min-h-[200px] resize-y border-neon/20 bg-card text-sm leading-relaxed focus-visible:ring-neon/40"
+                />
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted-foreground">
+                  <span className="tabular-nums">{words.toLocaleString()} words</span>
+                  <span className="tabular-nums">~{minutes < 1 ? '<1' : Math.round(minutes)} min of video</span>
+                  <span className={tooShort ? 'font-medium text-destructive' : ''}>
+                    min {MIN_CHARS} characters
+                  </span>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {step === 2 && (
+            <Card>
+              <CardContent className="space-y-5 p-4 sm:p-6">
+                <div>
+                  <h3 className="text-lg font-semibold">Pick the voice</h3>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    A neural voice reads your script — tap a card to choose.
+                  </p>
+                </div>
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4" role="group" aria-label="Voices">
+                  {VOICES.map((v) => {
+                    const selected = voice === v.id
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => setVoice(v.id)}
+                        className={`flex min-h-[72px] flex-col items-start gap-1 rounded-lg border p-3 text-left transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                          selected ? 'border-neon bg-neon/10' : 'border-border/70 bg-card'
+                        }`}
+                      >
+                        <span className={`text-sm font-bold ${selected ? 'text-neon' : 'text-foreground'}`}>
+                          {v.name}
+                        </span>
+                        <span className="text-xs text-muted-foreground">{v.descriptor}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+                <div>
+                  <p className="mb-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                    Reading speed
+                  </p>
+                  <div className="flex flex-wrap gap-2" role="group" aria-label="Reading speed">
+                    {SPEEDS.map((s) => {
+                      const selected = speed === s.value
+                      return (
+                        <button
+                          key={s.value}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => setSpeed(s.value)}
+                          className={`h-9 rounded-full border px-3 py-1.5 text-xs font-medium transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                            selected
+                              ? 'bg-neon/10 border-neon text-neon'
+                              : 'border-border/70 text-muted-foreground'
+                          }`}
+                        >
+                          {s.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {step === 3 && (
+            <Card>
+              <CardContent className="space-y-4 p-4 sm:p-6">
+                <div>
+                  <h3 className="text-lg font-semibold">How should it look?</h3>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    AI art or real photos — the video completes either way.
+                  </p>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {/* AI images */}
+                  <button
+                    type="button"
+                    aria-pressed={look === 'flow'}
+                    onClick={() => setLook('flow')}
+                    className={`flex min-h-[190px] flex-col items-start gap-3 rounded-lg border p-4 text-left transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                      look === 'flow' ? 'border-neon bg-neon/10' : 'border-border/70 bg-card'
+                    }`}
+                  >
+                    <div className="flex w-full items-center gap-2.5">
+                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-neon/30 bg-neon/10">
+                        <WandSparkles className="h-5 w-5 text-neon" aria-hidden="true" />
+                      </span>
+                      <span className="min-w-0 flex-1 text-sm font-bold">Auto · AI images</span>
+                      <Badge variant="outline" className="shrink-0 border-emerald-500/30 bg-emerald-500/10 text-emerald-500">
+                        Recommended
+                      </Badge>
+                    </div>
+                    <ul className="space-y-1.5 text-xs leading-relaxed text-muted-foreground">
+                      <li className="flex items-start gap-2">
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
+                        AI-generated art for every scene
+                      </li>
+                      <li className="flex items-start gap-2">
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
+                        Finishes with real photos if the AI studio is busy — video always completes
+                      </li>
+                    </ul>
+                    {/* Live AI-studio status pill */}
+                    <div className="mt-auto pt-2">
+                      {bridge === null ? (
+                        <span className="inline-flex items-center gap-2 rounded-full border border-border/70 px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          Checking the AI studio…
+                        </span>
+                      ) : bridge.loginState === 'ready' ? (
+                        <span className="inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-500">
+                          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                          AI studio connected
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-500">
+                          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+                          AI studio paused — videos finish with real photos automatically
+                        </span>
+                      )}
+                    </div>
+                  </button>
+
+                  {/* Real photos */}
+                  <button
+                    type="button"
+                    aria-pressed={look === 'search'}
+                    onClick={() => setLook('search')}
+                    className={`flex min-h-[190px] flex-col items-start gap-3 rounded-lg border p-4 text-left transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                      look === 'search' ? 'border-neon bg-neon/10' : 'border-border/70 bg-card'
+                    }`}
+                  >
+                    <div className="flex w-full items-center gap-2.5">
+                      <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-neon/30 bg-neon/10">
+                        <Camera className="h-5 w-5 text-neon" aria-hidden="true" />
+                      </span>
+                      <span className="min-w-0 flex-1 text-sm font-bold">Real photos · Google</span>
+                    </div>
+                    <ul className="space-y-1.5 text-xs leading-relaxed text-muted-foreground">
+                      <li className="flex items-start gap-2">
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
+                        Real web photos matched to every scene
+                      </li>
+                      <li className="flex items-start gap-2">
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
+                        Zero setup — starts instantly
+                      </li>
+                    </ul>
+                    <span className="mt-auto inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-500">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                      Always available
+                    </span>
+                  </button>
+                </div>
+
+                {/* One-time connect hint (only while paused) */}
+                {bridge !== null && bridge.loginState !== 'ready' && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('flow')}
+                    className="text-xs font-medium text-neon underline underline-offset-4 transition-colors hover:text-neon/80"
+                  >
+                    Connect the AI studio (one-time, ~2 min)
+                  </button>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
+          {step === 4 && (
+            <div className="space-y-4">
+              {/* Channel status */}
+              <Card>
+                <CardContent className="p-4 sm:p-6">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span
+                      className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border ${
+                        channel?.connected
+                          ? 'border-emerald-500/30 bg-emerald-500/10'
+                          : 'border-amber-500/30 bg-amber-500/10'
+                      }`}
+                    >
+                      {channel === null ? (
+                        <Loader2 className="h-5 w-5 animate-spin text-neon" aria-hidden="true" />
+                      ) : channel.connected ? (
+                        <Check className="h-5 w-5 text-emerald-500" aria-hidden="true" />
+                      ) : (
+                        <Youtube className="h-5 w-5 text-amber-500" aria-hidden="true" />
+                      )}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="text-sm font-semibold">YouTube channel</h3>
+                      <p className="text-xs text-muted-foreground">
+                        {channel === null
+                          ? 'Checking your channel…'
+                          : channel.connected
+                            ? `Channel: ${channel.channelTitle ?? 'your channel'} — videos upload automatically`
+                            : 'Not connected yet — one-time, ~2 minutes'}
+                      </p>
+                    </div>
+                    {channel !== null && !channel.connected && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="h-11 border-amber-500/40 text-amber-500 hover:bg-amber-500/10"
+                        onClick={() => onNavigate('youtube')}
+                      >
+                        <Youtube className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                        Connect channel
+                      </Button>
+                    )}
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* Time + privacy */}
+              <Card>
+                <CardContent className="space-y-5 p-4 sm:p-6">
+                  <div>
+                    <h3 className="text-lg font-semibold">When should it go live?</h3>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      The upload happens on its own — even after you close this tab.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2" role="group" aria-label="Publish timing">
+                    <button
+                      type="button"
+                      aria-pressed={asap}
+                      onClick={() => chooseSchedule('asap')}
+                      className={`h-11 rounded-full border px-4 text-sm font-medium transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                        asap ? 'bg-neon/10 border-neon text-neon' : 'border-border/70 text-muted-foreground'
+                      }`}
+                    >
+                      ASAP (when ready)
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={!asap}
+                      onClick={() => chooseSchedule('pick')}
+                      className={`h-11 rounded-full border px-4 text-sm font-medium transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                        !asap ? 'bg-neon/10 border-neon text-neon' : 'border-border/70 text-muted-foreground'
+                      }`}
+                    >
+                      Pick date &amp; time
+                    </button>
+                  </div>
+
+                  {!asap && (
+                    <div className="space-y-4">
+                      <div>
+                        <label
+                          htmlFor="wizard-when"
+                          className="mb-2 block text-xs font-medium uppercase tracking-wider text-muted-foreground"
+                        >
+                          Upload date &amp; time
+                        </label>
+                        <input
+                          id="wizard-when"
+                          type="datetime-local"
+                          value={whenLocal}
+                          min={toLocalInputValue(new Date())}
+                          onChange={(e) => setWhenLocal(e.target.value)}
+                          className="h-11 w-full max-w-xs rounded-lg border border-neon/20 bg-card px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40"
+                        />
+                      </div>
+                      <div>
+                        <p className="mb-2 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                          Visibility
+                        </p>
+                        <div className="flex flex-wrap gap-2" role="group" aria-label="Video visibility">
+                          {(Object.keys(PRIVACY_LABELS) as Privacy[]).map((p) => {
+                            const selected = privacy === p
+                            return (
+                              <button
+                                key={p}
+                                type="button"
+                                aria-pressed={selected}
+                                onClick={() => setPrivacy(p)}
+                                className={`h-9 rounded-full border px-3 py-1.5 text-xs font-medium transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                                  selected
+                                    ? 'bg-neon/10 border-neon text-neon'
+                                    : 'border-border/70 text-muted-foreground'
+                                }`}
+                              >
+                                {PRIVACY_LABELS[p]}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+          )}
+
+          {step === 5 && (
+            <div className="space-y-4">
+              <Card>
+                <CardContent className="space-y-4 p-4 sm:p-6">
+                  <div>
+                    <h3 className="text-lg font-semibold">One last look</h3>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      Press start and walk away — everything below happens automatically.
+                    </p>
+                  </div>
+                  <dl className="space-y-2.5 text-sm">
+                    <div className="flex items-start justify-between gap-4 border-b border-border/60 pb-2.5">
+                      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                        Script
+                      </dt>
+                      <dd className="min-w-0 text-right">
+                        <span className="block truncate text-foreground">
+                          {transcript.trim().slice(0, 80) || '—'}
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {words.toLocaleString()} words · ~{minutes < 1 ? '<1' : Math.round(minutes)} min
+                        </span>
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-2.5">
+                      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                        Voice
+                      </dt>
+                      <dd className="text-right text-foreground">
+                        {voiceName} · {SPEEDS.find((s) => s.value === speed)?.label.toLowerCase() ?? 'normal'}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-2.5">
+                      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                        Look
+                      </dt>
+                      <dd className="text-right text-foreground">{lookLabel}</dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-2.5">
+                      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                        Channel
+                      </dt>
+                      <dd className="text-right">
+                        {channel === null ? (
+                          <span className="text-muted-foreground">Checking…</span>
+                        ) : channel.connected ? (
+                          <span className="text-emerald-500">
+                            Connected · {channel.channelTitle ?? 'your channel'}
+                          </span>
+                        ) : (
+                          <span className="text-amber-500">Not connected</span>
+                        )}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4">
+                      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                        Schedule
+                      </dt>
+                      <dd className="text-right text-foreground">
+                        {asap
+                          ? 'ASAP (when ready)'
+                          : `${formatWhen(new Date(whenLocal).getTime())} · ${PRIVACY_LABELS[privacy]}`}
+                      </dd>
+                    </div>
+                  </dl>
+                </CardContent>
+              </Card>
+
+              {/* Channel-not-connected guard */}
+              {channel !== null && !channel.connected && (
+                <Card className="border-amber-500/40 bg-amber-500/[0.06]">
+                  <CardContent className="flex flex-wrap items-center gap-3 p-4">
+                    <Youtube className="h-5 w-5 shrink-0 text-amber-500" aria-hidden="true" />
+                    <p className="min-w-0 flex-1 text-sm text-amber-500">
+                      Connect your YouTube channel first — the autopilot uploads straight to it.
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-11 border-amber-500/40 text-amber-500 hover:bg-amber-500/10"
+                      onClick={() => onNavigate('youtube')}
+                    >
+                      Connect channel
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
+
+              {/* Inline start error (API failure) */}
+              {startError && (
+                <Card className="border-destructive/40 bg-destructive/[0.06]">
+                  <CardContent className="p-4">
+                    <p className="flex items-start gap-2.5 text-sm text-destructive">
+                      <X className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                      {startError}
+                    </p>
+                  </CardContent>
+                </Card>
+              )}
+
+              {/* START */}
+              <Button
+                type="button"
+                size="lg"
+                disabled={starting || (channel !== null && !channel.connected)}
+                onClick={() => void startAutopilot()}
+                className="neon-glow h-12 w-full text-base font-semibold sm:w-auto sm:min-w-[260px]"
+              >
+                {starting ? (
+                  <>
+                    <Loader2 className="mr-2 h-5 w-5 animate-spin" aria-hidden="true" />
+                    Starting…
+                  </>
+                ) : (
+                  <>
+                    <Play className="mr-2 h-5 w-5" aria-hidden="true" />
+                    Start Autopilot
+                  </>
+                )}
+              </Button>
+            </div>
+          )}
+        </motion.div>
+      </AnimatePresence>
+
+      {/* Back / Next footer */}
+      <div className="flex items-center justify-between gap-3 pt-1">
+        <Button
+          type="button"
+          variant="outline"
+          disabled={step === 1}
+          onClick={goBack}
+          className="h-11 border-neon/25 text-muted-foreground hover:bg-neon/5 hover:text-foreground"
+        >
+          <ArrowLeft className="mr-1.5 h-4 w-4" aria-hidden="true" />
+          Back
+        </Button>
+        {step < 5 && (
+          <Button
+            type="button"
+            disabled={!canNext}
+            onClick={goNext}
+            className="neon-glow h-11"
+          >
+            Next
+            <ArrowRight className="ml-1.5 h-4 w-4" aria-hidden="true" />
+          </Button>
+        )}
+      </div>
+    </section>
+  )
+}

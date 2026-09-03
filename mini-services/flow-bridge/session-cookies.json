@@ -1,0 +1,126 @@
+{
+  "savedAt": 1788436517478,
+  "email": null,
+  "cookies": [
+    {
+      "name": "SNID",
+      "value": "AEcomdTOiE8qWl32x9n7sXzvdqWjiKUA52wvASUv0ebqr_SrgtW2nfA_riIQdEU9gQ8z2N52CuxrZWK4-E6LClOuIWKxFtX7JoY",
+      "domain": ".google.com",
+      "path": "/verify",
+      "expires": 1804245752.820012,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "_ga",
+      "value": "GA1.1.1338698698.1788434557",
+      "domain": ".labs.google",
+      "path": "/",
+      "expires": 1822996159.100881,
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "_ga",
+      "value": "GA1.1.1548690236.1788435810",
+      "domain": ".flow.google.com",
+      "path": "/",
+      "expires": 1822996450.172611,
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "SEARCH_SAMESITE",
+      "value": "CgQI26EB",
+      "domain": ".google.com",
+      "path": "/",
+      "expires": 1803987910.099217,
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Strict"
+    },
+    {
+      "name": "AEC",
+      "value": "AdJVEav8QcwRQ0zQIsLoGEKILr_9MnltKfTf31hVtWHaH8t4CyzOpIWnA8Y",
+      "domain": ".google.com",
+      "path": "/",
+      "expires": 1803987910.099677,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "NID",
+      "value": "534=Tqe4GQ62x-tHRq2T9NKUgFnvucjCXHhw3ZCLE4LkzkILDkf5X1y98-16oHVkaB5Er0PX9Pr8BOO21ZVy7tbsF7ariSSF90TY94_HXWY0EZezUY6Efl2cOScHSYG7-Fv99HmSv_euQCY7qFKZpg8bt3Zx66EVN9j4za_sJtdM8SI_E-oDhmAxouhNP8_PbGEYJrBI6tMmzUb9W7fnMXDZOViPWsYHxEiQM1cmsJY0FihjYA",
+      "domain": ".google.com",
+      "path": "/",
+      "expires": 1804245752.529482,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None"
+    },
+    {
+      "name": "_ga_X2GNH8R5NS",
+      "value": "GS2.1.s1788434556$o1$g1$t1788436159$j60$l0$h2018439792",
+      "domain": ".labs.google",
+      "path": "/",
+      "expires": 1822996159.303487,
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "_ga_TEFY0PFXC5",
+      "value": "GS2.1.s1788434556$o1$g1$t1788436159$j59$l0$h0",
+      "domain": ".labs.google",
+      "path": "/",
+      "expires": 1822996159.405174,
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "__Secure-next-auth.callback-url",
+      "value": "https%3A%2F%2Flabs.google",
+      "domain": "labs.google",
+      "path": "/",
+      "expires": -1,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "__Host-next-auth.csrf-token",
+      "value": "3dcbdb4b575f7b361d846520656b03f6a4783ecbf8976fa8a5301f402e052fb7%7Cc82ccfbbae5e855add02cace6102b55d3218ed6b3c7adb24796263f01aaf9f18",
+      "domain": "labs.google",
+      "path": "/",
+      "expires": -1,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "_ga_X2GNH8R5NS",
+      "value": "GS2.1.s1788435809$o1$g1$t1788436449$j59$l0$h1164918736",
+      "domain": ".flow.google.com",
+      "path": "/",
+      "expires": 1822996449.121449,
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "_ga_TEFY0PFXC5",
+      "value": "GS2.1.s1788435812$o1$g1$t1788436450$j60$l0$h0",
+      "domain": ".flow.google.com",
+      "path": "/",
+      "expires": 1822996450.266201,
+      "httpOnly": false,
+      "secure": false,
+      "sameSite": "Lax"
+    }
+  ]
+}

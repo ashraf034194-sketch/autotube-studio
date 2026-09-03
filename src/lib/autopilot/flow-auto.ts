@@ -22,6 +22,9 @@
 import { getFlowImageJob, saveFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
+import { getFlowSettings } from '@/lib/flow-settings'
+import { extractKeywordPairs } from '@/lib/keywords-local'
+import { startSearchAuto } from '@/lib/autopilot/search-auto'
 import {
   callRoute,
   getAutopilotJob,
@@ -66,6 +69,9 @@ export interface FlowAutoRun {
   doneAt: number | null
   stopRequested: boolean
   finishing: boolean
+  /** HANDS-OFF FALLBACK: the real-photos fallback already fired for this run
+   *  (guards against retry loops once the image job switched to search mode). */
+  fallbackTried?: boolean
 }
 
 /** One auto-run per autopilot job (key = autopilotId). Cached on globalThis
@@ -147,6 +153,18 @@ export async function startFlowAuto(
       ok: false,
       error:
         'Flow Bridge is offline — run `bun run dev` inside mini-services/flow-bridge (this machine), or use the manual handoff below.'
+    }
+  }
+
+  // LOGIN GATE (the hands-off guarantee): a bridge that is UP but not logged
+  // into Google Flow must NOT grind through per-slot failures — reject here so
+  // the callers (orchestrator autostart + /api/flow-bridge/auto POST) engage
+  // the real-photos fallback immediately. Simulation mode needs no login.
+  if ((status.mode ?? 'real') !== 'simulation' && status.loginState !== 'ready') {
+    return {
+      ok: false,
+      error:
+        'Google login required — the AI studio is not connected right now. Connect Google Flow (one-time), or this run can finish with real photos instead.'
     }
   }
 
@@ -302,15 +320,59 @@ async function worker(run: FlowAutoRun): Promise<void> {
           break
         }
         // Login-required in real mode is fatal for the rest of the batch —
-        // no point failing every remaining slot with the same error.
-        if (run.mode === 'real' && /login required|login now/i.test(taskError)) {
-          run.status = 'error'
-          break
+        // no point failing every remaining slot with the same error. The
+        // "prompt box not found" flavor is the SAME death when the browser
+        // sits logged-OUT on the marketing page (loginState 'unknown' — never
+        // 'needs-login'), so it is confirmed against the live bridge state.
+        if (
+          run.mode === 'real' &&
+          /login required|login now|prompt box was not found|may not be secure/i.test(taskError)
+        ) {
+          const stLogin = await getBridgeStatus()
+          if ((stLogin.mode ?? 'real') !== 'simulation' && stLogin.loginState !== 'ready') {
+            run.status = 'error'
+            run.lastError =
+              'Google login required — the AI studio session ended mid-run. The remaining slots can finish with real photos.'
+            break
+          }
         }
       }
 
       run.currentSlot = null
       run.currentPrompt = null
+    }
+
+    // ── HANDS-OFF FALLBACK (login death) ──────────────────────────────────
+    // The video must still finish and upload at the exact scheduled time even
+    // when the AI studio session dies mid-run: silently hand the remaining
+    // slots to the Google-photos engine (flow-settings autoFallback, default
+    // ON) instead of leaving the run failed.
+    if (
+      run.status === 'error' &&
+      !run.fallbackTried &&
+      /login required|prompt box was not found|may not be secure/i.test(run.lastError ?? '')
+    ) {
+      run.fallbackTried = true
+      log(run, 'AI studio unavailable — finishing with real photos so the video still completes.')
+      try {
+        const fb = await tryFlowFallback(
+          run.autopilotId,
+          'Google login required mid-run'
+        )
+        if (fb.ok) {
+          run.status = 'stopped'
+          run.lastError = null
+          log(run, 'Photo engine took over — the remaining slots are being filled with real photos.')
+          // The SEARCH run is now the live engine — drop this flow-run shell
+          // from the registry so GET /api/flow-bridge/auto reports the search
+          // run (with the "finishing with real photos" badge) instead.
+          flowAutoRuns.delete(run.autopilotId)
+        } else {
+          log(run, `Fallback unavailable: ${fb.error}`)
+        }
+      } catch (err) {
+        log(run, `Fallback failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
 
     // ── finalization ────────────────────────────────────────────────────────
@@ -364,4 +426,65 @@ async function worker(run: FlowAutoRun): Promise<void> {
     // next generate task), so this is invisible to the user.
     void bridgeControl('close-browser').catch(() => {})
   }
+}
+
+// ── Hands-off fallback: Flow run → real-photo search engine ────────────────
+//
+// The user's guarantee: a FLOW-source run whose bridge is not logged in (or
+// offline) must STILL finish on its own. tryFlowFallback converts the run's
+// image job IN PLACE to search mode — keywords are extracted LOCALLY from the
+// SAME script chunks, slots stay untouched (pending slots get real photos;
+// already-done AI slots stay) — then starts the Google-photos fetch engine
+// (src/lib/autopilot/search-auto.ts). The video still assembles and the
+// upload still fires at the exact scheduled time. Gated by the autoFallback
+// setting (db/flow-settings.json, default ON).
+export async function tryFlowFallback(
+  autopilotId: string,
+  reason: string
+): Promise<{ ok: boolean; error?: string; fallback?: boolean }> {
+  const settings = getFlowSettings()
+  if (!settings.autoFallback) {
+    return { ok: false, error: `${reason} (photo fallback disabled in settings)` }
+  }
+
+  const job = getAutopilotJob(autopilotId)
+  if (!job) return { ok: false, error: 'Autopilot run not found (it may have expired).' }
+  if (job.status !== 'awaiting_images') {
+    return { ok: false, error: `This run is not waiting for images (status: ${job.status}).` }
+  }
+  if (!job.live.images.jobId) return { ok: false, error: 'This run has no image job.' }
+  const imageJob = getFlowImageJob(job.live.images.jobId)
+  if (!imageJob) return { ok: false, error: 'The image job expired — nothing to fall back on.' }
+
+  // CONVERT the flow image job to search mode IN PLACE. Slots stay untouched
+  // — pending slots will be filled by the search engine, already-done AI
+  // slots stay. Keywords come from the same chunks (script-anchored); when a
+  // legacy job has no chunks, the existing prompts are used as the source so
+  // every slot still gets a keyword.
+  const is4k = job.settings.resolution === '4k'
+  const chunkSource = (imageJob.chunks?.length
+    ? imageJob.chunks
+    : imageJob.prompts.map((p) => ({ text: p }))
+  ).map((c) => ({ text: c.text }))
+  const kw = extractKeywordPairs(chunkSource)
+
+  imageJob.mode = 'search'
+  imageJob.targetWidth = is4k ? 3840 : 1920
+  imageJob.targetHeight = is4k ? 2160 : 1080
+  imageJob.prompts = kw.primaries
+  imageJob.altPrompts = kw.alternates
+  imageJob.currentLabel = `AI studio unavailable (${reason}) — finishing with real Google photos`
+  imageJob.status = 'awaiting'
+
+  console.log(
+    `[flow-auto ${autopilotId.slice(0, 8)}] FALLBACK — ${reason}: image job converted to search mode ` +
+      `(${kw.primaries.length} keyword pairs, target ${imageJob.targetWidth}×${imageJob.targetHeight}, ` +
+      `${imageJob.completed}/${imageJob.total} AI images kept) — starting the real-photo engine.`
+  )
+
+  const res = await startSearchAuto(autopilotId)
+  if (res.ok) {
+    return { ok: true, fallback: true }
+  }
+  return { ok: false, error: `${reason} — photo fallback also unavailable: ${res.error}` }
 }

@@ -298,6 +298,12 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
   const [publishPrivacy, setPublishPrivacy] = useState<'public' | 'unlisted' | 'private'>('public')
   const [ytChannel, setYtChannel] = useState<{ connected: boolean; channelTitle: string | null } | null>(null)
 
+  // ── Flow session honesty poll (12s, flow variant only) ──
+  // true ONLY when the bridge is up in real mode AND logged in. Anything
+  // else (offline, needs-login, unknown) → the honest amber banner under the
+  // hero: runs still finish with real photos and still upload on time.
+  const [flowSessionReady, setFlowSessionReady] = useState<boolean | null>(null)
+
   const isRunning = snap === null ? false : snap.status === 'running'
   const isAwaiting = snap?.status === 'awaiting_images'
   const busy = starting || isRunning || isAwaiting
@@ -338,6 +344,32 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
       cancelled = true
     }
   }, [])
+
+  // Flow AI-session poll (light — every 12s, only on the Flow page).
+  useEffect(() => {
+    if (variant !== 'flow') return
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = async () => {
+      let ready = false
+      try {
+        const res = await fetch('/api/flow-bridge/status', { cache: 'no-store' })
+        const json = (await res.json()) as { ok?: boolean; mode?: string; loginState?: string }
+        ready = json.ok === true && json.mode === 'real' && json.loginState === 'ready'
+      } catch {
+        ready = false
+      }
+      if (alive) {
+        setFlowSessionReady(ready)
+        timer = setTimeout(tick, 12_000)
+      }
+    }
+    void tick()
+    return () => {
+      alive = false
+      if (timer) clearTimeout(timer)
+    }
+  }, [variant])
 
   // "Now" for the datetime-local min attribute (local format, minute floor).
   const publishMinLocal = (() => {
@@ -577,6 +609,30 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
             {heroSubtitle}
           </p>
         </motion.section>
+
+        {/* Honest amber banner — the AI session is unavailable right now
+            (Flow variant only). Runs still finish with real photos and still
+            upload at the exact scheduled time; the connect card below is the
+            one-time fix. Open to everyone — no admin gating. */}
+        {variant === 'flow' && flowSessionReady === false && (
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.35 }}
+            role="status"
+            className="mb-6 rounded-lg border border-amber-500/30 bg-amber-500/[0.07] px-3.5 py-3 text-xs leading-relaxed text-amber-700 dark:text-amber-400"
+          >
+            <p className="flex items-start gap-2">
+              <ImageIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>
+                <strong className="font-semibold">AI images are paused right now.</strong>{' '}
+                The Google studio session ended — new videos finish with real photos
+                instead and still upload at the exact scheduled time. Reconnect below
+                (one-time, ~2 minutes).
+              </span>
+            </p>
+          </motion.div>
+        )}
 
         {/* Cross-source notice — a run from the OTHER studio page is live:
             its progress panels show here (driven by the run's own settings). */}
@@ -1685,6 +1741,208 @@ function GoogleSigninMethods() {
   )
 }
 
+// ─── ConnectFlowStudio — the OPEN, SIMPLE cookie-transfer connect card ───────
+//
+// The one connect path that works from ANY network (this sandbox's
+// datacenter IP gets "This browser or app may not be secure" from Google's
+// direct sign-in): sign in to flow.google.com on your OWN browser, export
+// the session with the Cookie-Editor extension, paste it here. Three plain
+// steps, zero jargon. The app route POSTs instantly and runs the bridge
+// import as a background job this card polls (2.5s, up to 90s).
+const COOKIE_PASTE_HINT =
+  'That does not look like a Cookie-Editor export — open the extension on your signed-in flow.google.com tab and press Export, then paste the whole thing.'
+
+function ConnectFlowStudio() {
+  const { toast } = useToast()
+  const [paste, setPaste] = useState('')
+  const [connecting, setConnecting] = useState(false)
+  const [statusLine, setStatusLine] = useState<string | null>(null)
+  const [connectedEmail, setConnectedEmail] = useState<string | null>(null)
+
+  const onConnect = useCallback(async () => {
+    const raw = paste.trim()
+    if (!raw || connecting) return
+
+    // Parse the paste: a Cookie-Editor export starts with "[" (an array of
+    // {name, value, domain, …}). Wrapped exports ({cookies: […]}) are also
+    // accepted; anything else gets the plain-language hint.
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      toast({ variant: 'destructive', title: 'Paste looks wrong', description: COOKIE_PASTE_HINT })
+      return
+    }
+    if (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Array.isArray((parsed as { cookies?: unknown }).cookies)
+    ) {
+      parsed = (parsed as { cookies: unknown[] }).cookies
+    }
+
+    setConnecting(true)
+    setConnectedEmail(null)
+    setStatusLine('Sending your session to the bridge…')
+    try {
+      const res = await fetch('/api/flow-bridge/cookies', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cookies: parsed })
+      })
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        requestId?: string
+        error?: string
+      }
+      if (!res.ok || !json.ok || !json.requestId) {
+        throw new Error(json.error || 'The app rejected that paste — check it starts with "[ {".')
+      }
+
+      // Poll the background bridge job (2.5s, up to 90s).
+      setStatusLine('Connecting — this can take up to a minute…')
+      const deadline = Date.now() + 90_000
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 2500))
+        const poll = await fetch(
+          `/api/flow-bridge/cookies?requestId=${encodeURIComponent(json.requestId!)}`,
+          { cache: 'no-store' }
+        )
+        const pj = (await poll.json().catch(() => ({}))) as {
+          status?: string
+          error?: string | null
+          email?: string | null
+        }
+        if (pj.status === 'done') {
+          setConnectedEmail(pj.email || '')
+          setStatusLine(null)
+          setPaste('')
+          toast({
+            title: 'Google Flow connected',
+            description: pj.email
+              ? `Connected as ${pj.email} — AI images are back on.`
+              : 'Connected — AI images are back on.'
+          })
+          return
+        }
+        if (pj.status === 'error') {
+          throw new Error(pj.error || 'The bridge could not use that session.')
+        }
+        if (Date.now() > deadline) {
+          throw new Error('Timed out connecting to Google Flow — try again in a minute.')
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Connect failed.'
+      setStatusLine(msg)
+      toast({ variant: 'destructive', title: 'Connect failed', description: msg })
+    } finally {
+      setConnecting(false)
+    }
+  }, [paste, connecting, toast])
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.35, delay: 0.1 }}
+    >
+      <Card className="border-neon/25">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <WandSparkles className="h-4 w-4 shrink-0 text-neon" aria-hidden="true" />
+            Connect Google Flow — one-time, ~2 minutes
+          </CardTitle>
+          <CardDescription className="text-xs">
+            The reliable way from any network — even when Google blocks sign-in here.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3 pt-2">
+          <ol className="grid gap-1.5 text-xs leading-relaxed text-muted-foreground sm:grid-cols-3">
+            <li className="rounded-md border bg-background/60 px-2.5 py-2">
+              <span className="font-semibold text-foreground">1.</span> Open{' '}
+              <a
+                href="https://flow.google.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline underline-offset-2 transition-colors hover:text-foreground"
+              >
+                flow.google.com
+              </a>{' '}
+              in your own browser and sign in.
+            </li>
+            <li className="rounded-md border bg-background/60 px-2.5 py-2">
+              <span className="font-semibold text-foreground">2.</span> Click the{' '}
+              <span className="font-semibold text-foreground">Cookie-Editor</span> extension icon →{' '}
+              <span className="font-semibold text-foreground">Export</span> (it copies the session).
+            </li>
+            <li className="rounded-md border bg-background/60 px-2.5 py-2">
+              <span className="font-semibold text-foreground">3.</span> Paste it below and press
+              Connect.
+            </li>
+          </ol>
+
+          <Textarea
+            value={paste}
+            onChange={(e) => setPaste(e.target.value)}
+            placeholder="Paste the Cookie-Editor export here — starts with [ …"
+            rows={4}
+            spellCheck={false}
+            disabled={connecting}
+            className="min-h-[88px] font-mono text-[11px]"
+            aria-label="Cookie-Editor export paste box"
+          />
+
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              type="button"
+              size="sm"
+              className="h-11 min-w-[180px] bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+              onClick={() => void onConnect()}
+              disabled={connecting || !paste.trim()}
+              aria-label="Connect Google Flow with the pasted session"
+            >
+              {connecting ? (
+                <Loader2 className="mr-1.5 h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <WandSparkles className="mr-1.5 h-4 w-4" aria-hidden="true" />
+              )}
+              {connecting ? 'Connecting…' : 'Connect Google Flow'}
+            </Button>
+            <p className="text-[10px] leading-relaxed text-muted-foreground">
+              Your session stays on this machine (bridge profile) — nothing is sent anywhere else.
+            </p>
+          </div>
+
+          {statusLine && (
+            <p
+              role="status"
+              className="rounded-md border border-neon/25 bg-neon/5 px-3 py-2 text-xs leading-relaxed text-neon"
+            >
+              {connecting ? (
+                <Loader2 className="mr-1.5 inline h-3.5 w-3.5 animate-spin align-[-2px]" aria-hidden="true" />
+              ) : null}
+              {statusLine}
+            </p>
+          )}
+          {connectedEmail !== null && (
+            <p
+              role="status"
+              className="flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-500"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {connectedEmail
+                ? `Connected as ${connectedEmail} — AI images are back on.`
+                : 'Connected — AI images are back on.'}
+            </p>
+          )}
+        </CardContent>
+      </Card>
+    </motion.div>
+  )
+}
+
 function FlowConnectCard() {
   const { toast } = useToast()
   const [bridge, setBridge] = useState<BridgeStatusClient | null>(null)
@@ -1715,7 +1973,10 @@ function FlowConnectCard() {
   const mode: 'real' | 'simulation' = bridge?.mode ?? 'real'
   const simOn = !offline && mode === 'simulation'
   const connected = !offline && !simOn && bridge?.loginState === 'ready'
-  const needsLogin = !offline && !simOn && bridge?.loginState === 'needs-login'
+  // NOT 'ready' (needs-login OR unknown) — the connect card shows in both
+  // states: right after a bridge restart the state is 'unknown' until the
+  // page opens, and the cookie-transfer path must stay visible then too.
+  const needsLogin = !offline && !simOn && bridge?.loginState !== 'ready'
   const browserRunning = !!bridge?.browserRunning && !offline
 
   // Live-view frame refresh (2.2s) while the browser is up and login isn't
@@ -1862,6 +2123,9 @@ function FlowConnectCard() {
                 </Button>
               </div>
               {needsLogin && <GoogleSigninMethods />}
+              {/* The open, simple connect path — cookie paste. Works even
+                  when Google blocks direct sign-in from this network. */}
+              {needsLogin && <ConnectFlowStudio />}
               <ModeDetails
                 id="bridge-block-details"
                 label="If Google blocks the page"
@@ -2083,6 +2347,9 @@ interface AutoRunClient {
   autopilotId: string
   status: 'none' | 'starting' | 'running' | 'completed' | 'partial' | 'error' | 'stopped'
   mode?: string
+  /** Present when this engine run is the hands-off FALLBACK (real photos
+   *  filling a Flow run's slots after the AI session became unavailable). */
+  fallback?: boolean
   total?: number
   doneCount?: number
   failedCount?: number
@@ -2367,6 +2634,11 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
                 </p>
               </div>
               <GoogleSigninMethods />
+              {/* The open, simple connect path — cookie paste. During a paused
+                  run the fallback may already be fetching real photos; this
+                  is how the AI session comes back for the NEXT run (or the
+                  manual handoff below still works). */}
+              <ConnectFlowStudio />
               <Button
                 type="button"
                 size="sm"
@@ -2436,7 +2708,7 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
             {engineOn && auto?.currentSlot != null && (
               <span className="text-xs text-muted-foreground">
                 generating <span className="font-mono text-emerald-500">#{auto.currentSlot + 1}</span>/{totalSlots} ·{' '}
-                {simOn ? 'placeholder' : 'real Flow'}
+                {simOn ? 'placeholder' : auto?.fallback ? 'real Google photos' : 'real Flow'}
               </span>
             )}
           </div>
@@ -2444,9 +2716,17 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
           {/* progress */}
           {(engineOn || autoStatus === 'completed' || autoStatus === 'partial') && (
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs text-muted-foreground">
-                <span>
+              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span className="flex min-w-0 flex-wrap items-center gap-1.5">
                   {doneCount}/{totalSlots} images generated
+                  {auto?.fallback && (
+                    <span
+                      className="rounded-full border border-neon/30 bg-neon/10 px-1.5 py-0.5 text-[10px] text-neon"
+                      title="The Google studio session was unavailable — this run finishes with real Google photos"
+                    >
+                      finishing with real photos
+                    </span>
+                  )}
                   {auto?.failedCount ? ` · ${auto.failedCount} failed` : ''}
                 </span>
                 <span className="tabular-nums">{engineProgress}%</span>

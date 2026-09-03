@@ -27,6 +27,7 @@ import {
 import { StudioTool, type StudioVariant } from '@/components/studio/studio-tool'
 import { DashboardView } from '@/components/views/dashboard-view'
 import { GuideView } from '@/components/views/guide-view'
+import { WizardView } from '@/components/views/wizard-view'
 import { YoutubeView } from '@/components/views/youtube-view'
 import { WhyUsView } from '@/components/views/why-us-view'
 import { subscribeRun, type RunInfo } from '@/lib/ui/run-store'
@@ -52,6 +53,7 @@ const NAV: {
   {
     group: 'Create a video',
     items: [
+      { key: 'create', label: 'Create — Script → Autopilot', short: 'Create', icon: WandSparkles, desc: 'The simple 5-step wizard' },
       { key: 'google', label: 'Google Images → Video', short: 'Google → Video', icon: ImageIcon, desc: 'Real photos, zero sign-in' },
       { key: 'flow', label: 'Flow Studio → Video', short: 'Flow → Video', icon: WandSparkles, desc: 'AI images, one-time sign-in' }
     ]
@@ -70,6 +72,7 @@ const NAV: {
 ]
 
 const PAGE_TITLES: Record<AppPage, string> = {
+  create: 'Create a Video',
   dashboard: 'Dashboard',
   google: 'Google Images → Video',
   flow: 'Flow Studio → Video',
@@ -85,7 +88,7 @@ function formatElapsed(seconds: number): string {
 }
 
 export function AppShell() {
-  const [page, setPage] = useState<AppPage>('dashboard')
+  const [page, setPage] = useState<AppPage>('create')
   const [studioVariant, setStudioVariant] = useState<StudioVariant>('search')
   const [mobileOpen, setMobileOpen] = useState(false)
 
@@ -179,6 +182,7 @@ export function AppShell() {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.25 }}
             >
+              {page === 'create' && <WizardView onNavigate={navigate} />}
               {page === 'dashboard' && <DashboardView onNavigate={navigate} />}
               {page === 'guide' && <GuideView />}
               {page === 'youtube' && <YoutubeView />}

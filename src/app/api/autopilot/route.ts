@@ -27,7 +27,7 @@ import {
   type ImageSource,
   type ScriptMode
 } from '@/lib/autopilot/types'
-import { startFlowAuto } from '@/lib/autopilot/flow-auto'
+import { startFlowAuto, tryFlowFallback } from '@/lib/autopilot/flow-auto'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
 import {
   autopilotJobs,
@@ -552,9 +552,11 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           //   • search mode → the Google Images fetch engine ALWAYS can run
           //     (plain service call — no bridge, no Google login). This is the
           //     fully hands-off fast path.
-          //   • flow mode → the Flow Bridge engine, which only works when the
-          //     bridge is online + logged in; otherwise the run waits for the
-          //     panel / manual handoff as before (best-effort, silent).
+          //   • flow mode → the Flow Bridge engine when the bridge is online +
+          //     logged in; otherwise (HANDS-OFF GUARANTEE) the run falls back
+          //     to the Google Images fetch engine so it STILL finishes and the
+          //     upload still fires at the exact scheduled time (best-effort,
+          //     silent — the pause UI / manual handoff remain as backups).
           try {
             if (isSearch) {
               const auto = await startSearchAuto(job.id)
@@ -565,6 +567,13 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
               const auto = await startFlowAuto(job.id)
               if (auto.ok) {
                 console.log(`[autopilot ${job.id}] Flow-auto engine started server-side`)
+              } else {
+                // The Flow engine refused (bridge offline / not logged in / …)
+                // → hands-off photo fallback (unless disabled in settings).
+                const fb = await tryFlowFallback(job.id, auto.error ?? 'Flow engine unavailable')
+                console.log(
+                  `[autopilot ${job.id}] ${fb.ok ? 'FALLBACK engaged — Google Images fetch engine started (real photos finish this run)' : `Fallback unavailable: ${fb.error}`}`
+                )
               }
             }
           } catch {

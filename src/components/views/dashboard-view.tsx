@@ -111,12 +111,12 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
         </h2>
         <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
           Paste a script and the autopilot does everything else — rewrite, voiceover, images,
-          karaoke captions and the finished MP4. Pick an image engine to get started.
+          karaoke captions and the finished MP4. Press Start a video for the simple 5-step wizard.
         </p>
         <div className="mt-4 flex flex-wrap gap-2.5">
           <Button
             type="button"
-            onClick={() => onNavigate('google')}
+            onClick={() => onNavigate('create')}
             className="neon-glow h-10"
           >
             <Play className="mr-1.5 h-4 w-4" aria-hidden="true" />

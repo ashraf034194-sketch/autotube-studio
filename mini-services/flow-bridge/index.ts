@@ -28,6 +28,14 @@
 //   reports it honestly (selectors.json is editable without code changes,
 //   and the live view allows manual assist).
 //
+//   COOKIE-TRANSFER LOGIN (datacenter IPs): Google blocks direct sign-in from
+//   datacenter IPs, so the app offers the Cookie-Editor route — the user
+//   exports cookies from THEIR OWN signed-in flow.google.com tab and POSTs the
+//   JSON to /api/cookies. The bridge injects them, verifies Google accepts
+//   them, and persists the session in session-cookies.json (re-injected at
+//   every launch behind a stale-inject guard; re-synced from the live profile
+//   every 10 minutes while logged in — cookie VALUES never leave this disk).
+//
 //   A clearly-labelled SIMULATION mode (ffmpeg placeholders) exists to verify
 //   the whole app pipeline without touching Google — it never pretends to be
 //   real Flow output.
@@ -45,6 +53,9 @@ const ROOT = import.meta.dir
 const PROFILE_DIR = path.join(ROOT, 'flow-profile')
 const DOWNLOAD_DIR = path.join(ROOT, 'downloads')
 const SELECTORS_PATH = path.join(ROOT, 'selectors.json')
+// The persisted cookie-transfer session. These are Google account SECRETS —
+// never returned over HTTP; only its presence and email are reported.
+const SESSION_COOKIES_PATH = path.join(ROOT, 'session-cookies.json')
 
 const VIEWPORT = { width: 1280, height: 800 }
 
@@ -114,6 +125,10 @@ interface BridgeState {
   healing: boolean
   lastHeal: number
   healCount: number
+  // cookie-transfer session: detected account email + last disk sync time
+  sessionEmail?: string | null
+  sessionValid?: boolean
+  lastSessionSync?: number
 }
 
 const g = globalThis as unknown as { __flowBridge?: BridgeState }
@@ -134,11 +149,69 @@ const S: BridgeState = (g.__flowBridge ??= {
   router: null,
   healing: false,
   lastHeal: 0,
-  healCount: 0
+  healCount: 0,
+  sessionEmail: null,
+  sessionValid: false,
+  lastSessionSync: 0
 })
+
+// Boot-time session hint: if a cookie-transfer session was saved earlier, its
+// email shows up in /api/status even before any browser launch.
+try {
+  if (fs.existsSync(SESSION_COOKIES_PATH)) {
+    const saved = JSON.parse(fs.readFileSync(SESSION_COOKIES_PATH, 'utf-8')) as { email?: unknown }
+    if (saved && typeof saved.email === 'string' && saved.email) S.sessionEmail = saved.email
+  }
+} catch {
+  /* corrupt file — /api/cookies reports it; boot must never crash */
+}
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+
+/** Playwright's cookie shape (the exact input of context.addCookies). */
+type PwCookie = Parameters<BrowserContext['addCookies']>[0][number]
+
+/**
+ * Zombie-browser guard. Playwright calls on a WEDGED Chromium can hang forever
+ * (their internal timeouts never fire when the pipe is dead), which would
+ * wedge the whole HTTP API. Every QUICK page read races a short deadline; on a
+ * TRUE timeout the dead context is killed so the next action relaunches a
+ * fresh browser. A quick REJECTION (e.g. "Execution context was destroyed"
+ * mid-navigation) must NOT kill anything — hence the timedOut flag.
+ */
+async function withTimeout<T>(p: Promise<T>, ms: number, what: string, opts: { killOnTimeout?: boolean } = {}): Promise<T> {
+  let timedOut = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, rej) => {
+        timer = setTimeout(() => {
+          timedOut = true
+          rej(new Error(`${what} hung after ${ms}ms`))
+        }, ms)
+      })
+    ])
+  } catch (err) {
+    // ONLY a true timeout kills the (zombie) browser — a quick rejection
+    // (e.g. "Execution context was destroyed" during navigation) must NOT.
+    if (timedOut && opts.killOnTimeout !== false) void killDeadBrowser()
+    throw err
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/** Close a wedged context — its 'close' handler nulls S.context/S.page. */
+async function killDeadBrowser(): Promise<void> {
+  try {
+    console.warn('[flow-bridge] browser looks wedged (zombie) — closing it; it relaunches on the next action')
+    await S.context?.close()
+  } catch {
+    /* already dead — the close handler already nulled S.context/S.page */
+  }
+}
 
 /** Percent-decoded path segment (URL-encoded ids like "a%3Ab" → "a:b"). */
 function safeDecode(seg: string): string {
@@ -266,6 +339,54 @@ async function launch(target: 'flow' | 'signin' = 'flow'): Promise<void> {
       // the last known login state stays valid (runReal re-verifies anyway).
       console.warn('[flow-bridge] browser context closed — it will relaunch on next use')
     })
+
+    // ── cookie-transfer session restore (see POST /api/cookies) ────────────
+    // A previously imported Cookie-Editor session makes this profile logged-in
+    // again with ZERO sign-in UI. STALE-INJECT GUARD: if the profile ALREADY
+    // holds Google session cookies (SID/HSID/…), those are Google's ROTATED,
+    // fresher set — re-injecting the older saved export would KILL the login
+    // (live-observed bug), so the injection is skipped entirely.
+    try {
+      if (fs.existsSync(SESSION_COOKIES_PATH)) {
+        const saved = JSON.parse(fs.readFileSync(SESSION_COOKIES_PATH, 'utf-8')) as {
+          savedAt?: number
+          email?: string | null
+          cookies?: unknown[]
+        }
+        if (saved && Array.isArray(saved.cookies) && saved.cookies.length > 0) {
+          const GOOGLE_SESSION_NAMES = new Set([
+            'SID',
+            '__Secure-1SID',
+            'HSID',
+            'SSID',
+            'SAPISID',
+            '__Secure-1PAPISID',
+            '__Secure-3PAPISID',
+            'SIDCC',
+            '__Secure-1SIDCC',
+            '__Secure-3SIDCC'
+          ])
+          const existing = await S.context.cookies()
+          const hasFresherSession = existing.some(
+            (c) => typeof c.domain === 'string' && c.domain.includes('google') && GOOGLE_SESSION_NAMES.has(c.name)
+          )
+          if (hasFresherSession) {
+            console.log('[flow-bridge] profile already holds Google session cookies — skipped stale re-inject')
+          } else {
+            await clearGoogleCookies()
+            await S.context.addCookies(saved.cookies as PwCookie[])
+            S.sessionEmail = typeof saved.email === 'string' ? saved.email : null
+            console.log(
+              `[flow-bridge] injected saved cookie-transfer session (${saved.cookies.length} cookies — ${
+                S.sessionEmail ?? 'unknown account'
+              })`
+            )
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[flow-bridge] session cookie restore skipped:', err instanceof Error ? err.message : String(err))
+    }
     try {
       await S.page.goto(
         target === 'signin'
@@ -350,7 +471,11 @@ async function screenshot(): Promise<Buffer | null> {
   const now = Date.now()
   if (S.lastShot && now - S.lastShot.at < 700) return S.lastShot.buf
   try {
-    const buf = (await S.page.screenshot({ type: 'jpeg', quality: 72 })) as Buffer
+    // A slow capture must NEVER kill the browser (killOnTimeout:false) — worst
+    // case we serve the previous frame.
+    const buf = (await withTimeout(S.page.screenshot({ type: 'jpeg', quality: 72 }), 12_000, 'live-view screenshot', {
+      killOnTimeout: false
+    })) as Buffer
     S.lastShot = { buf, at: now }
     return buf
   } catch {
@@ -411,12 +536,12 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
   if (Date.now() - S.loginCache.at < 5000) return S.loginCache.value
   let value: 'unknown' | 'needs-login' | 'ready' = 'unknown'
   try {
-    const url = S.page.url()
+    const url = S.page?.url() ?? ''
     if (url.includes('accounts.google.com')) {
       // On Google's sign-in pages the ONLY honest answer is needs-login —
       // EXCEPT the security block page, which self-heals below.
       value = 'needs-login'
-      const content = await S.page.content()
+      const content = await withTimeout(S.page.content(), 10_000, 'login-state probe (sign-in page)')
       if (/This browser or app may not be secure|Try using a different browser/i.test(content)) {
         void healBlockedProfile()
       }
@@ -427,7 +552,7 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
       // Marketing landing page / blank tab — no signal either way.
       value = 'unknown'
     } else {
-      const content = await S.page.content()
+      const content = await withTimeout(S.page.content(), 10_000, 'login-state probe')
       value = /sign in|log in|sign-in/i.test(content) ? 'needs-login' : 'ready'
     }
   } catch {
@@ -451,25 +576,241 @@ async function statusPayload(): Promise<Record<string, unknown>> {
   let fingerprint: { ua: string | null; webdriver: boolean | null } | null = null
   if (S.page) {
     try {
-      fingerprint = await S.page.evaluate(() => ({
-        ua: navigator.userAgent,
-        webdriver: navigator.webdriver
-      }))
+      fingerprint = await withTimeout(
+        S.page.evaluate(() => ({
+          ua: navigator.userAgent,
+          webdriver: navigator.webdriver
+        })),
+        12_000,
+        'fingerprint probe'
+      )
     } catch {
       fingerprint = null
     }
   }
+  const ls = await loginState()
+  // Refresh session-cookies.json from the live profile at most every 10 min
+  // (fire-and-forget + fully guarded — can never break this endpoint).
+  void syncSessionCookiesIfHealthy()
   return {
     ok: true,
     mode: S.mode,
     browserRunning: !!(S.context && S.page),
     chromiumFound: !!findChromium(),
     pageUrl: S.page?.url() ?? null,
-    loginState: await loginState(),
+    loginState: ls,
+    sessionValid: ls === 'ready' && !!S.sessionEmail,
+    sessionEmail: S.sessionEmail ?? null,
     fingerprint,
     queue: { pending: S.queue.length, activeId: S.activeId, done, failed },
     lastError: S.lastError,
     service: 'autotube-flow-bridge'
+  }
+}
+
+// ─── cookie-transfer login (the datacenter-IP path to Google Flow) ───────────
+//
+// Google blocks direct sign-in from datacenter IPs ("This browser or app may
+// not be secure"). The ONLY working route here: the user signs into
+// flow.google.com in THEIR OWN browser, exports the session with the
+// Cookie-Editor extension, and pastes that JSON to POST /api/cookies. The
+// bridge injects the cookies into its Chromium → Google Flow is logged in →
+// generation works. session-cookies.json persists the win across restarts and
+// is re-synced from the live profile every 10 minutes while logged in.
+
+/** Accept both shapes users paste: the raw export array OR {"cookies":[…]}. */
+function extractCookieArray(body: unknown): unknown[] | null {
+  if (Array.isArray(body)) return body
+  if (body && typeof body === 'object') {
+    const inner = (body as Record<string, unknown>).cookies
+    if (Array.isArray(inner)) return inner
+  }
+  return null
+}
+
+/** Friendly, actionable validation; returns null when the export is usable. */
+function validateCookieExport(arr: unknown[]): string | null {
+  if (arr.length === 0)
+    return 'This cookie export is empty. Open the Cookie-Editor extension on your signed-in flow.google.com tab, press Export, and paste the whole result here.'
+  for (let i = 0; i < arr.length; i++) {
+    const e = arr[i]
+    if (!e || typeof e !== 'object')
+      return `Entry #${i + 1} of the export is not a cookie object — the JSON looks altered or truncated. Re-export from Cookie-Editor and paste it unchanged.`
+    const c = e as Record<string, unknown>
+    if (typeof c.name !== 'string' || !c.name || typeof c.value !== 'string' || typeof c.domain !== 'string' || !c.domain)
+      return `Entry #${i + 1} of the export is missing its name, value or domain. Re-export from the Cookie-Editor extension on your signed-in flow.google.com tab (do not hand-edit the JSON).`
+  }
+  if (!arr.some((e) => String((e as Record<string, unknown>).domain).toLowerCase().includes('google')))
+    return 'No Google cookies found in this export. Make sure you exported from a tab where you are signed in to Google (flow.google.com or google.com), then paste it here.'
+  return null
+}
+
+/** Cookie-Editor export entry → Playwright addCookies entry. */
+function mapCookieEditorExport(arr: unknown[]): PwCookie[] {
+  return arr.map((e) => {
+    const c = e as Record<string, unknown>
+    let domain = String(c.domain ?? '')
+    if (c.hostOnly === true) domain = domain.replace(/^\./, '')
+    const out: PwCookie = {
+      name: String(c.name ?? ''),
+      value: String(c.value ?? ''),
+      domain,
+      path: typeof c.path === 'string' && c.path ? c.path : '/',
+      secure: Boolean(c.secure),
+      httpOnly: Boolean(c.httpOnly)
+    }
+    const ss = typeof c.sameSite === 'string' ? c.sameSite.toLowerCase() : ''
+    if (ss === 'lax') out.sameSite = 'Lax'
+    else if (ss === 'strict') out.sameSite = 'Strict'
+    else if (ss === 'none') {
+      // Chromium rejects SameSite=None without Secure — force it.
+      out.sameSite = 'None'
+      out.secure = true
+    }
+    // "no_preference" / "unspecified" / anything else → omit the field.
+    if (typeof c.expirationDate === 'number' && Number.isFinite(c.expirationDate) && c.expirationDate > 0) {
+      out.expires = c.expirationDate
+    }
+    return out
+  })
+}
+
+/** Clear Google cookies (domain-filtered; full clear fallback for old playwright). */
+async function clearGoogleCookies(): Promise<void> {
+  if (!S.context) return
+  try {
+    await S.context.clearCookies({ domain: 'google.com' })
+  } catch {
+    await S.context.clearCookies() // acceptable — this is a dedicated profile
+  }
+}
+
+/**
+ * Persist the LIVE profile's cookies back to session-cookies.json (throttled
+ * to once per 10 minutes). Google rotates session cookies while you browse —
+ * the file must track the rotation, or a future profile wipe would restore a
+ * stale (rejected) set. Fully guarded: can NEVER break /api/status.
+ */
+async function syncSessionCookiesIfHealthy(): Promise<void> {
+  try {
+    if (!S.context || !S.page) return
+    if (Date.now() - (S.lastSessionSync ?? 0) <= 600_000) return
+    const ls = await loginState()
+    if (ls !== 'ready') return
+    S.lastSessionSync = Date.now()
+    const raw = await withTimeout(S.context.cookies(), 12_000, 'session cookie snapshot')
+    fs.mkdirSync(path.dirname(SESSION_COOKIES_PATH), { recursive: true })
+    fs.writeFileSync(
+      SESSION_COOKIES_PATH,
+      JSON.stringify({ savedAt: Date.now(), email: S.sessionEmail ?? null, cookies: raw }, null, 2)
+    )
+    console.log(
+      `[flow-bridge] session cookies synced back to disk (${raw.length} cookies — ${S.sessionEmail ?? 'unknown account'})`
+    )
+  } catch (err) {
+    console.warn('[flow-bridge] session cookie sync skipped:', err instanceof Error ? err.message : String(err))
+  }
+}
+
+/** POST /api/cookies — the cookie-transfer dance (see the section header). */
+async function importCookies(mapped: PwCookie[]): Promise<Response> {
+  try {
+    await withTimeout(ensureBrowser(), 90_000, 'browser launch for the cookie import')
+    if (!S.page || !S.context) return json({ ok: false, error: S.lastError || 'Browser is not running.' }, 503)
+
+    // b. Land on Flow first so the cookie jar is in Google territory.
+    await withTimeout(
+      S.page.goto('https://flow.google.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }),
+      60_000,
+      'opening flow.google.com for the cookie import'
+    )
+    // c. Drop any old/dead Google cookies from earlier attempts.
+    await withTimeout(clearGoogleCookies(), 15_000, 'clearing old Google cookies')
+    // d. Inject the fresh export.
+    await withTimeout(S.context.addCookies(mapped), 15_000, 'injecting the cookie export')
+    // e. Activate them on www.google.com and let the account chip render.
+    await withTimeout(
+      S.page.goto('https://www.google.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+      45_000,
+      'activating the cookies on google.com'
+    )
+    await sleep(2500)
+
+    // f. Logged in? Look for the account email chip / Sign out / Google Account.
+    const probe = await withTimeout(
+      S.page.evaluate(() => {
+        const text = document.body ? document.body.innerText : ''
+        const m = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.exec(text)
+        return {
+          email: m ? m[0] : null,
+          signOut: !!document.querySelector('a[href*="Sign out"]'),
+          accountChip: !!document.querySelector('[aria-label*="Google Account" i]')
+        }
+      }),
+      12_000,
+      'reading the Google account state'
+    )
+    const email = probe && typeof probe.email === 'string' && probe.email ? probe.email : null
+    if (email || probe?.signOut || probe?.accountChip) {
+      // g. WIN — persist, remember the email, invalidate caches, hop into Flow.
+      fs.mkdirSync(path.dirname(SESSION_COOKIES_PATH), { recursive: true })
+      fs.writeFileSync(SESSION_COOKIES_PATH, JSON.stringify({ savedAt: Date.now(), email, cookies: mapped }, null, 2))
+      S.sessionEmail = email
+      S.sessionValid = true
+      S.loginCache = { value: 'ready', at: 0 }
+      S.lastError = null
+      console.log('[flow-bridge] cookie transfer SUCCEEDED — logged in as', email ?? '(account chip)')
+      try {
+        await withTimeout(
+          S.page.goto(selStr('flowProjectUrl', 'https://flow.google.com/project/ef576136-322b-4e5a-955b-1513555f672f'), {
+            waitUntil: 'domcontentloaded',
+            timeout: 30_000
+          }),
+          40_000,
+          'opening the Flow project'
+        )
+      } catch {
+        /* non-fatal — the cookies are the win, the project hop is a bonus */
+      }
+      return json({ ok: true, loginState: 'ready', email })
+    }
+
+    // h. REJECTED — clean the dead cookies out, keep the browser healthy.
+    try {
+      await withTimeout(clearGoogleCookies(), 15_000, 'clearing rejected cookies')
+    } catch {
+      /* best effort */
+    }
+    // Park back on the Flow landing page — NOT www.google.com: its SIGNED-OUT
+    // homepage can still read as "ready" to loginState's content heuristic,
+    // which would both misreport status and trigger a junk session sync.
+    try {
+      await withTimeout(
+        S.page.goto(selStr('flowLandingUrl', 'https://labs.google/fx/tools/flow'), {
+          waitUntil: 'domcontentloaded',
+          timeout: 30_000
+        }),
+        40_000,
+        'returning to the Flow landing page'
+      )
+    } catch {
+      /* non-fatal */
+    }
+    S.sessionEmail = null
+    S.sessionValid = false
+    S.loginCache = { value: 'needs-login', at: 0 }
+    console.warn('[flow-bridge] cookie transfer REJECTED by Google (export dead, stale or partial)')
+    return json(
+      {
+        ok: false,
+        error:
+          'Google rejected this cookie export. Sign into flow.google.com in YOUR OWN browser, open the Cookie-Editor extension, press Export, and paste the FRESH result here (exports expire ~2 hours after leaving your browser).'
+      },
+      400
+    )
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return json({ ok: false, error: `Cookie import failed: ${msg.slice(0, 200)}` }, 500)
   }
 }
 
@@ -525,7 +866,7 @@ async function runReal(t: Task): Promise<void> {
   }
 
   // If we're still sitting on the landing/marketing page, hop into the app.
-  const url = S.page.url()
+  const url = S.page?.url() ?? ''
   if (!url.includes('flow.google')) {
     try {
       await S.page.goto(selStr('flowAppUrl', 'https://flow.google.com/'), { waitUntil: 'domcontentloaded', timeout: 30_000 })
@@ -652,6 +993,52 @@ async function handleRequest(req: Request): Promise<Response> {
     })
   }
 
+  // POST /api/cookies — the cookie-transfer login (Cookie-Editor export →
+  // bridge Chromium). Accepts the raw export array OR {"cookies": […]}.
+  if (req.method === 'POST' && p === '/api/cookies') {
+    let body: unknown
+    try {
+      body = await req.json()
+    } catch {
+      return json(
+        { ok: false, error: 'Invalid JSON body — paste the Cookie-Editor export exactly as copied (it is a JSON array).' },
+        400
+      )
+    }
+    const arr = extractCookieArray(body)
+    if (!arr) {
+      return json(
+        {
+          ok: false,
+          error:
+            "That doesn't look like a Cookie-Editor export. Open the Cookie-Editor extension on your signed-in flow.google.com tab, press Export, and paste the whole JSON result here."
+        },
+        400
+      )
+    }
+    const validationError = validateCookieExport(arr)
+    if (validationError) return json({ ok: false, error: validationError }, 400)
+    return await importCookies(mapCookieEditorExport(arr))
+  }
+
+  // GET /api/cookies — is a saved cookie-transfer session on disk? NEVER
+  // returns cookie values (they are account secrets).
+  if (req.method === 'GET' && p === '/api/cookies') {
+    const hasSaved = fs.existsSync(SESSION_COOKIES_PATH)
+    let savedAt: number | null = null
+    let email: string | null = null
+    if (hasSaved) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(SESSION_COOKIES_PATH, 'utf-8')) as { savedAt?: unknown; email?: unknown }
+        if (typeof saved.savedAt === 'number') savedAt = saved.savedAt
+        if (typeof saved.email === 'string') email = saved.email
+      } catch {
+        /* corrupt file — report it as saved but without details */
+      }
+    }
+    return json({ ok: true, hasSaved, savedAt, email })
+  }
+
   // POST /api/control — login navigation, remote clicks/typing, mode switch
   if (req.method === 'POST' && p === '/api/control') {
     let body: Record<string, unknown>
@@ -670,7 +1057,7 @@ async function handleRequest(req: Request): Promise<Response> {
           : selStr('flowAppUrl', 'https://flow.google.com/')
         await S.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 })
         S.loginCache = { value: 'unknown', at: 0 }
-        return json({ ok: true, url: S.page.url() })
+        return json({ ok: true, url: S.page?.url() ?? null })
       }
       if (action === 'google-signin') {
         // "Sign in with Google" — jump straight to GOOGLE'S OWN sign-in page
@@ -690,7 +1077,7 @@ async function handleRequest(req: Request): Promise<Response> {
         )
         await S.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 })
         S.loginCache = { value: 'unknown', at: 0 }
-        return json({ ok: true, url: S.page.url() })
+        return json({ ok: true, url: S.page?.url() ?? null })
       }
       if (action === 'reset-login') {
         // Manual "Reset & retry" — same cure as the automatic self-heal, but
@@ -713,10 +1100,15 @@ async function handleRequest(req: Request): Promise<Response> {
       }
       if (action === 'reload' || action === 'back') {
         if (!S.page) return json({ error: 'Browser is not running.' }, 503)
-        if (action === 'reload') await S.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {})
-        else await S.page.goBack({ waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {})
+        try {
+          if (action === 'reload')
+            await withTimeout(S.page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }), 12_000, 'page reload')
+          else await withTimeout(S.page.goBack({ waitUntil: 'domcontentloaded', timeout: 30_000 }), 12_000, 'page back')
+        } catch {
+          /* non-fatal — a killed zombie relaunches on the next action */
+        }
         S.loginCache = { value: 'unknown', at: 0 }
-        return json({ ok: true, url: S.page.url() })
+        return json({ ok: true, url: S.page?.url() ?? null })
       }
       if (action === 'click') {
         if (!S.page) return json({ error: 'Browser is not running.' }, 503)
@@ -725,7 +1117,11 @@ async function handleRequest(req: Request): Promise<Response> {
         if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) {
           return json({ error: 'x/y must be normalized 0..1.' }, 400)
         }
-        await S.page.mouse.click(Math.round(x * VIEWPORT.width), Math.round(y * VIEWPORT.height))
+        await withTimeout(
+          S.page.mouse.click(Math.round(x * VIEWPORT.width), Math.round(y * VIEWPORT.height)),
+          12_000,
+          'remote click'
+        )
         S.loginCache = { value: 'unknown', at: 0 }
         return json({ ok: true })
       }
@@ -733,14 +1129,16 @@ async function handleRequest(req: Request): Promise<Response> {
         if (!S.page) return json({ error: 'Browser is not running.' }, 503)
         const text = String(body.text ?? '')
         if (!text || text.length > 500) return json({ error: 'text required (max 500 chars).' }, 400)
-        await S.page.keyboard.type(text, { delay: 25 })
+        // 25ms/char means up to ~12.5s of LEGITIMATE typing — the budget
+        // scales with the text length so a zombie still gets killed fast.
+        await withTimeout(S.page.keyboard.type(text, { delay: 25 }), 12_000 + text.length * 30, 'remote typing')
         return json({ ok: true })
       }
       if (action === 'key') {
         if (!S.page) return json({ error: 'Browser is not running.' }, 503)
         const key = String(body.key ?? '')
         if (!ALLOWED_KEYS.has(key)) return json({ error: 'Key not allowed.' }, 400)
-        await S.page.keyboard.press(key)
+        await withTimeout(S.page.keyboard.press(key), 12_000, 'remote key press')
         S.loginCache = { value: 'unknown', at: 0 }
         return json({ ok: true })
       }
@@ -827,7 +1225,16 @@ async function handleRequest(req: Request): Promise<Response> {
       ok: true,
       service: 'autotube-flow-bridge',
       port: PORT,
-      endpoints: ['GET /api/status', 'GET /api/frame', 'POST /api/control', 'POST /api/generate', 'GET /api/generate/:id', 'GET /api/image/:id']
+      endpoints: [
+        'GET /api/status',
+        'GET /api/cookies',
+        'POST /api/cookies',
+        'GET /api/frame',
+        'POST /api/control',
+        'POST /api/generate',
+        'GET /api/generate/:id',
+        'GET /api/image/:id'
+      ]
     })
   }
 
@@ -840,6 +1247,9 @@ S.router = handleRequest
 if (!S.served) {
   Bun.serve({
     port: PORT,
+    // 255s idle timeout: legitimate slow requests (Chrome relaunch, cookie
+    // dance) outlive Bun's 10s default and would be cut mid-flight otherwise.
+    idleTimeout: 255,
     fetch: (req) => (S.router ? S.router(req) : Promise.resolve(json({ error: 'starting…' }, 503)))
   })
   S.served = true

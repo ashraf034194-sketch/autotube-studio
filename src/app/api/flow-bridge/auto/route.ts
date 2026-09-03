@@ -1,11 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { getBridgeStatus } from '@/lib/flow-bridge'
 import {
   cleanupExpiredAutoRuns,
   getFlowAutoRun,
   serializeRun,
   startFlowAuto,
-  stopFlowAuto
+  stopFlowAuto,
+  tryFlowFallback
 } from '@/lib/autopilot/flow-auto'
+import {
+  getSearchAutoRun,
+  serializeSearchRun,
+  stopSearchAuto
+} from '@/lib/autopilot/search-auto'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -20,6 +27,12 @@ export const dynamic = 'force-dynamic'
  * The engine drives the REAL Google Flow page via the bridge, saves each
  * finished image into its slot, and — when every slot is filled — calls
  * flow-finish internally so video assembly resumes with zero clicks.
+ *
+ * HANDS-OFF GUARANTEE (Task 32): when the bridge is offline / not logged
+ * in, starting instead falls back to the Google-photos search engine
+ * (tryFlowFallback converts the paused image job in place), so the video
+ * still finishes and the upload still fires at the exact scheduled time.
+ * The GET then reports the fallback run with { fallback: true }.
  */
 export async function GET(req: NextRequest) {
   cleanupExpiredAutoRuns()
@@ -27,8 +40,22 @@ export async function GET(req: NextRequest) {
   if (!autopilotId) {
     return NextResponse.json({ error: 'Missing autopilotId query parameter.' }, { status: 400 })
   }
-  const run = getFlowAutoRun(autopilotId)
-  return NextResponse.json(run ? serializeRun(run) : { autopilotId, status: 'none' })
+
+  const flowRun = getFlowAutoRun(autopilotId)
+  if (flowRun) return NextResponse.json(serializeRun(flowRun))
+
+  // A fallback run (photo engine) answers with the same status union plus
+  // a fallback flag so the Flow pause UI can badge it honestly.
+  const searchRun = getSearchAutoRun(autopilotId)
+  if (searchRun) {
+    return NextResponse.json({
+      ...serializeSearchRun(searchRun),
+      autopilotId,
+      fallback: true
+    })
+  }
+
+  return NextResponse.json({ autopilotId, status: 'none' })
 }
 
 export async function POST(req: NextRequest) {
@@ -43,10 +70,16 @@ export async function POST(req: NextRequest) {
   if (!body.autopilotId) {
     return NextResponse.json({ error: 'Missing autopilotId.' }, { status: 400 })
   }
+  const autopilotId = body.autopilotId
 
   if (body.action === 'stop') {
-    const res = stopFlowAuto(body.autopilotId)
-    return NextResponse.json(res, { status: res.ok ? 200 : 409 })
+    // A Flow auto-run AND a fallback search-run share this endpoint — stop
+    // whichever one is live.
+    const flowStop = stopFlowAuto(autopilotId)
+    if (flowStop.ok) return NextResponse.json(flowStop)
+    const searchStop = stopSearchAuto(autopilotId)
+    if (searchStop.ok) return NextResponse.json(searchStop)
+    return NextResponse.json({ ok: false, error: flowStop.error }, { status: 409 })
   }
   if (body.action && body.action !== 'start') {
     return NextResponse.json(
@@ -55,7 +88,26 @@ export async function POST(req: NextRequest) {
     )
   }
 
-  const res = await startFlowAuto(body.autopilotId)
-  if (!res.ok) return NextResponse.json(res, { status: 409 })
-  return NextResponse.json(res)
+  // ── action: start (default) ──
+  const bs = await getBridgeStatus()
+  // Simulation mode is a deliberate, clearly-labelled TEST path — the bridge
+  // generates placeholder frames without any Google session, so it counts as
+  // "ready" here. Real mode requires a logged-in session.
+  const bridgeReady = bs.ok && !bs.offline && (bs.mode === 'simulation' || bs.loginState === 'ready')
+
+  if (bridgeReady) {
+    const res = await startFlowAuto(autopilotId)
+    if (res.ok) return NextResponse.json(res)
+    // The engine refused (bad state, prompts missing, …) — try the photo
+    // fallback before giving up.
+    const fb = await tryFlowFallback(autopilotId, res.error ?? 'The Flow engine failed to start')
+    if (fb.ok) return NextResponse.json({ ...fb, fallback: true })
+    return NextResponse.json(fb, { status: 409 })
+  }
+
+  // Bridge offline or not logged in → hands-off photo fallback.
+  const reason = !bs.ok || bs.offline ? 'Flow Bridge is offline' : 'Google login required'
+  const fb = await tryFlowFallback(autopilotId, reason)
+  if (fb.ok) return NextResponse.json({ ok: true, fallback: true })
+  return NextResponse.json({ ok: false, error: fb.error }, { status: 409 })
 }
