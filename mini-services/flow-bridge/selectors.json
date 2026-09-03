@@ -32,5 +32,60 @@
   "jobStallMs": 150000,
   "_comment_v2_pool": "maxPoolContexts = how many NON-default Google accounts run in parallel (each = its own Chromium, ~500MB RAM each). 0 disables the pool (default account only). Horizontal scale: raise with RAM. poolIdleCloseMs closes idle contexts.",
   "maxPoolContexts": 2,
-  "poolIdleCloseMs": 600000
+  "poolIdleCloseMs": 600000,
+
+  "_comment_agent": "AGENT-BATCH ENGINE (Task 39) — the user's own manual workflow, automated: paste a WHOLE BLOCK of prompts (one per line) into the Flow Agent input, set the agent settings once (Confirm=Never, 16:9, Nano Banana 2 Lite), press the white Agent button ONCE, scroll-wait until every image renders, capture, press Back, next batch. All of these are DEFAULTS — the app's Settings card (POST /api/agent-config) persists user edits to agent-config.json which OVERRIDES these values. Serve the mock page at /mock for offline engine tests.",
+  "agentEnabled": true,
+  "agentBatchSize": 20,
+  "agentModel": "Nano Banana 2 Lite",
+  "agentAspectRatio": "16:9",
+  "agentConfirmMode": "Never",
+  "agentDownloadRoot": "downloads",
+  "agentMaxWaitPerBatchMs": 600000,
+  "agentRetryBroken": true,
+  "agentRetryMax": 2,
+  "agentSettingsOncePerSession": true,
+
+  "_comment_agent_selectors": "New-Flow Agent UI selectors — edit HERE (no code change) when Google renames things. The engine ALSO falls back to text matching, so usually nothing needs editing.",
+  "agentBoxSelectors": [
+    "textarea[placeholder*='What do you want to create' i]",
+    "textarea[placeholder*='create' i]",
+    "div[contenteditable='true'][role='textbox']",
+    "textarea",
+    "[contenteditable='true']"
+  ],
+  "agentSubmitSelectors": [
+    "button[aria-label*='Agent' i]",
+    "button[type='submit']",
+    "button[aria-label*='Generate' i]",
+    "button[aria-label*='Create' i]"
+  ],
+  "agentSubmitTexts": ["agent", "generate", "create", "submit"],
+  "agentGearSelectors": [
+    "button[aria-label*='settings' i]",
+    "button[aria-label*='Settings' i]",
+    "button[title*='settings' i]",
+    "button[data-testid*='settings' i]"
+  ],
+  "agentGearTexts": ["settings", "agent settings", "gear"],
+  "agentSettingsDialogSelectors": [
+    "[role='dialog']",
+    "[data-testid*='settings' i]",
+    "form"
+  ],
+  "agentSaveSelectors": [
+    "button[aria-label*='Save' i]",
+    "button[type='submit']"
+  ],
+  "agentSaveTexts": ["save", "done", "apply"],
+  "backButtonSelectors": [
+    "button[aria-label*='Back' i]",
+    "a[aria-label*='Back' i]",
+    "button[aria-label*='Go back' i]"
+  ],
+  "backButtonTexts": ["back"],
+  "agentTileSelectors": ["[data-tile-id]"],
+  "agentTileImageSelectors": ["img[alt='Generated image']", "img"],
+  "agentScrollStepPx": 600,
+  "agentScrollSettleMs": 350
 }

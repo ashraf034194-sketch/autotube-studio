@@ -181,6 +181,11 @@ interface BridgeState {
   pool?: Map<string, PoolCtx>
   /** whole-payload cache for /api/status (10k pollers → 1 build / 2.5s) */
   statusCache?: { at: number; payload: Record<string, unknown> } | null
+  /** AGENT-BATCH (Task 39): live per-batch progress, keyed by jobId —
+   *  reported through GET /api/v2/job/:id as `batches` */
+  agentProgress?: Map<string, AgentBatchProgress>
+  /** AGENT-BATCH (Task 39): agent settings applied this browser session? */
+  agentSettingsDone?: boolean
 }
 
 /** One per-user Chromium context in the multi-tenant pool (Task 35). */
@@ -223,6 +228,8 @@ if (S.lastUserNav === undefined) S.lastUserNav = 0
 if (S.activeJobUsers === undefined) S.activeJobUsers = new Set<string>()
 if (S.pool === undefined) S.pool = new Map<string, PoolCtx>()
 if (S.statusCache === undefined) S.statusCache = null
+if (S.agentProgress === undefined) S.agentProgress = new Map<string, AgentBatchProgress>()
+if (S.agentSettingsDone === undefined) S.agentSettingsDone = false
 
 // Mode persistence (Task 35): a cold restart must not forget the operator's
 // simulation switch — otherwise a recovered sim job would launch real
@@ -248,6 +255,136 @@ try {
   }
 } catch {
   /* corrupt file — /api/cookies reports it; boot must never crash */
+}
+
+// ─── AGENT-BATCH ENGINE CONFIG (Task 39) ──────────────────────────────────────
+// The user's own manual Flow workflow, automated: a WHOLE BLOCK of prompts
+// (one per line) pasted into the Agent input, agent settings applied once,
+// the white Agent button pressed ONCE, scroll-wait until every image of the
+// batch renders, per-image retry for broken tiles, Back, next batch.
+//
+// DEFAULTS live in selectors.json (editable without touching code); USER
+// EDITS made from the app's Settings card are persisted to agent-config.json
+// and override them. Nothing is hardcoded.
+interface AgentConfig {
+  enabled: boolean
+  projectUrl: string
+  batchSize: number
+  model: string
+  aspectRatio: string
+  confirmMode: string
+  downloadRoot: string
+  maxWaitPerBatchMs: number
+  retryBroken: boolean
+  retryMax: number
+}
+
+const AGENT_CONFIG_PATH = path.join(ROOT, 'agent-config.json')
+let agentCfgCache: AgentConfig | null = null
+let agentCfgCacheAt = 0
+
+function agentConfigDefaults(): AgentConfig {
+  return {
+    enabled: selNum('agentEnabled', 1) === 1,
+    projectUrl: selStr('flowProjectUrl', ''),
+    batchSize: Math.min(100, Math.max(1, Math.round(selNum('agentBatchSize', 20)))),
+    model: selStr('agentModel', 'Nano Banana 2 Lite'),
+    aspectRatio: selStr('agentAspectRatio', '16:9'),
+    confirmMode: selStr('agentConfirmMode', 'Never'),
+    downloadRoot: selStr('agentDownloadRoot', 'downloads').replace(/[^A-Za-z0-9._-]/g, '') || 'downloads',
+    maxWaitPerBatchMs: Math.min(3_600_000, Math.max(60_000, selNum('agentMaxWaitPerBatchMs', 600_000))),
+    retryBroken: selNum('agentRetryBroken', 1) === 1,
+    retryMax: Math.min(5, Math.max(0, Math.round(selNum('agentRetryMax', 2))))
+  }
+}
+
+/** Current agent config: defaults from selectors.json + persisted user edits
+ *  from agent-config.json (3s cache — the engine polls cheaply). */
+function getAgentConfig(): AgentConfig {
+  if (agentCfgCache && Date.now() - agentCfgCacheAt < 3_000) return agentCfgCache
+  const dflt = agentConfigDefaults()
+  let merged = dflt
+  try {
+    const saved = JSON.parse(fs.readFileSync(AGENT_CONFIG_PATH, 'utf-8')) as Record<string, unknown>
+    merged = {
+      enabled: typeof saved.enabled === 'boolean' ? saved.enabled : dflt.enabled,
+      projectUrl: typeof saved.projectUrl === 'string' && saved.projectUrl ? saved.projectUrl : dflt.projectUrl,
+      batchSize:
+        typeof saved.batchSize === 'number' && Number.isFinite(saved.batchSize)
+          ? Math.min(100, Math.max(1, Math.round(saved.batchSize)))
+          : dflt.batchSize,
+      model: typeof saved.model === 'string' && saved.model ? saved.model : dflt.model,
+      aspectRatio: typeof saved.aspectRatio === 'string' && saved.aspectRatio ? saved.aspectRatio : dflt.aspectRatio,
+      confirmMode: typeof saved.confirmMode === 'string' && saved.confirmMode ? saved.confirmMode : dflt.confirmMode,
+      downloadRoot:
+        typeof saved.downloadRoot === 'string' && saved.downloadRoot
+          ? saved.downloadRoot.replace(/[^A-Za-z0-9._-]/g, '') || 'downloads'
+          : dflt.downloadRoot,
+      maxWaitPerBatchMs:
+        typeof saved.maxWaitPerBatchMs === 'number' && Number.isFinite(saved.maxWaitPerBatchMs)
+          ? Math.min(3_600_000, Math.max(60_000, saved.maxWaitPerBatchMs))
+          : dflt.maxWaitPerBatchMs,
+      retryBroken: typeof saved.retryBroken === 'boolean' ? saved.retryBroken : dflt.retryBroken,
+      retryMax:
+        typeof saved.retryMax === 'number' && Number.isFinite(saved.retryMax)
+          ? Math.min(5, Math.max(0, Math.round(saved.retryMax)))
+          : dflt.retryMax
+    }
+  } catch {
+    /* missing/corrupt overrides — defaults stand */
+  }
+  agentCfgCache = merged
+  agentCfgCacheAt = Date.now()
+  return merged
+}
+
+/** Merge + validate + persist a partial config edit from the app's Settings
+ *  card. Returns the saved config (cached even if the disk write fails). */
+function saveAgentConfig(patch: Record<string, unknown>): { config: AgentConfig; error?: string } {
+  const cur = getAgentConfig()
+  const next: AgentConfig = { ...cur }
+  if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled
+  if (typeof patch.projectUrl === 'string') {
+    const u = patch.projectUrl.trim()
+    if (u && !/^https?:\/\//i.test(u)) return { config: cur, error: 'projectUrl must be a http(s) URL.' }
+    next.projectUrl = u || cur.projectUrl
+  }
+  if (typeof patch.batchSize === 'number' && Number.isFinite(patch.batchSize)) {
+    next.batchSize = Math.min(100, Math.max(1, Math.round(patch.batchSize)))
+  }
+  if (typeof patch.model === 'string' && patch.model.trim()) next.model = patch.model.trim().slice(0, 120)
+  if (typeof patch.aspectRatio === 'string' && patch.aspectRatio.trim()) next.aspectRatio = patch.aspectRatio.trim().slice(0, 20)
+  if (typeof patch.confirmMode === 'string' && patch.confirmMode.trim()) next.confirmMode = patch.confirmMode.trim().slice(0, 40)
+  if (typeof patch.downloadRoot === 'string' && patch.downloadRoot.trim()) {
+    next.downloadRoot = patch.downloadRoot.trim().replace(/[^A-Za-z0-9._-]/g, '') || 'downloads'
+  }
+  if (typeof patch.maxWaitPerBatchMs === 'number' && Number.isFinite(patch.maxWaitPerBatchMs)) {
+    next.maxWaitPerBatchMs = Math.min(3_600_000, Math.max(60_000, patch.maxWaitPerBatchMs))
+  }
+  if (typeof patch.retryBroken === 'boolean') next.retryBroken = patch.retryBroken
+  if (typeof patch.retryMax === 'number' && Number.isFinite(patch.retryMax)) {
+    next.retryMax = Math.min(5, Math.max(0, Math.round(patch.retryMax)))
+  }
+  try {
+    fs.writeFileSync(AGENT_CONFIG_PATH, JSON.stringify(next, null, 2) + '\n', 'utf-8')
+  } catch (err) {
+    console.warn('[flow-bridge] agent-config persist failed:', err instanceof Error ? err.message : String(err))
+  }
+  agentCfgCache = next
+  agentCfgCacheAt = Date.now()
+  return { config: next }
+}
+
+/** Live per-batch progress, reported through GET /api/v2/job/:id so the app
+ *  can show "Batch 2 of 6: generating images 21-40 via Google Flow…". */
+interface AgentBatchProgress {
+  index: number
+  count: number
+  size: number
+  fromImage: number
+  toImage: number
+  label: string
+  at: number
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -1555,6 +1692,17 @@ async function runBatch(): Promise<void> {
   try {
     await ensureBrowser()
     if (!S.page) throw new Error(S.lastError || 'Browser is not running.')
+
+    // ── AGENT-BATCH ENGINE (Task 39) — the user's own manual workflow,
+    // automated: block-paste N prompts into the Flow Agent input, press the
+    // white Agent button ONCE, scroll-wait for every image, capture (fetch
+    // + screenshot fallback), retry broken tiles, Back, next batch. Enabled
+    // via agent-config (app Settings card / selectors.json defaults); when
+    // disabled the battle-tested rapid-fire engine below runs unchanged.
+    const agentCfg = getAgentConfig()
+    if (agentCfg.enabled && agentCfg.projectUrl) {
+      await runAgentBatches(job, agentCfg, S.page, agentCfg.projectUrl)
+    } else {
     const ls = await loginState()
     if (ls === 'needs-login') {
       throw new Error(
@@ -1717,6 +1865,7 @@ async function runBatch(): Promise<void> {
       }
       await sleep(selNum('batchPollMs', 700))
     }
+    } // end of the rapid-fire (non-agent) branch
     job.phase = 'done'
     if (jobId) q.finishJob(jobId, 'done')
     const done = job.ids.filter((id) => S.tasks.get(id)?.status === 'done').length
@@ -1739,6 +1888,573 @@ async function runBatch(): Promise<void> {
   } finally {
     S.batch = null // the next batch may start immediately
   }
+}
+
+// ─── AGENT-BATCH ENGINE (Task 39) ─────────────────────────────────────────────
+//
+// The user's own manual Flow workflow, automated end-to-end (STEP 1/2/3 of the
+// Google Flow agent spec):
+//
+//   STEP 1  — chunk the run's prompts into batches of `batchSize` (default 20).
+//   STEP 2  — per batch:
+//               open flow.google.com/project/{id} fresh
+//               open the agent settings gear → Confirm=Never · 16:9 ·
+//                 "Nano Banana 2 Lite" → Save   (all values configurable)
+//               paste the WHOLE BLOCK into the Agent input (one prompt/line)
+//               press the white Agent button ONCE
+//               scroll-wait until every image of the batch renders (no broken
+//                 tiles — lazy-load defeated by progressive scrolling)
+//               capture each image (in-page fetch first; ELEMENT-SCREENSHOT
+//                 fallback — the user's Chrome-extension technique — for
+//                 CORS/protected URLs)
+//               per-image retry: re-submit the single prompt of a broken tile
+//               write {downloadRoot}/flow-batch-{n}/001.png… with sequence
+//                 mapping back to the run's image slots
+//               press Back → next batch
+//   STEP 3  — all progress is per-item in the SQLite queue + a live `batches`
+//             label ("Batch 2 of 6: generating images 21-40 via Google Flow…")
+//             reported through GET /api/v2/job/:id.
+//
+// The engine is page-parameterized so POOL users (their own Google account
+// Chromium) run the identical flow. All selectors live in selectors.json —
+// nothing is hardcoded; the offline mock (GET /mock) exercises every branch.
+
+interface AgentTileSnapshot {
+  tileId: string
+  status: 'ok' | 'broken' | 'pending'
+  src: string
+  domIndex: number
+}
+
+/** Snapshot every image tile on the page with its render status. */
+async function agentSnapshotTiles(page: Page): Promise<AgentTileSnapshot[]> {
+  try {
+    const raw = (await page.evaluate(() => {
+      const tiles = Array.from(document.querySelectorAll('[data-tile-id]'))
+      return tiles.map((tile, domIndex) => {
+        const tileId = tile.getAttribute('data-tile-id') || ''
+        const img = (tile as HTMLElement).querySelector('img')
+        const brokenAttr = tile.hasAttribute('data-broken')
+        if (!img) {
+          return {
+            tileId,
+            domIndex,
+            status: brokenAttr ? 'broken' : 'pending',
+            src: ''
+          }
+        }
+        const im = img as HTMLImageElement
+        const src = im.currentSrc || im.getAttribute('src') || ''
+        if (im.complete && im.naturalWidth > 100) return { tileId, domIndex, status: 'ok', src }
+        if (im.complete && (im.naturalWidth === 0 || src === '')) {
+          return { tileId, domIndex, status: 'broken', src }
+        }
+        return { tileId, domIndex, status: 'pending', src }
+      })
+    })) as Array<{ tileId: string; domIndex: number; status: string; src: string }>
+    return raw.map((r) => ({
+      tileId: String(r.tileId),
+      domIndex: Number(r.domIndex) || 0,
+      status: r.status === 'ok' || r.status === 'broken' ? (r.status as 'ok' | 'broken') : 'pending',
+      src: String(r.src || '')
+    }))
+  } catch {
+    return [] // transient evaluate failure — the next poll retries
+  }
+}
+
+/** Click the first element whose visible text / aria-label / title matches. */
+async function agentClickByText(page: Page, texts: string[], selector = 'button, a, [role="button"]'): Promise<boolean> {
+  const lower = texts.map((t) => t.toLowerCase())
+  try {
+    const found = (await page.evaluate(
+      ({ sel, lowerTexts }) => {
+        const nodes = Array.from(document.querySelectorAll(sel))
+        for (const node of nodes) {
+          const el = node as HTMLElement
+          if (!(el.offsetParent || el.getClientRects().length)) continue // invisible
+          const label = `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.toLowerCase()
+          if (lowerTexts.some((t) => label.includes(t))) {
+            el.click()
+            return true
+          }
+        }
+        return false
+      },
+      { sel: selector, lowerTexts: lower }
+    )) as boolean
+    return found === true
+  } catch {
+    return false
+  }
+}
+
+/** Open the agent settings gear and apply Confirm / aspect / model. */
+async function agentApplySettings(page: Page, cfg: AgentConfig): Promise<void> {
+  let gear: ElementHandle | null = null
+  try {
+    gear = await firstVisible(page, selList('agentGearSelectors'), 4000)
+  } catch {
+    gear = null
+  }
+  if (!gear) {
+    const clicked = await agentClickByText(page, selList('agentGearTexts'))
+    if (!clicked) {
+      console.warn('[flow-bridge] agent: settings gear not found — continuing with Flow defaults (non-fatal)')
+      return
+    }
+  } else {
+    try {
+      await gear.click({ timeout: 3000 })
+    } catch {
+      /* dialog may open anyway */
+    }
+  }
+  await sleep(600)
+
+  // The settings dialog (sheet/popover in real Flow, a panel in the mock).
+  let dialog: ElementHandle | null = null
+  try {
+    dialog = await firstVisible(page, selList('agentSettingsDialogSelectors'), 4000)
+  } catch {
+    dialog = null
+  }
+  if (!dialog) {
+    console.warn('[flow-bridge] agent: settings dialog did not open — continuing with Flow defaults (non-fatal)')
+    return
+  }
+
+  const knobs: Array<{ keywords: string[]; value: string; what: string }> = [
+    { keywords: ['confirm'], value: cfg.confirmMode, what: `Confirm=${cfg.confirmMode}` },
+    { keywords: ['aspect', 'ratio'], value: cfg.aspectRatio, what: `Aspect=${cfg.aspectRatio}` },
+    { keywords: ['model'], value: cfg.model, what: `Model=${cfg.model}` }
+  ]
+  const applied: string[] = []
+  for (const knob of knobs) {
+    try {
+      // Native <select> whose enclosing label mentions the knob.
+      const set = (await page.evaluate(
+        ({ keywords, value }) => {
+          const selects = Array.from(document.querySelectorAll('select'))
+          for (const sel of selects) {
+            const labelEl = sel.closest('label') || (sel.id ? document.querySelector(`label[for="${sel.id}"]`) : null)
+            const scope = (labelEl?.textContent || sel.getAttribute('aria-label') || sel.name || '').toLowerCase()
+            if (!keywords.some((k) => scope.includes(k))) continue
+            const opt = Array.from(sel.options).find(
+              (o) => o.value === value || (o.textContent || '').trim().toLowerCase() === value.toLowerCase()
+            )
+            if (!opt) continue
+            sel.value = opt.value
+            sel.dispatchEvent(new Event('input', { bubbles: true }))
+            sel.dispatchEvent(new Event('change', { bubbles: true }))
+            return true
+          }
+          return false
+        },
+        { keywords: knob.keywords, value: knob.value }
+      )) as boolean
+      if (set) {
+        applied.push(knob.what)
+        continue
+      }
+      // Custom combobox path: click the control then the matching option.
+      const combo = await dialog.$("[role='combobox'], [role='listbox'], button[aria-haspopup='listbox']")
+      if (combo) {
+        await combo.click({ timeout: 2000 }).catch(() => {})
+        await sleep(400)
+        const chosen = await agentClickByText(page, [knob.value], "[role='option'], [role='menuitem'], li")
+        if (chosen) applied.push(knob.what)
+      }
+    } catch {
+      /* one knob missing must never kill the batch */
+    }
+  }
+
+  // Save (button or text) — closing without saving keeps defaults (non-fatal).
+  let saved = false
+  try {
+    const saveBtn = await firstVisible(page, selList('agentSaveSelectors'), 2000)
+    if (saveBtn) {
+      await saveBtn.click({ timeout: 2000 })
+      saved = true
+    }
+  } catch {
+    saved = false
+  }
+  if (!saved) saved = await agentClickByText(page, selList('agentSaveTexts'))
+  await sleep(500)
+  console.log(`[flow-bridge] agent settings: ${applied.length ? applied.join(' · ') : 'no knobs matched'}${saved ? ' (saved)' : ' (save not found — non-fatal)'}`)
+}
+
+/** Paste a whole block of prompts (one per line) and press the Agent button. */
+async function agentSubmitBlock(page: Page, prompts: string[]): Promise<boolean> {
+  // The composer sits at the bottom of the chat — scroll it into reach first.
+  try {
+    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
+  } catch {
+    /* non-fatal */
+  }
+  await sleep(300)
+  let box: ElementHandle | null = null
+  try {
+    box = await firstVisible(page, selList('agentBoxSelectors'), 6000)
+  } catch {
+    box = null
+  }
+  if (!box) return false
+  try {
+    await box.click({ timeout: 4000 })
+  } catch {
+    /* re-rendered box — keyboard path still works */
+  }
+  try {
+    await page.keyboard.press('Control+A')
+    await page.keyboard.press('Delete')
+    // insertText handles multi-line blocks natively (fill() can mangle \n in
+    // contenteditable boxes).
+    await page.keyboard.insertText(prompts.join('\n'))
+  } catch {
+    return false
+  }
+  await sleep(selNum('agentScrollSettleMs', 350))
+
+  // Press the WHITE Agent submit button. One robust pass: skip controls that
+  // smell like settings/back/close (the real gear is often labelled "Agent
+  // settings" — it must never eat the submit click), then match by text/aria.
+  let clicked = false
+  try {
+    clicked = (await page.evaluate(
+      (texts: string[]) => {
+        const skip = /settings|gear|back|cancel|close|help|menu/i
+        const nodes = Array.from(document.querySelectorAll('button, [role="button"]'))
+        for (const node of nodes) {
+          const el = node as HTMLElement
+          if (!(el.offsetParent || el.getClientRects().length)) continue // invisible
+          const label = `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`
+          if (skip.test(label)) continue
+          if (texts.some((t) => label.toLowerCase().includes(t))) {
+            el.click()
+            return true
+          }
+        }
+        return false
+      },
+      selList('agentSubmitTexts').map((t) => t.toLowerCase())
+    )) as boolean
+  } catch {
+    clicked = false
+  }
+  if (!clicked) {
+    try {
+      await page.keyboard.press('Enter')
+      clicked = true
+    } catch {
+      return false
+    }
+  }
+  await sleep(600)
+  return true
+}
+
+/** Progressive scroll pass — defeats lazy-loading (new tiles materialize only
+ *  near the viewport). Walks the page and the biggest scrollable container. */
+async function agentScrollPass(page: Page): Promise<void> {
+  const step = Math.max(200, selNum('agentScrollStepPx', 600))
+  const settle = Math.max(100, selNum('agentScrollSettleMs', 350))
+  try {
+    await page.evaluate(
+      async ({ stepPx, settleMs }) => {
+        const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+        const scroller =
+          Array.from(document.querySelectorAll('*'))
+            .filter((el) => {
+              const h = el as HTMLElement
+              if (h.scrollHeight - h.clientHeight <= 100) return false
+              if (h === document.body || h === document.documentElement) return false
+              const st = getComputedStyle(h)
+              return /(auto|scroll|overlay)/.test(st.overflowY)
+            })
+            .sort((a, b) => b.scrollHeight - b.clientHeight - (a.scrollHeight - a.clientHeight))[0] ||
+          (document.scrollingElement as HTMLElement | null)
+        const root = scroller ?? (document.scrollingElement as HTMLElement)
+        const max = Math.max(0, root.scrollHeight - root.clientHeight)
+        for (let y = 0; y <= max; y += stepPx) {
+          root.scrollTop = Math.min(y, max)
+          await wait(settleMs)
+        }
+        root.scrollTop = max
+        await wait(200)
+      },
+      { stepPx: step, settleMs: settle }
+    )
+  } catch {
+    /* transient — the next pass retries */
+  }
+}
+
+/** Wait until `want` new tiles land (ok+broken) and none are still pending.
+ *  Returns the fresh tiles in DOM order (== generation order == prompt order).
+ *  Touches the queue every 30s so the Task-35 stall watchdog (jobStallMs)
+ *  never kills a legitimately slow batch (real Flow: ~20-40s per image). */
+async function agentWaitForTiles(
+  page: Page,
+  known: Set<string>,
+  want: number,
+  deadline: number,
+  jobId: string | null = null
+): Promise<{ ok: AgentTileSnapshot[]; broken: AgentTileSnapshot[]; all: AgentTileSnapshot[] }> {
+  const pollMs = Math.max(300, selNum('batchPollMs', 700))
+  let lastTouch = 0
+  for (;;) {
+    const tiles = await agentSnapshotTiles(page)
+    const fresh = tiles.filter((t) => !known.has(t.tileId)).sort((a, b) => a.domIndex - b.domIndex)
+    const ok = fresh.filter((t) => t.status === 'ok')
+    const broken = fresh.filter((t) => t.status === 'broken')
+    const pending = fresh.length - ok.length - broken.length
+    if (fresh.length >= want && pending === 0) return { ok, broken, all: fresh }
+    if (Date.now() > deadline) return { ok, broken, all: fresh } // capture what landed; retry the rest
+
+    // scroll to materialize lazy tiles (new generations appear at the bottom)
+    if (pending > 0 || fresh.length < want) await agentScrollPass(page)
+    const now = Date.now()
+    if (jobId && now - lastTouch > 30_000) {
+      lastTouch = now
+      q.touchJobProgress(jobId) // the batch is ALIVE — feed the watchdog
+    }
+    await sleep(pollMs)
+  }
+}
+
+/** Capture one tile: in-page byte fetch FIRST; element-screenshot fallback
+ *  (the Chrome extension's visible-tab technique — works when Flow serves the
+ *  image from a CORS/protected URL the page itself may render but not fetch). */
+async function agentCaptureTile(
+  page: Page,
+  tile: AgentTileSnapshot
+): Promise<{ b64: string; ext: string; viaScreenshot: boolean } | null> {
+  if (tile.src && !tile.src.startsWith('data:')) {
+    const b64 = await fetchImageB64(page, tile.src)
+    if (b64 && b64.length > 3000) {
+      return { b64, ext: sniffImageExt(b64), viaScreenshot: false }
+    }
+  }
+  // Screenshot fallback: locate the tile's <img> element and capture it.
+  try {
+    const handles = await page.$$('[data-tile-id]')
+    for (const h of handles) {
+      const id = await h.getAttribute('data-tile-id')
+      if (id !== tile.tileId) continue
+      const img = await h.$('img')
+      if (!img) break
+      await img.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {})
+      await sleep(200)
+      const buf = (await img.screenshot({ timeout: 5000 })) as Buffer
+      if (buf && buf.length >= 2000) {
+        return { b64: buf.toString('base64'), ext: 'png', viaScreenshot: true }
+      }
+      break
+    }
+  } catch {
+    /* fall through to null */
+  }
+  return null
+}
+
+/** Press Back after a batch (the spec's STEP 2h). */
+async function agentGoBack(page: Page): Promise<boolean> {
+  try {
+    const back = await firstVisible(page, selList('backButtonSelectors'), 2500)
+    if (back) {
+      await back.click({ timeout: 2500 })
+      return true
+    }
+  } catch {
+    /* text path below */
+  }
+  return agentClickByText(page, selList('backButtonTexts'))
+}
+
+function setAgentProgress(jobId: string | null, p: AgentBatchProgress): void {
+  if (!jobId) return
+  S.agentProgress?.set(jobId, p)
+  q.touchJobProgress(jobId) // feed the stall watchdog
+}
+
+/** THE AGENT-BATCH ENGINE — owns the page until every batch lands. */
+async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, projectUrl: string): Promise<void> {
+  const jobId = job.jobId
+  const isMock = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(projectUrl)
+
+  // Honest login gate (mock URLs are offline engine tests — skip).
+  if (!isMock) {
+    const ls = await loginState()
+    if (ls === 'needs-login') {
+      throw new Error(
+        'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); this run can also finish with real photos.'
+      )
+    }
+  }
+
+  // Items still to generate, in submission order.
+  const pending = () => job.ids.map((id) => S.tasks.get(id)).filter((t) => t && t.status === 'queued') as Task[]
+  const items0 = pending()
+  if (items0.length === 0) return
+
+  const size = Math.max(1, Math.min(100, cfg.batchSize))
+  const batches = Math.ceil(items0.length / size)
+  console.log(
+    `[flow-bridge] AGENT ENGINE — ${items0.length} prompts in ${batches} batch(es) of ${size} (model "${cfg.model}", ${cfg.aspectRatio}, confirm=${cfg.confirmMode})${isMock ? ' [MOCK]' : ''}`
+  )
+  if (jobId) q.setJobPhase(jobId, 'submitting')
+  job.phase = 'submitting'
+
+  let settingsApplied = false
+  let doneTotal = 0
+
+  for (let b = 0; b < batches; b++) {
+    if (job.stopped) break
+    const batchItems = pending().slice(0, size)
+    if (batchItems.length === 0) break
+    const fromImage = doneTotal + 1
+    const toImage = doneTotal + batchItems.length
+
+    setAgentProgress(jobId, {
+      index: b + 1,
+      count: batches,
+      size: batchItems.length,
+      fromImage,
+      toImage,
+      label: `Batch ${b + 1} of ${batches}: generating images ${fromImage}-${toImage} via Google Flow`,
+      at: Date.now()
+    })
+    console.log(`[flow-bridge] agent batch ${b + 1}/${batches} — images ${fromImage}-${toImage} (${batchItems.length} prompts)`)
+
+    // (Re)open the project workspace fresh for every batch — clean tile state.
+    await withTimeout(
+      page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+      35_000,
+      `opening the Flow project (batch ${b + 1})`
+    )
+    await sleep(1200)
+
+    // STEP 2: settings once per run (per spec: before the first generation).
+    if (!settingsApplied) {
+      await agentApplySettings(page, cfg)
+      settingsApplied = true
+    }
+
+    // Snapshot the tiles that existed BEFORE this batch's submission.
+    const known = new Set((await agentSnapshotTiles(page)).map((t) => t.tileId))
+
+    // Submit the whole block; every item becomes 'running'.
+    const prompts = batchItems.map((t) => t.prompt)
+    const submitted = await agentSubmitBlock(page, prompts)
+    if (!submitted) {
+      const msg =
+        "Flow's Agent input was not found — Flow's UI may have changed (or the session ended). Edit agentBoxSelectors in mini-services/flow-bridge/selectors.json."
+      for (const t of batchItems) {
+        t.status = 'error'
+        t.error = msg
+        if (jobId) q.itemError(t.id, msg)
+      }
+      throw new Error(msg)
+    }
+    for (const t of batchItems) {
+      t.status = 'running'
+      if (jobId) q.itemSubmitted(t.id)
+    }
+
+    // Wait for the whole block to render (scroll-wait; deadline per batch).
+    const deadline = Date.now() + cfg.maxWaitPerBatchMs
+    const landed = await agentWaitForTiles(page, known, batchItems.length, deadline, jobId)
+
+    // The batch folder (spec: pre-made folder per batch, sequence mapping).
+    const batchDir = path.join(ROOT, cfg.downloadRoot, `flow-batch-${b + 1}`)
+    fs.mkdirSync(batchDir, { recursive: true })
+
+    // Capture: STRICT sequence mapping — fresh tile position p (DOM order ==
+    // generation order == prompt order) belongs to item p. A broken or
+    // un-capturable tile leaves ITS OWN item for the retry path — the
+    // sequence never shifts.
+    const captured: Array<{ item: Task; b64: string; ext: string; via: boolean }> = []
+    const freshAll = landed.all.slice(0, batchItems.length)
+    for (let p = 0; p < freshAll.length; p++) {
+      const tile = freshAll[p]
+      if (tile.status !== 'ok') continue // broken/pending → the retry path owns item p
+      const cap = await agentCaptureTile(page, tile)
+      if (!cap) continue
+      captured.push({ item: batchItems[p], b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot })
+    }
+
+    // STEP 2 (per-image retry): broken/missing images re-submit their single
+    // prompt (up to retryMax attempts each); the batch continues.
+    const have = new Set(captured.map((c) => c.item.id))
+    const missing = batchItems.filter((t) => !have.has(t.id))
+    if (cfg.retryBroken && cfg.retryMax > 0 && missing.length > 0) {
+      console.log(`[flow-bridge] agent batch ${b + 1}: retrying ${missing.length} broken/missing image(s)`)
+      for (const t of missing) {
+        if (job.stopped) break
+        for (let attempt = 1; attempt <= cfg.retryMax; attempt++) {
+          const knownNow = new Set((await agentSnapshotTiles(page)).map((x) => x.tileId))
+          const single = await agentSubmitBlock(page, [t.prompt])
+          if (!single) continue
+          const retryDeadline = Math.min(deadline + 120_000, Date.now() + 180_000)
+          const again = await agentWaitForTiles(page, knownNow, 1, retryDeadline, jobId)
+          if (again.ok.length === 0) continue
+          const cap = await agentCaptureTile(page, again.ok[0])
+          if (cap) {
+            captured.push({ item: t, b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot })
+            break
+          }
+        }
+      }
+    }
+
+    // Persist every captured image: file + registry + queue write-through.
+    job.phase = 'collecting'
+    if (jobId) q.setJobPhase(jobId, 'collecting')
+    let i = 0
+    for (const c of captured) {
+      const file = path.join(batchDir, `${String(i + 1).padStart(3, '0')}-${c.item.id}.${c.ext}`)
+      try {
+        fs.writeFileSync(file, Buffer.from(c.b64, 'base64'))
+      } catch (err) {
+        c.item.status = 'error'
+        c.item.error = `Writing the image file failed: ${err instanceof Error ? err.message : String(err)}`
+        if (jobId) q.itemError(c.item.id, c.item.error)
+        continue
+      }
+      c.item.file = file
+      c.item.ext = c.ext
+      c.item.status = 'done'
+      c.item.doneAt = Date.now()
+      if (jobId) {
+        q.itemDone(c.item.id, file, c.ext)
+        q.touchJobProgress(jobId)
+      }
+      doneTotal++
+      i++
+      console.log(
+        `[flow-bridge] agent: image ${c.item.id} captured${c.via ? ' (screenshot path)' : ''} → ${path.relative(ROOT, file)} (${doneTotal}/${items0.length})`
+      )
+    }
+
+    // Honest failure for anything the retries could not recover.
+    for (const t of batchItems) {
+      if (t.status === 'running') {
+        t.status = 'error'
+        t.error = 'This image never rendered in Flow (broken/timeout after retries). The photo fallback can cover this slot.'
+        if (jobId) q.itemError(t.id, t.error)
+      }
+    }
+
+    // STEP 2h: Back → next batch.
+    await agentGoBack(page)
+    await sleep(600)
+  }
+
+  if (jobId) S.agentProgress?.delete(jobId)
+  console.log(`[flow-bridge] AGENT ENGINE done — ${doneTotal}/${items0.length} images in ${Math.round((Date.now() - job.startedAt) / 1000)}s`)
 }
 
 // ─── V2 SCHEDULER · WATCHDOG · MULTI-TENANT POOL (Task 35 — 10k users) ───────
@@ -2081,6 +2797,15 @@ async function runPoolJob(row: q.QueueJobRow): Promise<void> {
     if (/flow\.google\.com\/about/.test(url) || url.includes('accounts.google.com')) {
       throw new Error(`The Flow session for user "${row.user_id}" is signed out — re-import their Cookie-Editor export.`)
     }
+
+    // ── AGENT-BATCH ENGINE for pool users too (Task 39): identical flow on
+    // this user's own account Chromium — batches of N, settings, block
+    // submit, scroll-wait, capture, retry, Back.
+    const agentCfg = getAgentConfig()
+    if (agentCfg.enabled && agentCfg.projectUrl) {
+      job.phase = 'submitting'
+      await runAgentBatches(job, agentCfg, ctx.page, sess?.projectUrl ?? agentCfg.projectUrl)
+    } else {
     await ensureImageMode(ctx.page)
     job.seen = await snapshotImageSrcs(ctx.page)
     console.log(`[flow-bridge] pool job ${row.job_id.slice(0, 12)} START (user ${row.user_id}) — rapid-fire mode`)
@@ -2189,6 +2914,7 @@ async function runPoolJob(row: q.QueueJobRow): Promise<void> {
       }
       await sleep(selNum('batchPollMs', 700))
     }
+    } // end of the rapid-fire (non-agent) branch for pool users
     q.finishJob(row.job_id, 'done')
     const done = job.ids.filter((id) => S.tasks.get(id)?.status === 'done').length
     console.log(`[flow-bridge] pool job ${row.job_id.slice(0, 12)} DONE — ${done}/${job.ids.length} images`)
@@ -2742,11 +3468,48 @@ async function handleRequest(req: Request): Promise<Response> {
     return json({ ok: true, canceled: n })
   }
 
+  // ── AGENT-BATCH ENGINE (Task 39) — the app's Settings card reads/writes
+  // these. Nothing is hardcoded: defaults live in selectors.json, user edits
+  // persist to agent-config.json.
+  if (req.method === 'GET' && p === '/api/agent-config') {
+    return json({ ok: true, config: getAgentConfig() })
+  }
+  if (req.method === 'POST' && p === '/api/agent-config') {
+    let body: Record<string, unknown>
+    try {
+      body = (await req.json()) as Record<string, unknown>
+    } catch {
+      return json({ error: 'Invalid JSON body.' }, 400)
+    }
+    const r = saveAgentConfig(body)
+    if (r.error) return json({ ok: false, error: r.error }, 400)
+    return json({ ok: true, config: r.config })
+  }
+
+  // GET /mock + /mock-list — the OFFLINE mock of the new Flow Agent UI. Same
+  // selectors the real page uses, so the whole agent engine can be E2E-tested
+  // without a logged-in Google session (engine regression tests).
+  if (req.method === 'GET' && (p === '/mock' || p === '/mock-list')) {
+    try {
+      const html = fs.readFileSync(path.join(ROOT, 'mock-flow.html'), 'utf-8')
+      return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } })
+    } catch {
+      return json({ error: 'mock-flow.html not found.' }, 404)
+    }
+  }
+
   // GET /api/v2/job/:jobId — full live progress (one cheap SQLite read)
+  // + the agent-batch progress ("Batch 2 of 6: generating images 21-40…").
   if (req.method === 'GET' && p.startsWith('/api/v2/job/')) {
     const jobId = safeDecode(p.slice('/api/v2/job/'.length))
     const payload = q.jobStatusPayload(jobId)
     if (!payload) return json({ ok: false, error: 'Unknown job id.' }, 404)
+    const ap = S.agentProgress?.get(jobId)
+    if (ap && Date.now() - ap.at < 30_000) {
+      payload.batches = { index: ap.index, count: ap.count, size: ap.size, label: ap.label }
+    } else {
+      payload.batches = null
+    }
     return json(payload)
   }
 
@@ -2771,6 +3534,9 @@ async function handleRequest(req: Request): Promise<Response> {
       endpoints: [
         'GET /api/status',
         'GET /api/v2/status',
+        'GET /api/agent-config',
+        'POST /api/agent-config',
+        'GET /mock',
         'GET /api/cookies',
         'POST /api/cookies',
         'GET /api/frame',

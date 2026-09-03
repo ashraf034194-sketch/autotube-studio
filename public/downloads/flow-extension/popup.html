@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flow Reverse Image Downloader</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { width: 340px; margin: 0; padding: 16px; background: #111827; color: #f3f4f6; font: 13px/1.4 Arial, sans-serif; }
+    h1 { margin: 0 0 6px; font-size: 18px; }
+    p { color: #cbd5e1; margin: 6px 0 14px; }
+    label { display: block; margin: 11px 0 5px; font-weight: 700; }
+    input, textarea, button { box-sizing: border-box; width: 100%; border: 1px solid #475569; border-radius: 7px; background: #1e293b; color: #f8fafc; padding: 9px; font: inherit; }
+    textarea { height: 78px; resize: vertical; }
+    button { margin-top: 12px; border: 0; background: #2563eb; cursor: pointer; font-weight: 700; }
+    button:hover { background: #1d4ed8; }
+    button:disabled { opacity: .65; cursor: wait; }
+    #chooseFolder { background: #334155; }
+    #folderName { margin-top: 8px; color: #fbbf24; overflow-wrap: anywhere; }
+    #status { margin-top: 12px; white-space: pre-wrap; color: #bfdbfe; }
+    .hint { font-size: 11px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <h1>Flow Reverse Downloader <span class="hint">v3.1</span></h1>
+  <p>Images ko <b>neeche se upar</b> download karein.</p>
+  <label for="names">Image names / numbers</label>
+  <textarea id="names" placeholder="Misal: 1,2,3,4,5 ya image-a,image-b,image-c"></textarea>
+  <div class="hint">Jitne names likhenge, utni available images save hongi. Duplicate names bhi allowed hain. Comma, semicolon ya new line se names alag karein.</div>
+  <button id="chooseFolder">Exact folder choose karein</button>
+  <div id="folderName">Koi folder select nahi hua.</div>
+  <div class="hint">Jo folder aap picker mein select karenge, files sirf usi folder mein save hongi. Extension apna ya Chrome ka default address use nahi karegi.</div>
+  <button id="download">Scan aur exact folder mein save karein</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

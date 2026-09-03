@@ -174,6 +174,19 @@ export interface BridgeBatchStatus {
   items?: BridgeBatchItemStatus[]
   /** true when the bridge watchdog failed the batch for making zero progress */
   stalled?: boolean
+  /** Task 39 agent-batch telemetry — carried through the v2 shape adapter
+   *  in flow-auto.ts so the watcher's progress label can name the batch. */
+  batches?: BridgeBatchProgress | null
+}
+
+/** Live agent-batch progress (Task 39): which batch of how many the Flow
+ *  Agent engine is generating right now (1-based index, batch count/size,
+ *  human label). Non-null only while a batch is actively running. */
+export interface BridgeBatchProgress {
+  index: number
+  count: number
+  size: number
+  label: string
 }
 
 /** Fire a whole batch of prompts at once (parallel Flow generation). */
@@ -249,6 +262,10 @@ export interface BridgeV2JobStatus {
   error?: string | null
   lastProgressAt?: number | null
   items?: BridgeBatchItemStatus[]
+  /** Task 39 agent-batch telemetry — non-null ONLY while the agent engine
+   *  runs a batch (label like "Batch 2 of 6: generating images 21-40 via
+   *  Google Flow"); null/absent when idle, expired or on older bridges. */
+  batches?: BridgeBatchProgress | null
 }
 
 /** Enqueue a batch on the bridge's persistent v2 queue — returns in O(1). */
@@ -280,5 +297,93 @@ export async function bridgeJobStatus(jobId: string): Promise<BridgeV2JobStatus>
     return (await res.json()) as BridgeV2JobStatus
   } catch {
     return { ok: false, error: 'bridge unreachable' }
+  }
+}
+
+// ── Flow Agent config (Task 39) ─────────────────────────────────────────────
+// The bridge's agent-batch engine (paste a block of prompts into the Flow
+// Agent input, press Agent once, scroll-wait, capture, Back, next batch) is
+// configured on the bridge itself. These helpers read/patch that config so
+// the app's /api/flow-bridge/agent-config proxy can surface the same knobs
+// in the Flow studio UI. The browser never talks to :3031 directly.
+
+/** The bridge's Google Flow Agent automation config (mirrors its JSON). */
+export interface AgentConfigBridge {
+  enabled: boolean
+  projectUrl: string
+  batchSize: number
+  model: string
+  aspectRatio: string
+  confirmMode: string
+  downloadRoot: string
+  maxWaitPerBatchMs: number
+  retryBroken: boolean
+  retryMax: number
+}
+
+/** Honest result envelope for the agent-config calls (never throws). */
+export interface AgentConfigBridgeResult {
+  ok: boolean
+  config?: AgentConfigBridge
+  error?: string
+  /** HTTP status the bridge ANSWERED with (e.g. 400 on a rejected patch).
+   *  Undefined when the bridge was unreachable — callers then answer 502. */
+  status?: number
+}
+
+/** Read the bridge's Flow Agent config (5s timeout, honest error return). */
+export async function bridgeAgentConfigGet(): Promise<AgentConfigBridgeResult> {
+  try {
+    const res = await bridgeFetch('/api/agent-config')
+    if (!res.ok) {
+      let msg = `bridge returned HTTP ${res.status}`
+      try {
+        const j = (await res.json()) as { error?: string }
+        if (j.error) msg = j.error
+      } catch {
+        /* keep default */
+      }
+      return { ok: false, error: msg, status: res.status }
+    }
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean
+      config?: AgentConfigBridge
+      error?: string
+    }
+    if (json.ok === true && json.config) {
+      return { ok: true, config: json.config, status: res.status }
+    }
+    return { ok: false, error: json.error ?? 'bridge returned no agent config', status: 502 }
+  } catch {
+    return { ok: false, error: 'bridge offline — is it running on :3031?' }
+  }
+}
+
+/** Save a partial patch of the bridge's Flow Agent config (5s timeout,
+ *  honest error return — a rejected patch surfaces the bridge's 400 + error). */
+export async function bridgeAgentConfigSave(
+  patch: Record<string, unknown>
+): Promise<AgentConfigBridgeResult> {
+  try {
+    const res = await bridgeFetch('/api/agent-config', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch)
+    })
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean
+      config?: AgentConfigBridge
+      error?: string
+    }
+    if (res.ok && json.ok === true && json.config) {
+      return { ok: true, config: json.config, status: res.status }
+    }
+    return {
+      ok: false,
+      error: json.error ?? `bridge returned HTTP ${res.status}`,
+      status: res.status
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'bridge request failed' }
   }
 }

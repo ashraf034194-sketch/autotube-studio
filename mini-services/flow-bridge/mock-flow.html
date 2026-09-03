@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mock Flow Project — Agent UI</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #111827; color: #f3f4f6; display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #1e293b; border-bottom: 1px solid #334155; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .btn { background: #334155; color: #f8fafc; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; font: inherit; font-weight: 600; }
+  .btn:hover { background: #3f4c63; }
+  .agent-btn { background: #ffffff; color: #111827; }
+  .agent-btn:hover { background: #e5e7eb; }
+  #status { margin-left: auto; font-size: 11px; color: #94a3b8; }
+  main { flex: 1; overflow-y: auto; padding: 16px; }
+  #feed { display: flex; flex-direction: column; gap: 14px; max-width: 720px; margin: 0 auto; }
+  .tile { border-radius: 12px; overflow: hidden; background: #0b1220; border: 1px solid #1f2b3d; }
+  .tile img { display: block; width: 100%; height: auto; }
+  .tile .cap { padding: 6px 10px; font-size: 11px; color: #94a3b8; }
+  .tile.pending { min-height: 162px; display: flex; align-items: center; justify-content: center; color: #64748b; }
+  .tile.broken { min-height: 96px; display: flex; align-items: center; justify-content: center; color: #f87171; background: #2a1215; border-color: #7f1d1d; }
+  .spinner { width: 26px; height: 26px; border: 3px solid #334155; border-top-color: #38bdf8; border-radius: 50%; animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  footer { background: #1e293b; border-top: 1px solid #334155; padding: 10px 16px 14px; }
+  .composer { max-width: 720px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
+  #agentBox { flex: 1; min-height: 64px; max-height: 200px; resize: vertical; background: #0b1220; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; padding: 10px; font: inherit; }
+  #gearBtn { flex: none; width: 44px; height: 44px; font-size: 18px; }
+  #settingsPanel { max-width: 720px; margin: 0 auto 12px; background: #0b1220; border: 1px solid #334155; border-radius: 12px; padding: 14px; }
+  #settingsPanel[hidden] { display: none; }
+  #settingsPanel label { display: block; margin: 8px 0 4px; font-size: 12px; color: #cbd5e1; font-weight: 600; }
+  #settingsPanel select { width: 100%; background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 8px; padding: 8px; font: inherit; }
+  .hint { font-size: 11px; color: #64748b; }
+  .projects { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; max-width: 860px; margin: 24px auto; }
+  .project-card { border: 1px solid #334155; border-radius: 12px; overflow: hidden; cursor: pointer; background: #0b1220; }
+  .project-card:hover { border-color: #38bdf8; }
+  .project-card .thumb { height: 120px; background: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%); }
+  .project-card .name { padding: 10px 12px; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <button id="backBtn" class="btn" aria-label="Back">← Back</button>
+  <h1 id="title">Mock Flow Project</h1>
+  <span id="status"></span>
+</header>
+<main id="main">
+  <div id="feed" role="feed" aria-label="Generated images"></div>
+  <div id="listView" hidden>
+    <h2 style="text-align:center;margin-top:8px;">Your projects</h2>
+    <div class="projects">
+      <div class="project-card" data-project-url="/mock">
+        <div class="thumb"></div>
+        <div class="name">Mock Project</div>
+      </div>
+    </div>
+  </div>
+</main>
+<footer>
+  <div id="settingsPanel" role="dialog" aria-label="Agent settings" hidden>
+    <label for="confirmSel">Confirm before generating</label>
+    <select id="confirmSel" name="confirm">
+      <option>Always ask</option>
+      <option>Never</option>
+    </select>
+    <label for="aspectSel">Image generation default aspect ratio</label>
+    <select id="aspectSel" name="aspect">
+      <option>16:9</option>
+      <option>9:16</option>
+      <option>1:1</option>
+      <option>4:3</option>
+    </select>
+    <label for="modelSel">Model</label>
+    <select id="modelSel" name="model">
+      <option>Nano Banana 2 Lite</option>
+      <option>Nano Banana 2</option>
+      <option>Veo 3</option>
+    </select>
+    <div style="margin-top:12px;"><button id="saveBtn" class="btn">Save</button></div>
+  </div>
+  <div class="composer">
+    <button id="gearBtn" class="btn" aria-label="Agent settings" title="Agent settings">⚙</button>
+    <textarea id="agentBox" placeholder="What do you want to create?" aria-label="Agent input"></textarea>
+    <button id="submitBtn" class="btn agent-btn" aria-label="Agent">Agent</button>
+  </div>
+  <div class="hint" style="max-width:720px;margin:8px auto 0;text-align:right;">One prompt per line — the agent generates them all. Add “BROKEN” to a prompt for a broken tile; “CROSS” for a protected cross-origin image.</div>
+</footer>
+<script>
+(function () {
+  var LIST = location.pathname.indexOf('/mock-list') === 0
+  var settings = { confirm: 'Always ask', aspect: '16:9', model: 'Veo 3' }
+  var tileSeq = 0
+  var feed = document.getElementById('feed')
+  var listView = document.getElementById('listView')
+
+  function setStatus(t) { document.getElementById('status').textContent = t }
+  function refreshStatus() {
+    setStatus('confirm=' + settings.confirm + ' · aspect=' + settings.aspect + ' · model=' + settings.model)
+  }
+
+  if (LIST) {
+    document.getElementById('title').textContent = 'Mock Flow — Projects'
+    feed.hidden = true
+    listView.hidden = false
+    document.querySelector('.composer').style.display = 'none'
+    document.querySelector('footer .hint').style.display = 'none'
+    document.querySelectorAll('.project-card').forEach(function (c) {
+      c.addEventListener('click', function () { location.href = c.getAttribute('data-project-url') })
+    })
+  }
+
+  document.getElementById('backBtn').addEventListener('click', function () {
+    location.href = LIST ? '/mock' : '/mock-list'
+  })
+
+  // ── settings ──
+  document.getElementById('gearBtn').addEventListener('click', function () {
+    var p = document.getElementById('settingsPanel')
+    p.hidden = !p.hidden
+  })
+  document.getElementById('saveBtn').addEventListener('click', function () {
+    settings.confirm = document.getElementById('confirmSel').value
+    settings.aspect = document.getElementById('aspectSel').value
+    settings.model = document.getElementById('modelSel').value
+    document.getElementById('settingsPanel').hidden = true
+    refreshStatus()
+  })
+  refreshStatus()
+
+  // ── tile factory: LAZY rendering (canvas image only when scrolled near) ──
+  var IMG = 'https://www.google.com/images/branding/googlelogo/1x/googlelogo_color_272x92dp.png'
+  function drawTile(prompt, cross) {
+    var tile = document.createElement('div')
+    tile.className = 'tile pending'
+    tile.setAttribute('data-tile-id', 'mt-' + (++tileSeq))
+    tile.innerHTML = '<div class="spinner" role="progressbar" aria-label="generating"></div>'
+    var cap = document.createElement('div')
+    cap.className = 'cap'
+    cap.textContent = prompt.slice(0, 90)
+    feed.appendChild(tile)
+    feed.appendChild(cap)
+
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) {
+        if (!e.isIntersecting) return
+        io.disconnect()
+        setTimeout(function () { materialize(tile, prompt, cross) }, 250 + Math.random() * 450)
+      })
+    }, { root: document.getElementById('main'), rootMargin: '200px' })
+    io.observe(tile)
+  }
+
+  function materialize(tile, prompt, cross) {
+    var img = document.createElement('img')
+    img.alt = 'Generated image'
+    img.decoding = 'async'
+    if (prompt.indexOf('BROKEN') >= 0) {
+      tile.className = 'tile broken'
+      tile.setAttribute('data-broken', 'true')
+      tile.textContent = '⚠ Broken image — retry this generation'
+      return
+    }
+    if (cross || prompt.indexOf('CROSS') >= 0) {
+      img.src = IMG // renders, but in-page fetch() fails (cross-origin, no CORS)
+    } else {
+      var cv = document.createElement('canvas')
+      cv.width = 512; cv.height = 288
+      var g = cv.getContext('2d')
+      var grad = g.createLinearGradient(0, 0, 512, 288)
+      grad.addColorStop(0, 'hsl(' + (tileSeq * 37 % 360) + ' 70% 22%)')
+      grad.addColorStop(1, 'hsl(' + ((tileSeq * 37 + 60) % 360) + ' 70% 45%)')
+      g.fillStyle = grad
+      g.fillRect(0, 0, 512, 288)
+      g.fillStyle = 'rgba(255,255,255,0.92)'
+      g.font = '600 20px system-ui'
+      g.fillText('#' + tileSeq + ' ' + prompt.slice(0, 34), 18, 154)
+      cv.toBlob(function (blob) {
+        if (blob) img.src = URL.createObjectURL(blob)
+        else img.src = IMG
+      }, 'image/png')
+    }
+    tile.className = 'tile'
+    tile.textContent = ''
+    tile.appendChild(img)
+  }
+
+  // ── retry: a single-line submit heals the OLDEST broken tile ──
+  function healOldestBroken(prompt) {
+    var broken = feed.querySelector('.tile[data-broken="true"]')
+    if (!broken) return false
+    // NEW tile identity — the engine tracks tiles by data-tile-id, so a healed
+    // tile must look brand-new to its "wait for a fresh tile" loop.
+    broken.setAttribute('data-tile-id', 'mt-' + (++tileSeq))
+    broken.removeAttribute('data-broken')
+    broken.className = 'tile pending'
+    broken.innerHTML = '<div class="spinner" role="progressbar"></div>'
+    var cleanPrompt = prompt.replace(/BROKEN/gi, '').trim() || prompt
+    var io = new IntersectionObserver(function (es) {
+      es.forEach(function (e) {
+        if (!e.isIntersecting) return
+        io.disconnect()
+        setTimeout(function () {
+          materialize(broken, cleanPrompt, false)
+        }, 500)
+      })
+    })
+    io.observe(broken)
+    return true
+  }
+
+  document.getElementById('submitBtn').addEventListener('click', submit)
+  document.getElementById('agentBox').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submit()
+  })
+
+  function submit() {
+    var box = document.getElementById('agentBox')
+    var text = box.value || ''
+    box.value = ''
+    var lines = text.split(/\n+/).map(function (s) { return s.trim() }).filter(Boolean)
+    if (!lines.length) return
+    if (lines.length === 1 && feed.querySelector('.tile[data-broken="true"]')) {
+      healOldestBroken(lines[0])
+      return
+    }
+    lines.forEach(function (line, i) {
+      setTimeout(function () { drawTile(line, false) }, 1200 + i * 700)
+    })
+  }
+})()
+</script>
+</body>
+</html>

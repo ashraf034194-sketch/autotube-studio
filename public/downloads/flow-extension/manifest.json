@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Flow Reverse Image Downloader",
+  "version": "3.1.0",
+  "description": "Download Google Flow images bottom-to-top into the exact folder selected by the user.",
+  "permissions": ["activeTab", "scripting", "storage", "downloads"],
+  "host_permissions": [
+    "https://labs.google/fx/tools/flow/*",
+    "https://*.googleusercontent.com/*",
+    "https://*.google.com/*",
+    "https://*.googleapis.com/*",
+    "https://storage.googleapis.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Flow Reverse Image Downloader",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://labs.google/fx/tools/flow/*", "https://flow.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

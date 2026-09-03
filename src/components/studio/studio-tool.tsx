@@ -66,6 +66,7 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Input } from '@/components/ui/input'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { VideoDownloadButtons, formatMb } from '@/components/video-download-buttons'
 import { YoutubePublish } from '@/components/youtube-publish'
@@ -674,6 +675,9 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                 Search mode needs NO Google connection at all. */}
             {!runId && settings.imageSource === 'search' && <SearchReadyCard />}
             {!runId && settings.imageSource === 'flow' && <FlowConnectCard />}
+            {/* Google Flow Agent engine settings (Task 39) — the bridge's
+                batch automation knobs, shown only while no run is live. */}
+            {!runId && settings.imageSource === 'flow' && <AgentSettingsCard />}
             {/* Script card */}
             <motion.div
               initial={{ opacity: 0, y: 12 }}
@@ -1936,6 +1940,398 @@ function ConnectFlowStudio() {
                 ? `Connected as ${connectedEmail} — AI images are back on.`
                 : 'Connected — AI images are back on.'}
             </p>
+          )}
+        </CardContent>
+      </Card>
+    </motion.div>
+  )
+}
+
+// ─── AgentSettingsCard — Google Flow Agent engine settings (Task 39) ──────
+//
+// The user-facing settings for the bridge's agent-batch engine (paste a
+// whole block of prompts into the Flow Agent input, press Agent once,
+// scroll-wait, capture, Back, next batch). The config itself lives on the
+// bridge mini-service (:3031); this card reads and patches it through the
+// app's /api/flow-bridge/agent-config proxy — the browser never talks to
+// the bridge directly. Rendered in the flow variant's left column, under
+// the connect card, only while no run is live.
+
+/** Local form state — batchSize stays a string so typing feels natural;
+ *  it is validated + coerced to a number on save. */
+interface AgentFormState {
+  enabled: boolean
+  projectUrl: string
+  batchSize: string
+  model: string
+  aspectRatio: string
+  confirmMode: string
+  downloadRoot: string
+}
+
+const AGENT_FORM_DEFAULTS: AgentFormState = {
+  enabled: true,
+  projectUrl: '',
+  batchSize: '20',
+  model: 'Nano Banana 2 Lite',
+  aspectRatio: '16:9',
+  confirmMode: 'Never',
+  downloadRoot: 'downloads'
+}
+
+const AGENT_ASPECT_RATIOS = ['16:9', '9:16', '1:1', '4:3']
+const AGENT_CONFIRM_MODES = ['Never', 'Always ask']
+
+/** Minimal client-side mirror of the bridge's agent config payload. */
+interface AgentConfigClient {
+  enabled?: boolean
+  projectUrl?: string
+  batchSize?: number
+  model?: string
+  aspectRatio?: string
+  confirmMode?: string
+  downloadRoot?: string
+}
+
+/** Map the bridge's config onto the form. Unknown enum values fall back to
+ *  the documented defaults so the Selects always show a real option. */
+function agentFormFromConfig(c: AgentConfigClient): AgentFormState {
+  return {
+    enabled: c.enabled ?? true,
+    projectUrl: typeof c.projectUrl === 'string' ? c.projectUrl : '',
+    batchSize: String(c.batchSize ?? 20),
+    model: typeof c.model === 'string' && c.model.trim() ? c.model : AGENT_FORM_DEFAULTS.model,
+    aspectRatio: AGENT_ASPECT_RATIOS.includes(c.aspectRatio ?? '')
+      ? (c.aspectRatio as string)
+      : '16:9',
+    confirmMode: AGENT_CONFIRM_MODES.includes(c.confirmMode ?? '')
+      ? (c.confirmMode as string)
+      : 'Never',
+    downloadRoot:
+      typeof c.downloadRoot === 'string' && c.downloadRoot.trim()
+        ? c.downloadRoot
+        : AGENT_FORM_DEFAULTS.downloadRoot
+  }
+}
+
+export function AgentSettingsCard() {
+  const { toast } = useToast()
+  const [form, setForm] = useState<AgentFormState>(AGENT_FORM_DEFAULTS)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [bridgeDown, setBridgeDown] = useState(false)
+
+  // Load the bridge's live config on mount (via the app proxy). The
+  // skeleton stays up for at least 400ms so a fast local bridge never
+  // produces a flash of defaults. Unreachable → honest offline line.
+  useEffect(() => {
+    let alive = true
+    const startedAt = Date.now()
+    void (async () => {
+      let config: AgentFormState | null = null
+      let down = false
+      try {
+        const res = await fetch('/api/flow-bridge/agent-config', { cache: 'no-store' })
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean
+          config?: AgentConfigClient
+        }
+        if (res.ok && json.ok && json.config) {
+          config = agentFormFromConfig(json.config)
+        } else {
+          down = true
+        }
+      } catch {
+        down = true
+      }
+      const waitMs = Math.max(0, 400 - (Date.now() - startedAt))
+      await new Promise((r) => setTimeout(r, waitMs))
+      if (!alive) return
+      if (config) {
+        setForm(config)
+        setBridgeDown(false)
+      } else {
+        setBridgeDown(true)
+      }
+      setLoading(false)
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const batchNum = Number(form.batchSize)
+  const batchSizeValid = Number.isInteger(batchNum) && batchNum >= 1 && batchNum <= 100
+
+  const onSave = useCallback(async () => {
+    if (loading || saving || !batchSizeValid) return
+    setSaving(true)
+    try {
+      const res = await fetch('/api/flow-bridge/agent-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: form.enabled,
+          projectUrl: form.projectUrl.trim(),
+          batchSize: batchNum,
+          model: form.model.trim(),
+          aspectRatio: form.aspectRatio,
+          confirmMode: form.confirmMode,
+          downloadRoot: form.downloadRoot.trim()
+        })
+      })
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean
+        config?: AgentConfigClient
+        error?: string
+      }
+      if (!res.ok || !json.ok) {
+        if (res.status === 502) setBridgeDown(true)
+        throw new Error(
+          json.error || `The server returned an unexpected response (status ${res.status}).`
+        )
+      }
+      // Reflect the saved truth (the bridge normalizes/validates values).
+      if (json.config) setForm(agentFormFromConfig(json.config))
+      setBridgeDown(false)
+      toast({ title: 'Agent settings saved' })
+    } catch (err) {
+      toast({
+        variant: 'destructive',
+        title: 'Save failed',
+        description:
+          err instanceof Error ? err.message : 'Saving the agent settings failed.'
+      })
+    } finally {
+      setSaving(false)
+    }
+  }, [loading, saving, batchSizeValid, batchNum, form, toast])
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.35, delay: 0.12 }}
+    >
+      <Card className="backdrop-blur-sm">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <Settings2 className="h-4 w-4 shrink-0 text-neon" aria-hidden="true" />
+            Google Flow Agent
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                !loading && form.enabled
+                  ? 'border-neon/30 bg-neon/10 text-neon'
+                  : 'border-border bg-muted/60 text-muted-foreground'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${
+                  !loading && form.enabled ? 'bg-neon' : 'bg-muted-foreground/60'
+                }`}
+              />
+              {loading ? 'loading…' : form.enabled ? 'engine on' : 'engine off'}
+            </span>
+          </CardTitle>
+          <CardDescription className="text-xs">
+            Batch automation settings for the server’s Flow agent engine.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4 pt-2">
+          {loading ? (
+            <div className="space-y-3" role="status" aria-label="Loading agent settings">
+              <Skeleton className="h-[74px] w-full" />
+              <Skeleton className="h-[72px] w-full" />
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Skeleton className="h-[72px] w-full" />
+                <Skeleton className="h-[72px] w-full" />
+              </div>
+              <Skeleton className="h-11 w-44" />
+            </div>
+          ) : (
+            <>
+              {/* Engine toggle */}
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-border/60 bg-muted/30 px-3 py-3">
+                <div className="min-w-0">
+                  <Label htmlFor="agent-engine-enabled" className="text-sm">
+                    Agent engine
+                  </Label>
+                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                    Batch automation: paste 20 prompts at once into the Flow Agent, press
+                    Agent once, auto-collect all images.
+                  </p>
+                </div>
+                <Switch
+                  id="agent-engine-enabled"
+                  checked={form.enabled}
+                  onCheckedChange={(v) => setForm((prev) => ({ ...prev, enabled: v }))}
+                  disabled={saving}
+                  aria-label="Toggle the Google Flow Agent batch engine"
+                />
+              </div>
+
+              <div className="grid gap-3.5 sm:grid-cols-2">
+                {/* Flow project URL — full width (it is long) */}
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="agent-project-url" className="text-xs text-muted-foreground">
+                    Flow project URL
+                  </Label>
+                  <Input
+                    id="agent-project-url"
+                    value={form.projectUrl}
+                    onChange={(e) => setForm((prev) => ({ ...prev, projectUrl: e.target.value }))}
+                    placeholder="https://flow.google.com/project/…"
+                    disabled={saving}
+                    className="h-11"
+                    inputMode="url"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    The Google Flow project the agent works in.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="agent-batch-size" className="text-xs text-muted-foreground">
+                    Batch size
+                  </Label>
+                  <Input
+                    id="agent-batch-size"
+                    type="number"
+                    min={1}
+                    max={100}
+                    step={1}
+                    value={form.batchSize}
+                    onChange={(e) => setForm((prev) => ({ ...prev, batchSize: e.target.value }))}
+                    disabled={saving}
+                    className="h-11"
+                    aria-invalid={!batchSizeValid}
+                  />
+                  <p
+                    className={`text-[11px] leading-relaxed ${
+                      batchSizeValid ? 'text-muted-foreground' : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    {batchSizeValid
+                      ? 'Prompts per batch (user’s manual workflow: 20).'
+                      : 'Batch size must be a whole number between 1 and 100.'}
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="agent-model" className="text-xs text-muted-foreground">
+                    Model
+                  </Label>
+                  <Input
+                    id="agent-model"
+                    value={form.model}
+                    onChange={(e) => setForm((prev) => ({ ...prev, model: e.target.value }))}
+                    disabled={saving}
+                    className="h-11"
+                    autoComplete="off"
+                  />
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    The Flow model the agent generates with.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="agent-aspect" className="text-xs text-muted-foreground">
+                    Aspect ratio
+                  </Label>
+                  <Select
+                    value={form.aspectRatio}
+                    onValueChange={(v) => setForm((prev) => ({ ...prev, aspectRatio: v }))}
+                    disabled={saving}
+                  >
+                    <SelectTrigger id="agent-aspect" className="h-11">
+                      <SelectValue placeholder="16:9" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {AGENT_ASPECT_RATIOS.map((r) => (
+                        <SelectItem key={r} value={r}>{r}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="agent-confirm" className="text-xs text-muted-foreground">
+                    Confirm before generating
+                  </Label>
+                  <Select
+                    value={form.confirmMode}
+                    onValueChange={(v) => setForm((prev) => ({ ...prev, confirmMode: v }))}
+                    disabled={saving}
+                  >
+                    <SelectTrigger id="agent-confirm" className="h-11">
+                      <SelectValue placeholder="Never" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {AGENT_CONFIRM_MODES.map((m) => (
+                        <SelectItem key={m} value={m}>{m}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Never = fully hands-off generation.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="agent-download-root" className="text-xs text-muted-foreground">
+                    Download folder
+                  </Label>
+                  <Input
+                    id="agent-download-root"
+                    value={form.downloadRoot}
+                    onChange={(e) => setForm((prev) => ({ ...prev, downloadRoot: e.target.value }))}
+                    disabled={saving}
+                    className="h-11"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Batch folders are created as {'{folder}'}/flow-batch-1, -2, … on the server.
+                  </p>
+                </div>
+              </div>
+
+              {/* ONE save — sends the whole form; honest disabled while the
+                  batch size is invalid. */}
+              <div className="flex flex-wrap items-center gap-3">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void onSave()}
+                  disabled={loading || saving || !batchSizeValid}
+                  className="h-11 min-w-[170px] bg-primary text-primary-foreground hover:bg-primary/90"
+                  aria-label="Save the Google Flow Agent settings"
+                >
+                  {saving ? (
+                    <Loader2 className="mr-1.5 h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <BadgeCheck className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                  )}
+                  {saving ? 'Saving…' : 'Save agent settings'}
+                </Button>
+                <p className="text-[10px] leading-relaxed text-muted-foreground">
+                  These settings drive the server’s Flow automation — nothing is hardcoded.
+                </p>
+              </div>
+
+              {bridgeDown && (
+                <p
+                  role="status"
+                  className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/[0.07] px-3 py-2 text-xs leading-relaxed text-amber-700 dark:text-amber-400"
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  Flow Bridge is offline right now — settings will save once it’s back.
+                </p>
+              )}
+            </>
           )}
         </CardContent>
       </Card>

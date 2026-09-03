@@ -371,7 +371,8 @@ async function startBatchEngine(
 
     // V2: poll the persistent JOB (one cheap SQLite read); legacy: the
     // in-memory batch. The v2 shape is adapted so the item handling below
-    // is shared verbatim.
+    // is shared verbatim — including the Task-39 agent-batch telemetry
+    // (batches), which names the live batch in the progress label.
     let bst: BridgeBatchStatus
     if (jobId) {
       const v2 = await bridgeJobStatus(jobId)
@@ -386,7 +387,8 @@ async function startBatchEngine(
         failed: v2.failed,
         error: v2.error ?? null,
         stalled: v2.stalled,
-        items: v2.items
+        items: v2.items,
+        batches: v2.batches ?? null
       }
     } else {
       bst = await bridgeBatchStatus()
@@ -426,7 +428,9 @@ async function startBatchEngine(
             if (save.ok) {
               resolved.add(it.id)
               run.doneCount++
-              ij.currentLabel = `Rapid-fire generation — ${ij.completed}/${ij.total} AI images landed`
+              ij.currentLabel = bst.batches
+                ? `${bst.batches.label} — ${ij.completed}/${ij.total} AI images landed`
+                : `Rapid-fire generation — ${ij.completed}/${ij.total} AI images landed`
               mirrorToAutopilot(jobNow, 'bridge')
               log(run, `Slot ${it.index + 1}/${run.total} — image landed and saved (batch).`)
             } else {
