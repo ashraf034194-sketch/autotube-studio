@@ -164,7 +164,7 @@ export interface BridgeBatchItemStatus {
 export interface BridgeBatchStatus {
   ok: boolean
   active?: boolean
-  phase?: 'idle' | 'starting' | 'submitting' | 'collecting' | 'done' | 'error'
+  phase?: 'idle' | 'queued' | 'starting' | 'submitting' | 'collecting' | 'done' | 'error' | 'stalled' | 'canceled'
   total?: number
   submitted?: number
   done?: number
@@ -172,6 +172,8 @@ export interface BridgeBatchStatus {
   error?: string | null
   lastError?: string | null
   items?: BridgeBatchItemStatus[]
+  /** true when the bridge watchdog failed the batch for making zero progress */
+  stalled?: boolean
 }
 
 /** Fire a whole batch of prompts at once (parallel Flow generation). */
@@ -211,6 +213,71 @@ export async function bridgeBatchStatus(): Promise<BridgeBatchStatus> {
       return { ok: false, error: msg }
     }
     return (await res.json()) as BridgeBatchStatus
+  } catch {
+    return { ok: false, error: 'bridge unreachable' }
+  }
+}
+
+// ── V2 scalable queue (Task 35 — the 10k-user surface) ─────────────────────
+// The bridge's persistent SQLite queue: enqueue is O(1) (never blocks on a
+// browser — the old 120s fetch + AbortSignal pattern is gone), jobs survive
+// bridge restarts, and a stall watchdog fails stuck batches honestly so
+// autoFallback can finish the video with real photos.
+
+export interface BridgeV2BatchResult {
+  ok: boolean
+  /** the persistent queue job this batch became (poll it via bridgeJobStatus) */
+  jobId?: string
+  /** true when the items merged into an already-running job */
+  merged?: boolean
+  total?: number
+  /** honest position in line (0 = running now) */
+  position?: number
+  error?: string
+}
+
+export interface BridgeV2JobStatus {
+  ok: boolean
+  jobId?: string
+  phase?: 'queued' | 'starting' | 'submitting' | 'collecting' | 'done' | 'error' | 'stalled' | 'canceled'
+  total?: number
+  submitted?: number
+  done?: number
+  failed?: number
+  pending?: number
+  stalled?: boolean
+  error?: string | null
+  lastProgressAt?: number | null
+  items?: BridgeBatchItemStatus[]
+}
+
+/** Enqueue a batch on the bridge's persistent v2 queue — returns in O(1). */
+export async function bridgeBatchStartV2(items: { id: string; prompt: string }[]): Promise<BridgeV2BatchResult> {
+  try {
+    const res = await bridgeFetch(
+      '/api/v2/batch',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ items })
+      },
+      15_000
+    )
+    const json = (await res.json()) as Record<string, unknown>
+    return { ...json, ok: res.ok && json.ok === true }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'bridge unreachable' }
+  }
+}
+
+/** Live progress of a v2 queue job (one cheap SQLite read per poll). */
+export async function bridgeJobStatus(jobId: string): Promise<BridgeV2JobStatus> {
+  try {
+    const res = await bridgeFetch(`/api/v2/job/${encodeURIComponent(jobId)}`, undefined, 8000)
+    if (!res.ok) {
+      return { ok: false, error: `bridge returned HTTP ${res.status}` }
+    }
+    return (await res.json()) as BridgeV2JobStatus
   } catch {
     return { ok: false, error: 'bridge unreachable' }
   }

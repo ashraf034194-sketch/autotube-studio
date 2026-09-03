@@ -841,8 +841,107 @@ export async function POST(req: NextRequest) {
 
 // ── GET: poll an autopilot run ───────────────────────────────────────────────
 
+/** Current stage detail for a run: the ACTIVE stage's live one-liner, else
+ *  the failed stage's message, else the LAST stage detail (a finished run's
+ *  video summary). Mirrors exactly what makeStages/updateStage/finishStage
+ *  keep on job.stages (the same details the ?id= snapshot returns). */
+function runStageLabel(job: AutopilotJobInternal): string | null {
+  const active = job.stages.find((s) => s.status === 'active')
+  if (active?.detail) return active.detail
+  const errored = job.stages.find((s) => s.status === 'error')
+  if (errored?.detail) return errored.detail
+  for (let i = job.stages.length - 1; i >= 0; i--) {
+    const detail = job.stages[i]?.detail
+    if (detail) return detail
+  }
+  return null
+}
+
+/** One lean row for the ?list=1 dashboard feed. Additive only — the ?id=
+ *  single-run snapshot below is untouched; this reads the SAME job fields
+ *  the snapshot exposes (stage details, live.images, artifacts.video URLs,
+ *  publish state). */
+interface RunSummary {
+  id: string
+  status: AutopilotJobInternal['status']
+  imageSource: string
+  createdAt: number
+  doneAt: number | null
+  stageLabel: string | null
+  imagesCompleted: number
+  imagesTotal: number
+  error: string | null
+  /** Finished runs: EXACTLY the artifacts.video.fileUrl the ?id= snapshot
+   *  returns (built by runVideoStage: /api/video/file?jobId=…). */
+  videoUrl: string | null
+  /** The video-stage job id — lets the dashboard link this run to its
+   *  ScheduledUpload row (videoJobId) for dedup. */
+  videoJobId: string | null
+  publishStatus: string | null
+  publishTitle: string | null
+  uploadId: string | null
+}
+
+function buildRunSummary(job: AutopilotJobInternal): RunSummary {
+  const video = job.artifacts.video
+  return {
+    id: job.id,
+    status: job.status,
+    imageSource: job.settings.imageSource,
+    createdAt: job.createdAt,
+    doneAt: job.doneAt ?? null,
+    stageLabel: runStageLabel(job),
+    imagesCompleted: job.live.images.completed,
+    imagesTotal: job.live.images.total,
+    error: job.error ?? null,
+    videoUrl: job.status === 'completed' && video ? video.fileUrl : null,
+    videoJobId: video?.jobId ?? null,
+    publishStatus: job.publish?.status ?? null,
+    publishTitle: job.publish?.title ?? null,
+    uploadId: job.publish?.uploadId ?? null
+  }
+}
+
 export async function GET(req: NextRequest) {
   cleanupExpiredAutopilotJobs()
+
+  // ── ?list=1 — recent in-memory runs for the dashboard "Your videos" feed ──
+  // (Bug 3: after navigating away, finished runs were only discoverable via
+  // the wizard's live screen, which forgets them after the 4h TTL.) The
+  // ?id= single-run snapshot below is UNCHANGED.
+  if (req.nextUrl.searchParams.get('list') === '1') {
+    const jobs = [...autopilotJobs.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 25)
+    const summaries = jobs.map(buildRunSummary)
+
+    // youtubeUrl: job.publish carries the ScheduledUpload row id (uploadId)
+    // — resolve the real YouTube link in ONE prisma query for the whole page
+    // (best-effort; the link also lives on the row the history endpoint
+    // serves, so a miss here just shows it on the upload card instead).
+    const uploadIds = summaries
+      .map((s) => s.uploadId)
+      .filter((x): x is string => typeof x === 'string' && x.length > 0)
+    const urlById = new Map<string, string>()
+    if (uploadIds.length > 0) {
+      try {
+        const rows = await db.scheduledUpload.findMany({
+          where: { id: { in: uploadIds } },
+          select: { id: true, youtubeUrl: true }
+        })
+        for (const row of rows) {
+          if (row.youtubeUrl) urlById.set(row.id, row.youtubeUrl)
+        }
+      } catch {
+        /* best-effort — youtubeUrl stays null */
+      }
+    }
+    const runs = summaries.map((s) => ({
+      ...s,
+      youtubeUrl: s.uploadId ? (urlById.get(s.uploadId) ?? null) : null
+    }))
+    return NextResponse.json({ ok: true, runs })
+  }
 
   const id = req.nextUrl.searchParams.get('id')
   if (!id) {

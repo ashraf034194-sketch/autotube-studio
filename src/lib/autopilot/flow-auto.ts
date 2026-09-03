@@ -34,12 +34,15 @@ import {
 } from '@/lib/autopilot/store'
 import {
   bridgeBatchStart,
+  bridgeBatchStartV2,
   bridgeBatchStatus,
   bridgeControl,
   bridgeEnqueue,
   bridgeImage,
+  bridgeJobStatus,
   bridgeTask,
-  getBridgeStatus
+  getBridgeStatus,
+  type BridgeBatchStatus
 } from '@/lib/flow-bridge'
 
 export interface FlowAutoLogEntry {
@@ -182,7 +185,7 @@ export async function startFlowAuto(
   for (const slot of imageJob.slots) {
     if (slot.status === 'error') {
       slot.status = 'pending'
-      slot.error = null
+      slot.error = undefined
     }
   }
 
@@ -295,21 +298,49 @@ async function startBatchEngine(
     .filter((it) => it.prompt.length > 0)
   if (items.length < 2) return false
 
-  // Chunked submission: the bridge accepts up to 300 items per call — larger
-  // runs (150-250 images) POST in chunks and MERGE into the running batch.
+  // ── V2 QUEUE (Task 35) — the persistent path: O(1) enqueue (never blocks
+  // on a browser), jobs survive bridge restarts, and a stall watchdog fails
+  // zero-progress batches honestly so the photo fallback can engage. Older
+  // bridges fall back to the legacy in-memory batch. Chunks (bridge caps at
+  // 300/call) merge server-side into the same job.
   const CHUNK = 100
-  let st: Awaited<ReturnType<typeof bridgeBatchStart>> = { ok: false }
-  for (let i = 0; i < items.length; i += CHUNK) {
-    const chunk = items.slice(i, i + CHUNK).map(({ id, prompt }) => ({ id, prompt }))
-    const r = await bridgeBatchStart(chunk)
-    if (i === 0) st = r
-    if (!r.ok) {
-      run.batchRefusedAt = Date.now()
-      log(
-        run,
-        `Rapid-fire batch unavailable (${r.error ?? 'bridge refused'}) — generating one-by-one instead.`
-      )
-      return false
+  let jobId: string | null = null
+  const queued: string[] = []
+  const v2first = await bridgeBatchStartV2(items.slice(0, CHUNK).map(({ id, prompt }) => ({ id, prompt })))
+  if (v2first.ok && v2first.jobId) {
+    jobId = v2first.jobId
+    queued.push(...items.slice(0, CHUNK).map((i) => i.id))
+    for (let i = CHUNK; i < items.length; i += CHUNK) {
+      const r = await bridgeBatchStartV2(items.slice(i, i + CHUNK).map(({ id, prompt }) => ({ id, prompt })))
+      if (r.ok) {
+        queued.push(...items.slice(i, i + CHUNK).map((x) => x.id))
+      } else {
+        log(
+          run,
+          `Queue chunk ${Math.floor(i / CHUNK) + 1} refused (${r.error ?? 'unknown'}) — ${items.length - queued.length} slots fall back to one-by-one after this batch.`
+        )
+        break
+      }
+    }
+  } else {
+    // LEGACY path (pre-v2 bridge): the old in-memory batch + 120s fetch.
+    let st: Awaited<ReturnType<typeof bridgeBatchStart>> = { ok: false }
+    for (let i = 0; i < items.length; i += CHUNK) {
+      const chunk = items.slice(i, i + CHUNK).map(({ id, prompt }) => ({ id, prompt }))
+      const r = await bridgeBatchStart(chunk)
+      if (i === 0) st = r
+      if (!r.ok) {
+        run.batchRefusedAt = Date.now()
+        log(
+          run,
+          `Rapid-fire batch unavailable (${r.error ?? 'bridge refused'}) — generating one-by-one instead.`
+        )
+        return false
+      }
+    }
+    queued.push(...items.map((i) => i.id))
+    if (st.merged) {
+      // fallthrough to the shared log below
     }
   }
 
@@ -317,8 +348,8 @@ async function startBatchEngine(
   run.currentPrompt = null
   log(
     run,
-    st.merged
-      ? `Rapid-fire batch engaged — ${items.length} prompts joined the batch already running (${st.total ?? '?'} total).`
+    jobId
+      ? `Rapid-fire batch engaged — ${queued.length} prompts queued on the bridge's persistent queue (job ${jobId.slice(0, 10)}${queued.length < items.length ? `, ${items.length - queued.length} held back` : ''}).`
       : `Rapid-fire batch engaged — all ${items.length} prompts fired at Flow in parallel (agent-style).`
   )
 
@@ -338,7 +369,28 @@ async function startBatchEngine(
     if (!ctx) break
     const { imageJob: ij } = ctx
 
-    const bst = await bridgeBatchStatus()
+    // V2: poll the persistent JOB (one cheap SQLite read); legacy: the
+    // in-memory batch. The v2 shape is adapted so the item handling below
+    // is shared verbatim.
+    let bst: BridgeBatchStatus
+    if (jobId) {
+      const v2 = await bridgeJobStatus(jobId)
+      const terminal = ['done', 'error', 'stalled', 'canceled'].includes(v2.phase ?? '')
+      bst = {
+        ok: v2.ok,
+        active: v2.ok && !terminal,
+        phase: v2.phase,
+        total: v2.total,
+        submitted: v2.submitted,
+        done: v2.done,
+        failed: v2.failed,
+        error: v2.error ?? null,
+        stalled: v2.stalled,
+        items: v2.items
+      }
+    } else {
+      bst = await bridgeBatchStatus()
+    }
     if (!bst.ok) {
       pollFails++
       const offline = await getBridgeStatus()
@@ -398,20 +450,34 @@ async function startBatchEngine(
         }
       }
 
-      // Batch lifecycle ended (all images landed / timed out / failed)?
-      if (bst.phase === 'done' || bst.phase === 'error' || bst.active === false) {
+      // Batch lifecycle ended (all images landed / timed out / failed / the
+      // watchdog stalled it)?
+      if (
+        bst.phase === 'done' ||
+        bst.phase === 'error' ||
+        bst.phase === 'stalled' ||
+        bst.phase === 'canceled' ||
+        bst.active === false
+      ) {
         if (bst.error) {
           run.lastError = bst.error
           if (/login required|prompt box was not found|may not be secure|session ended/i.test(bst.error)) {
             run.status = 'error'
             log(run, `Batch died — ${bst.error}`)
+          } else if ((bst.stalled === true || bst.phase === 'stalled') && run.doneCount === 0) {
+            // Watchdog stall with ZERO images — phrase it so the hands-off
+            // photo fallback engages (the never-fail guarantee).
+            run.lastError =
+              'The Flow session ended or generation stalled — reconnect Google Flow (this run can finish with real photos).'
+            run.status = 'error'
+            log(run, `Batch stalled with zero images — ${bst.error}`)
           }
         }
         break
       }
     }
 
-    if (resolved.size >= items.length) break // every item accounted for
+    if (queued.length > 0 ? resolved.size >= queued.length : resolved.size >= items.length) break // every queued item accounted for
     if (Date.now() > deadline) {
       log(run, 'Batch deadline reached — unresolved slots stay pending (real photos can cover them).')
       break
@@ -625,7 +691,7 @@ async function worker(run: FlowAutoRun): Promise<void> {
           for (const slot of imageJob2.slots) {
             if (slot.status === 'error') {
               slot.status = 'pending'
-              slot.error = null
+              slot.error = undefined
             }
           }
         }

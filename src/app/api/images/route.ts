@@ -663,7 +663,7 @@ async function processJob(
         chunkText: promptRequest.chunks[i]?.text ?? ''
       }))
       job.status = 'awaiting'
-      job.currentLabel = `${prompts.length} prompts ready — generate images in Google Flow, then upload them here`
+      job.currentLabel = `${prompts.length} image prompts ready — the AI studio fills them automatically when connected; real photos finish the rest if not`
       console.log(
         `[images] Job ${job.id} prompts ready: ${prompts.length} prompts — FLOW HANDOFF (no automatic generation; Pexels/Unsplash/Z.ai removed)`
       )

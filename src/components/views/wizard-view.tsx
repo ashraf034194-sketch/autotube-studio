@@ -48,6 +48,10 @@ const MIN_CHARS = 50
  *  "disappearing" when the user navigates away and comes back). */
 const RUN_ID_KEY = 'autotube.wizard.runId'
 
+/** The wizard's pre-start draft — survives back-navigation (leaving the
+ *  wizard mid-way no longer loses the script/voice/choices). */
+const DRAFT_KEY = 'autotube.wizard.draft.v1'
+
 const VOICES: { id: string; name: string; descriptor: string }[] = [
   { id: 'en-US-ChristopherNeural', name: 'Christopher', descriptor: 'deep male narrator' },
   { id: 'en-US-AndrewNeural', name: 'Andrew', descriptor: 'warm male' },
@@ -202,6 +206,51 @@ function toRunInfo(data: AutopilotSnapshot): RunInfo {
   }
 }
 
+// ── Wizard draft (pre-start persistence) ────────────────────────────────────
+
+interface WizardDraft {
+  step: number
+  transcript: string
+  voice: string
+  speed: number
+  look: ImageSource
+  asap: boolean
+  whenLocal: string
+  privacy: Privacy
+}
+
+/** Read + validate the stored draft; null when absent or corrupt. Invalid
+ *  fields clamp to their defaults instead of rejecting the whole draft. */
+function loadWizardDraft(): WizardDraft | null {
+  try {
+    const raw = window.localStorage.getItem(DRAFT_KEY)
+    if (!raw) return null
+    const d = JSON.parse(raw) as Record<string, unknown> | null
+    if (d === null || typeof d !== 'object') return null
+    return {
+      step:
+        typeof d.step === 'number' && Number.isFinite(d.step)
+          ? Math.min(5, Math.max(1, Math.round(d.step)))
+          : 1,
+      transcript: typeof d.transcript === 'string' ? d.transcript : '',
+      voice: typeof d.voice === 'string' && d.voice.trim() !== '' ? d.voice : 'en-US-AriaNeural',
+      speed:
+        typeof d.speed === 'number' && Number.isFinite(d.speed) && d.speed > 0 ? d.speed : 1.0,
+      look: d.look === 'search' ? 'search' : 'flow',
+      asap: typeof d.asap === 'boolean' ? d.asap : true,
+      whenLocal: typeof d.whenLocal === 'string' ? d.whenLocal : '',
+      privacy:
+        d.privacy === 'unlisted'
+          ? 'unlisted'
+          : d.privacy === 'private'
+            ? 'private'
+            : 'public'
+    }
+  } catch {
+    return null // corrupt JSON — ignore
+  }
+}
+
 // ── The wizard ───────────────────────────────────────────────────────────────
 
 export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
@@ -252,6 +301,73 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     }
   }, [])
 
+  // ── Draft persistence: the PRE-START wizard state survives back-navigation.
+  //  Saved debounced on change, restored on mount only when no run is active
+  //  (the live screen owns the view then — the two restores never fight),
+  //  brought back when a run hands the view over, cleared by "Make another".
+  const draftRestoredRef = useRef(false)
+  const prevRunIdRef = useRef<string | null>(null)
+
+  const applyDraft = useCallback((draft: WizardDraft) => {
+    setStep(draft.step)
+    setTranscript(draft.transcript)
+    setVoice(draft.voice)
+    setSpeed(draft.speed)
+    setLook(draft.look)
+    setAsap(draft.asap)
+    setWhenLocal(draft.whenLocal)
+    setPrivacy(draft.privacy)
+  }, [])
+
+  // Restore once on mount — never while a run is active (RUN_ID_KEY
+  // present: leave the stored draft alone until the wizard is shown again).
+  useEffect(() => {
+    if (draftRestoredRef.current) return
+    draftRestoredRef.current = true
+    try {
+      if (window.localStorage.getItem(RUN_ID_KEY)) return
+    } catch {
+      return // storage unavailable — in-memory only
+    }
+    const draft = loadWizardDraft()
+    if (!draft) return
+    applyDraft(draft)
+    if (draft.transcript.trim().length >= MIN_CHARS) {
+      toast({
+        title: 'Draft restored',
+        description: 'Your script and choices were kept while you were away.'
+      })
+    }
+  }, [applyDraft, toast])
+
+  // Save the draft (debounced 300ms). Never written while a run is active,
+  // so the draft kept from a successful start survives until it is needed.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      try {
+        if (window.localStorage.getItem(RUN_ID_KEY)) return
+        window.localStorage.setItem(
+          DRAFT_KEY,
+          JSON.stringify({ step, transcript, voice, speed, look, asap, whenLocal, privacy })
+        )
+      } catch {
+        /* storage unavailable — in-memory only */
+      }
+    }, 300)
+    return () => clearTimeout(t)
+  }, [step, transcript, voice, speed, look, asap, whenLocal, privacy])
+
+  // When a run ends and hands the view back to the steps (404 expiry /
+  // retry after failure), bring the draft back instead of a blank wizard.
+  // "Make another video" clears the draft first, so it stays pristine.
+  useEffect(() => {
+    const prev = prevRunIdRef.current
+    prevRunIdRef.current = runId
+    if (runId !== null || prev === null) return
+    const draft = loadWizardDraft()
+    if (draft) applyDraft(draft)
+  }, [runId, applyDraft])
+
   // ── Script stats ──
   const words = useMemo(
     () => (transcript.trim() ? transcript.trim().split(/\s+/).length : 0),
@@ -278,9 +394,10 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     }
   }, [step])
 
-  // ── AI-studio status pill — polled every 12s while step 3 is current ──
+  // ── AI-studio status pill — polled every 5s while the images stage is
+  //    active (fresh login state while generation runs), 12s otherwise ──
   const imagesStageActive =
-    snap?.stages.find((s) => s.key === 'images')?.status === 'active' ?? false
+    snap?.stages.find((s) => s.key === 'images')?.status === 'active'
   const needBridge =
     (step === 3 && runId === null) ||
     (runId !== null &&
@@ -292,6 +409,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     if (!needBridge) return
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    const interval = imagesStageActive ? 5_000 : 12_000
     const tick = async () => {
       try {
         const res = await fetch('/api/flow-bridge/status', { cache: 'no-store' })
@@ -299,14 +417,14 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
       } catch {
         /* offline — the paused pill covers it once state is known */
       }
-      if (alive) timer = setTimeout(tick, 12_000)
+      if (alive) timer = setTimeout(tick, interval)
     }
     void tick()
     return () => {
       alive = false
       if (timer) clearTimeout(timer)
     }
-  }, [needBridge])
+  }, [needBridge, imagesStageActive])
 
   // ── Run snapshot polling (2.5s while live; up to 10 min past completion
   //    while the automatic publish is pending/seo/thumbnail) ──
@@ -344,6 +462,14 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
             publishRun(null)
             setSnap(null)
             setRunIdState(null)
+            // The wizard draft kept from the start comes back with it —
+            // explain the jump back to the steps instead of a silent blank.
+            if (loadWizardDraft()) {
+              toast({
+                title: 'That run expired',
+                description: 'Your script and choices are back in the wizard — start again when ready.'
+              })
+            }
           }
         }
       } catch {
@@ -496,6 +622,11 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     setWhenLocal('')
     setPrivacy('public')
     setStep(1)
+    try {
+      window.localStorage.removeItem(DRAFT_KEY)
+    } catch {
+      /* storage unavailable — ignore */
+    }
   }, [resetRun])
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -511,8 +642,16 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
       snap.settings.imageSource === 'flow' &&
       imagesStageActive &&
       (snap.status === 'running' || snap.status === 'awaiting_images') &&
-      bridge !== null &&
-      bridge.loginState !== 'ready'
+      bridge?.loginState === 'needs-login'
+    // Bridge alive but the login state is not probed yet → NEUTRAL
+    // "checking" state — never "paused"/manual-handoff messaging while
+    // Flow may actually be connected.
+    const aiChecking =
+      snap !== null &&
+      snap.settings.imageSource === 'flow' &&
+      imagesStageActive &&
+      (snap.status === 'running' || snap.status === 'awaiting_images') &&
+      (bridge === null || bridge.loginState === 'unknown')
 
     return (
       <motion.section
@@ -759,6 +898,23 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                             {st.detail}
                           </p>
                         )}
+                        {st.key === 'images' && active && snap && snap.live.images.total > 0 && (
+                          <div className="mt-2 flex items-center gap-3">
+                            <span className="shrink-0 text-[11px] font-medium tabular-nums text-neon">
+                              {snap.live.images.completed}/{snap.live.images.total} images
+                            </span>
+                            <Progress
+                              value={Math.min(
+                                100,
+                                Math.round(
+                                  (snap.live.images.completed / snap.live.images.total) * 100
+                                )
+                              )}
+                              aria-label={`Images generated: ${snap.live.images.completed} of ${snap.live.images.total}`}
+                              className="h-1.5 min-w-0 flex-1"
+                            />
+                          </div>
+                        )}
                       </div>
                       {errored && (
                         <span className="text-xs font-medium text-destructive">failed</span>
@@ -779,6 +935,12 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                   <Camera className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   The AI studio is paused — your video finishes with real photos automatically, so
                   nothing to do here.
+                </p>
+              )}
+              {aiChecking && (
+                <p className="flex items-start gap-2 rounded-lg border border-border/60 bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
+                  <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+                  Checking the AI studio… images start filling automatically once it responds.
                 </p>
               )}
             </CardContent>
@@ -972,7 +1134,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                     </ul>
                     {/* Live AI-studio status pill */}
                     <div className="mt-auto pt-2">
-                      {bridge === null ? (
+                      {bridge === null || bridge.loginState === 'unknown' ? (
                         <span className="inline-flex items-center gap-2 rounded-full border border-border/70 px-2.5 py-1 text-[11px] font-medium text-muted-foreground">
                           <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                           Checking the AI studio…
@@ -1023,16 +1185,19 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                   </button>
                 </div>
 
-                {/* One-time connect hint (only while paused) */}
-                {bridge !== null && bridge.loginState !== 'ready' && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('flow')}
-                    className="text-xs font-medium text-neon underline underline-offset-4 transition-colors hover:text-neon/80"
-                  >
-                    Connect the AI studio (one-time, ~2 min)
-                  </button>
-                )}
+                {/* One-time connect hint (only while actually paused — never
+                    while the login state is still being probed) */}
+                {bridge !== null &&
+                  bridge.loginState !== 'ready' &&
+                  bridge.loginState !== 'unknown' && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('flow')}
+                      className="text-xs font-medium text-neon underline underline-offset-4 transition-colors hover:text-neon/80"
+                    >
+                      Connect the AI studio (one-time, ~2 min)
+                    </button>
+                  )}
               </CardContent>
             </Card>
           )}

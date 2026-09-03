@@ -47,6 +47,7 @@ import fs from 'fs'
 import os from 'os'
 import path from 'path'
 import { execFile, execFileSync } from 'child_process'
+import * as q from './queue'
 
 const PORT = 3031
 const ROOT = import.meta.dir
@@ -120,6 +121,8 @@ interface Waiter {
 // Item statuses live in the SAME S.tasks registry the single-task API uses,
 // so GET /api/generate/:id + GET /api/image/:id work unchanged for callers.
 interface BatchJob {
+  /** v2 queue job this batch executes (null only for a pre-v2 in-flight batch) */
+  jobId: string | null
   /** ordered task ids — FIFO assignment maps landed images back to prompts */
   ids: string[]
   /** index of the next id that has not been submitted yet */
@@ -167,6 +170,25 @@ interface BridgeState {
   // last time a /api/control navigation ran (login / open-app / goto) — the
   // idle CPU guard must NOT blank a page the user is actively looking at
   lastUserNav?: number
+  // ── V2 SCALABLE QUEUE (Task 35) ──
+  /** users whose job an executor currently owns (the fairness gate) */
+  activeJobUsers?: Set<string>
+  /** scheduler interval started (cold boot; hot reload keeps it via globalThis) */
+  schedulerOn?: boolean
+  /** hot-reload-safe scheduler tick ref (always the newest module's fn) */
+  schedulerTick?: () => void
+  /** per-user pool contexts (NON-default users) — LRU-evicted, capped */
+  pool?: Map<string, PoolCtx>
+  /** whole-payload cache for /api/status (10k pollers → 1 build / 2.5s) */
+  statusCache?: { at: number; payload: Record<string, unknown> } | null
+}
+
+/** One per-user Chromium context in the multi-tenant pool (Task 35). */
+interface PoolCtx {
+  userId: string
+  context: BrowserContext
+  page: Page
+  lastUsed: number
 }
 
 const g = globalThis as unknown as { __flowBridge?: BridgeState }
@@ -198,6 +220,24 @@ const S: BridgeState = (g.__flowBridge ??= {
 if (S.batch === undefined) S.batch = null
 if (S.lastSessionProbe === undefined) S.lastSessionProbe = 0
 if (S.lastUserNav === undefined) S.lastUserNav = 0
+if (S.activeJobUsers === undefined) S.activeJobUsers = new Set<string>()
+if (S.pool === undefined) S.pool = new Map<string, PoolCtx>()
+if (S.statusCache === undefined) S.statusCache = null
+
+// Mode persistence (Task 35): a cold restart must not forget the operator's
+// simulation switch — otherwise a recovered sim job would launch real
+// browsers against Google. mode.txt survives restarts.
+const MODE_PATH = path.join(ROOT, 'mode.txt')
+if (!S.served) {
+  try {
+    if (fs.existsSync(MODE_PATH)) {
+      const m = fs.readFileSync(MODE_PATH, 'utf-8').trim()
+      if (m === 'simulation' || m === 'real') S.mode = m
+    }
+  } catch {
+    /* corrupt/missing — keep the default 'real' */
+  }
+}
 
 // Boot-time session hint: if a cookie-transfer session was saved earlier, its
 // email shows up in /api/status even before any browser launch.
@@ -678,6 +718,14 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
 }
 
 async function statusPayload(): Promise<Record<string, unknown>> {
+  // V2 response cache (Task 35): thousands of pollers → at most ONE expensive
+  // build per 2.5s (login probe + fingerprint + cookie sync). Rebuilds early
+  // whenever the login state was invalidated (loginCache.at = 0) or refreshed
+  // (at newer than the cache) — e.g. right after a cookie import.
+  const loginAt = S.loginCache?.at ?? 0
+  if (S.statusCache && Date.now() - S.statusCache.at < 2500 && loginAt !== 0 && loginAt < S.statusCache.at) {
+    return S.statusCache.payload
+  }
   let done = 0
   let failed = 0
   for (const t of S.tasks.values()) {
@@ -737,9 +785,10 @@ async function statusPayload(): Promise<Record<string, unknown>> {
   // Refresh session-cookies.json from the live profile at most every 10 min
   // (fire-and-forget + fully guarded — can never break this endpoint).
   void syncSessionCookiesIfHealthy()
-  return {
+  const payload = {
     ok: true,
     mode: S.mode,
+    v2: true, // the scalable queue API is available (POST /api/v2/batch …)
     browserRunning: !!(S.context && S.page),
     chromiumFound: !!findChromium(),
     pageUrl: S.page?.url() ?? null,
@@ -748,9 +797,17 @@ async function statusPayload(): Promise<Record<string, unknown>> {
     sessionEmail: S.sessionEmail ?? null,
     fingerprint,
     queue: { pending: S.queue.length, activeId: S.activeId, done, failed },
+    v2queue: q.queueStats([...(S.activeJobUsers ?? [])]),
+    pool: {
+      live: S.pool?.size ?? 0,
+      cap: Math.max(0, selNum('maxPoolContexts', 2)),
+      users: [...(S.pool?.keys() ?? [])]
+    },
     lastError: S.lastError,
     service: 'autotube-flow-bridge'
   }
+  S.statusCache = { at: Date.now(), payload }
+  return payload
 }
 
 // ─── cookie-transfer login (the datacenter-IP path to Google Flow) ───────────
@@ -820,13 +877,14 @@ function mapCookieEditorExport(arr: unknown[]): PwCookie[] {
   })
 }
 
-/** Clear Google cookies (domain-filtered; full clear fallback for old playwright). */
-async function clearGoogleCookies(): Promise<void> {
-  if (!S.context) return
+/** Clear Google cookies (domain-filtered; full clear fallback for old
+ *  playwright). Works on the default context OR any pool context. */
+async function clearGoogleCookies(ctx: BrowserContext | null = S.context): Promise<void> {
+  if (!ctx) return
   try {
-    await S.context.clearCookies({ domain: 'google.com' })
+    await ctx.clearCookies({ domain: 'google.com' })
   } catch {
-    await S.context.clearCookies() // acceptable — this is a dedicated profile
+    await ctx.clearCookies() // acceptable — this is a dedicated profile
   }
 }
 
@@ -983,12 +1041,12 @@ async function runSimulation(t: Task): Promise<void> {
 }
 
 // ─── generation — real Flow UI automation ────────────────────────────────────
-async function firstVisible(selectors: string[], timeoutMs: number): Promise<ElementHandle | null> {
+async function firstVisible(page: Page, selectors: string[], timeoutMs: number): Promise<ElementHandle | null> {
   const deadline = Date.now() + timeoutMs
   for (;;) {
     for (const s of selectors) {
       try {
-        const el = (await S.page!.$(s)) as ElementHandle | null
+        const el = (await page.$(s)) as ElementHandle | null
         if (el && (await el.isVisible().catch(() => false))) return el
       } catch {
         /* selector invalid for this page — try the next one */
@@ -1009,9 +1067,9 @@ function sniffImageExt(b64: string): string {
 }
 
 /** Snapshot every loaded, real <img> src on the page (tile detection). */
-async function snapshotImageSrcs(): Promise<Set<string>> {
+async function snapshotImageSrcs(page: Page): Promise<Set<string>> {
   try {
-    const srcs = (await S.page!.evaluate(() =>
+    const srcs = (await page.evaluate(() =>
       Array.from(document.images)
         .filter((i) => i.complete && i.naturalWidth > 4)
         .map((i) => i.currentSrc || i.src)
@@ -1035,9 +1093,9 @@ interface CapturedImage {
  * non-fatal: every failure is logged and the run continues (worst case Flow
  * produces video tiles whose poster frames still get captured).
  */
-async function ensureImageMode(): Promise<boolean> {
+async function ensureImageMode(page: Page): Promise<boolean> {
   try {
-    const pill = await S.page!.evaluate(() => {
+    const pill = await page.evaluate(() => {
       const match = (label: string): boolean =>
         /^(image|photo|still)s?\b/i.test(label) || /^(video|veo)\b/i.test(label)
       const walk = (el: Element): string | null => {
@@ -1068,7 +1126,7 @@ async function ensureImageMode(): Promise<boolean> {
     }
     if (/^(image|photo|still)/i.test(pill)) return true // already still-image
     // Open the mode menu by clicking the pill.
-    const opened = await S.page!.evaluate(() => {
+    const opened = await page.evaluate(() => {
       const match = (label: string): boolean => /^(video|veo)\b/i.test(label)
       const walk = (el: Element): HTMLElement | null => {
         const own = el.children.length === 0 ? (el.textContent ?? '').trim() : ''
@@ -1099,7 +1157,7 @@ async function ensureImageMode(): Promise<boolean> {
     if (!opened) return false
     await sleep(700)
     // Pick the "Image" option from the opened menu/listbox.
-    const picked = await S.page!.evaluate(() => {
+    const picked = await page.evaluate(() => {
       const opts = Array.from(
         document.querySelectorAll(
           '[role="menuitem"], [role="option"], [role="menuitemradio"], [role="menuitemcheckbox"], button, [role="button"]'
@@ -1121,7 +1179,7 @@ async function ensureImageMode(): Promise<boolean> {
     await sleep(700)
     if (!picked) {
       console.warn('[flow-bridge] image-mode: menu opened but no Image option matched')
-      await S.page!.keyboard.press('Escape').catch(() => undefined)
+      await page.keyboard.press('Escape').catch(() => undefined)
       return false
     }
     console.log(`[flow-bridge] image-mode: switched to "${picked}"`)
@@ -1234,11 +1292,11 @@ async function runReal(t: Task): Promise<void> {
 
   // STILL-IMAGE output (Task 33): Flow defaults to VIDEO output (minutes per
   // asset, wrong type for a slideshow). Best-effort, non-fatal switch.
-  await ensureImageMode()
+  await ensureImageMode(S.page!)
 
   // Snapshot the currently loaded tile images — the NEW generation is the
   // <img> that appears after submit and was not in this set.
-  const before = await snapshotImageSrcs()
+  const before = await snapshotImageSrcs(S.page!)
 
   // Optional mode pre-toggle (e.g. "ingredients / image mode") — best effort.
   for (const s of selList('ingredientToggleSelectors')) {
@@ -1253,7 +1311,7 @@ async function runReal(t: Task): Promise<void> {
     }
   }
 
-  const box = await firstVisible(selList('promptBoxSelectors'), 8000)
+  const box = await firstVisible(S.page!, selList('promptBoxSelectors'), 8000)
   if (!box) {
     throw new Error(
       "Flow's prompt box was not found — Flow's UI may have changed. Edit promptBoxSelectors in mini-services/flow-bridge/selectors.json, or drive Flow manually from the live view (downloads are still captured while a task waits)."
@@ -1278,7 +1336,7 @@ async function runReal(t: Task): Promise<void> {
   await S.page.keyboard.press('Enter')
 
   // Also try an explicit submit button (Enter is usually enough, but be safe).
-  const btn = await firstVisible(selList('submitButtonSelectors'), 2500)
+  const btn = await firstVisible(S.page!, selList('submitButtonSelectors'), 2500)
   if (btn) {
     try {
       await btn.click({ timeout: 3000 })
@@ -1324,10 +1382,10 @@ async function runReal(t: Task): Promise<void> {
 // the LAST image's generation time — instead of N × full generation.
 
 /** In-page byte fetch of an <img> src → base64 (same-origin blob/https). */
-async function fetchImageB64(url: string): Promise<string | null> {
-  if (!S.page) return null
+async function fetchImageB64(page: Page | null, url: string): Promise<string | null> {
+  if (!page) return null
   try {
-    const b64 = (await S.page.evaluate(async (u: string) => {
+    const b64 = (await page.evaluate(async (u: string) => {
       try {
         const res = await fetch(u, { credentials: 'include' })
         if (!res.ok) return null
@@ -1353,9 +1411,9 @@ async function fetchImageB64(url: string): Promise<string | null> {
 }
 
 /** One rapid-fire submission: focus box → type → Enter (NO wait for the image). */
-async function submitPromptOnce(prompt: string): Promise<boolean> {
-  if (!S.page) return false
-  const box = await firstVisible(selList('promptBoxSelectors'), 6000)
+async function submitPromptOnce(page: Page | null, prompt: string): Promise<boolean> {
+  if (!page) return false
+  const box = await firstVisible(page, selList('promptBoxSelectors'), 6000)
   if (!box) return false
   try {
     await box.click({ timeout: 5000 })
@@ -1371,21 +1429,21 @@ async function submitPromptOnce(prompt: string): Promise<boolean> {
     await box.fill(prompt, { timeout: 5000 })
   } catch {
     try {
-      await S.page.keyboard.press('Control+A')
-      await S.page.keyboard.press('Delete')
-      await S.page.keyboard.type(prompt, { delay: 4 })
+      await page.keyboard.press('Control+A')
+      await page.keyboard.press('Delete')
+      await page.keyboard.type(prompt, { delay: 4 })
     } catch {
       return false
     }
   }
   await sleep(selNum('batchSettleMs', 350))
   try {
-    await S.page.keyboard.press('Enter')
+    await page.keyboard.press('Enter')
   } catch {
     return false
   }
   // Explicit submit button (Enter is usually enough; be safe, never blocking).
-  const btn = await firstVisible(selList('submitButtonSelectors'), 1500)
+  const btn = await firstVisible(page, selList('submitButtonSelectors'), 1500)
   if (btn) {
     try {
       await btn.click({ timeout: 2500 })
@@ -1398,11 +1456,11 @@ async function submitPromptOnce(prompt: string): Promise<boolean> {
 
 /** Harvest pass: every NEW real tile on the page is fetched in-page and
  *  assigned FIFO to the oldest submitted-but-imageless task. */
-async function collectPass(job: BatchJob): Promise<void> {
-  if (!S.page) return
+async function collectPass(page: Page | null, job: BatchJob): Promise<void> {
+  if (!page) return
   let srcs: string[] = []
   try {
-    srcs = (await S.page.evaluate(() =>
+    srcs = (await page.evaluate(() =>
       Array.from(document.images)
         .filter((i) => i.complete && i.naturalWidth > 200 && (i.currentSrc || i.src))
         .map((i) => i.currentSrc || i.src)
@@ -1413,7 +1471,7 @@ async function collectPass(job: BatchJob): Promise<void> {
   for (const src of srcs) {
     if (job.seen.has(src)) continue
     job.seen.add(src)
-    const b64 = await fetchImageB64(src)
+    const b64 = await fetchImageB64(page, src)
     if (!b64) continue // spinner/placeholder or failed fetch — discard (never retried)
     // FIFO: first task in submission order still waiting for its image.
     const target = job.ids
@@ -1429,6 +1487,11 @@ async function collectPass(job: BatchJob): Promise<void> {
       target.ext = ext
       target.status = 'done'
       target.doneAt = Date.now()
+      // V2 write-through mirror: the queue DB is the durable source of truth
+      if (job.jobId) {
+        q.itemDone(target.id, file, ext)
+        q.touchJobProgress(job.jobId)
+      }
       const done = job.ids.filter((i) => S.tasks.get(i)?.status === 'done').length
       console.log(
         `[flow-bridge] batch: image ${target.id} captured (${done}/${job.ids.length})`
@@ -1442,6 +1505,10 @@ async function collectPass(job: BatchJob): Promise<void> {
 async function runBatch(): Promise<void> {
   const job = S.batch
   if (!job) return
+  // V2 (Task 35): this batch executes a persistent queue job — every state
+  // change mirrors into SQLite so progress survives restarts, /api/v2/job/*
+  // reads are cheap, and the stall watchdog can see live progress.
+  const jobId = job.jobId
 
   // ── SIMULATION: fast placeholder frames, no browser needed ──
   if (S.mode === 'simulation') {
@@ -1459,21 +1526,26 @@ async function runBatch(): Promise<void> {
       }
     }
     job.phase = 'submitting'
+    if (jobId) q.setJobPhase(jobId, 'submitting')
     for (const id of job.ids) {
       if (job.stopped) break
       const t = S.tasks.get(id)
       if (!t || t.status === 'done' || t.status === 'error') continue
       t.status = 'running'
+      if (jobId) q.itemSubmitted(id)
       try {
         await runSimulation(t)
         t.status = 'done'
+        if (jobId) q.itemDone(id, t.file ?? '', t.ext ?? 'jpg')
       } catch (err) {
         t.status = 'error'
         t.error = err instanceof Error ? err.message : String(err)
+        if (jobId) q.itemError(id, t.error)
       }
       await sleep(250)
     }
     job.phase = 'done'
+    if (jobId) q.finishJob(jobId, 'done')
     S.batch = null
     return
   }
@@ -1521,8 +1593,8 @@ async function runBatch(): Promise<void> {
         }
       }
     }
-    await ensureImageMode()
-    job.seen = await snapshotImageSrcs()
+    await ensureImageMode(S.page!)
+    job.seen = await snapshotImageSrcs(S.page!)
     job.deadline = Math.max(job.deadline, Date.now() + 60_000)
     console.log(`[flow-bridge] batch START — ${job.ids.length} prompts, rapid-fire mode`)
 
@@ -1531,6 +1603,32 @@ async function runBatch(): Promise<void> {
     let consecutiveBoxFails = 0
     for (;;) {
       if (job.stopped) break
+
+      // 0) v2 queue appends: items that joined this job since the last pass
+      //    merge into the live batch (chunked submissions / multi-run merges).
+      if (jobId) {
+        const fresh = q
+          .pendingItems(jobId)
+          .map((r) => r.task_id)
+          .filter((tid) => !job.ids.includes(tid))
+        if (fresh.length > 0) {
+          for (const tid of fresh) {
+            const row = q.itemRow(tid)
+            if (row && !S.tasks.get(tid)) {
+              S.tasks.set(tid, {
+                id: tid,
+                prompt: row.prompt,
+                status: 'queued',
+                mode: S.mode,
+                createdAt: row.created_at
+              })
+            }
+            job.ids.push(tid)
+          }
+          job.terminalPolls = 0
+          console.log(`[flow-bridge] batch APPEND (v2 queue) — +${fresh.length} → ${job.ids.length} total`)
+        }
+      }
 
       // 1) submit every not-yet-submitted item (late appends included)
       while (job.submitIdx < job.ids.length) {
@@ -1545,14 +1643,16 @@ async function runBatch(): Promise<void> {
           let submitted = false
           const retries = Math.max(1, selNum('batchSubmitRetries', 3))
           for (let r = 0; r < retries && !submitted && !job.stopped; r++) {
-            submitted = await submitPromptOnce(t.prompt)
+            submitted = await submitPromptOnce(S.page, t.prompt)
             if (!submitted) await sleep(1500)
           }
           if (submitted) {
             t.status = 'running'
+            if (jobId) q.itemSubmitted(id)
             consecutiveBoxFails = 0
             // each submission gets its own landing window
             job.deadline = Math.max(job.deadline, Date.now() + selNum('batchItemCollectMs', 150_000))
+            if (jobId) q.extendDeadline(jobId, job.deadline)
             console.log(
               `[flow-bridge] batch: submitted ${id} (${job.submitIdx + 1}/${job.ids.length}) — "${t.prompt.slice(0, 60)}…"`
             )
@@ -1560,6 +1660,7 @@ async function runBatch(): Promise<void> {
             t.status = 'error'
             t.error =
               "Flow's prompt box was not found — Flow's UI may have changed (or the session ended). Edit promptBoxSelectors in mini-services/flow-bridge/selectors.json."
+            if (jobId) q.itemError(id, t.error)
             consecutiveBoxFails++
           }
         }
@@ -1578,7 +1679,7 @@ async function runBatch(): Promise<void> {
       }
 
       // 2) harvest freshly-landed tiles
-      await collectPass(job)
+      await collectPass(S.page, job)
 
       // 3) terminal check (with a short grace so late appends still join)
       const pending = job.ids.filter((id) => {
@@ -1595,6 +1696,7 @@ async function runBatch(): Promise<void> {
       // 4) phase + deadlines — the hard cap SCALES with the batch size (a
       // 250-image run at Flow's natural pace needs an hour, not 15 minutes).
       job.phase = job.submitIdx >= job.ids.length ? 'collecting' : 'submitting'
+      if (jobId) q.setJobPhase(jobId, job.phase)
       const hardCap = Math.max(
         selNum('batchMaxMs', 900_000),
         120_000 + job.ids.length * 15_000
@@ -1605,6 +1707,7 @@ async function runBatch(): Promise<void> {
           if (t) {
             t.status = 'error'
             t.error = 'Timed out waiting for this image to land in Flow (batch deadline).'
+            if (jobId) q.itemError(id, t.error)
           }
         }
         console.warn(
@@ -1615,6 +1718,7 @@ async function runBatch(): Promise<void> {
       await sleep(selNum('batchPollMs', 700))
     }
     job.phase = 'done'
+    if (jobId) q.finishJob(jobId, 'done')
     const done = job.ids.filter((id) => S.tasks.get(id)?.status === 'done').length
     console.log(`[flow-bridge] batch DONE — ${done}/${job.ids.length} images in ${Math.round((Date.now() - job.startedAt) / 1000)}s`)
   } catch (err) {
@@ -1626,12 +1730,544 @@ async function runBatch(): Promise<void> {
       if (t && t.status !== 'done' && t.status !== 'error') {
         t.status = 'error'
         t.error = job.error
+        if (jobId) q.itemError(id, t.error)
       }
     }
+    if (jobId) q.setJobPhase(jobId, 'error', job.error)
     S.lastError = job.error
     console.warn(`[flow-bridge] batch FAILED: ${job.error.slice(0, 200)}`)
   } finally {
     S.batch = null // the next batch may start immediately
+  }
+}
+
+// ─── V2 SCHEDULER · WATCHDOG · MULTI-TENANT POOL (Task 35 — 10k users) ───────
+//
+// The scale half wrapped around the rapid-fire engine:
+//   • SCHEDULER (400ms tick): claims the next queued job with PER-USER
+//     fairness (one active job per user — a 250-image run only occupies ITS
+//     owner's executor; everyone else flows in parallel).
+//   • WATCHDOG: a job with ZERO progress (no submissions, no images) for
+//     jobStallMs fails its pending items HONESTLY → the app's autoFallback
+//     finishes the video with real photos. Closes the live-observed "0/22 for
+//     minutes while the bridge is up" gap: the engine used to grind silently.
+//   • POOL: non-default users each get their OWN Chromium context (their own
+//     Google Flow account via sessions/{userId}.json) — LRU-evicted when
+//     idle, capped by selectors.json maxPoolContexts. Horizontal scale = one
+//     context per connected account; raise the cap as RAM allows.
+//
+// The default user keeps the battle-tested persistent-profile engine (live
+// view, sign-in healing, cookie dance) — zero behavior change for them.
+
+function startScheduler(): void {
+  if (S.schedulerOn) return
+  S.schedulerOn = true
+  setInterval(() => {
+    try {
+      ;(S.schedulerTick ?? schedulerTick)()
+    } catch (err) {
+      console.warn('[flow-bridge] scheduler tick failed:', err instanceof Error ? err.message : String(err))
+    }
+  }, 400)
+  console.log('[flow-bridge] v2 scheduler online — 400ms fairness tick, watchdog armed')
+}
+
+function schedulerTick(): void {
+  // 1) STALL WATCHDOG (default-engine jobs — pool jobs watch in-loop)
+  const live = S.batch
+  if (live?.jobId) {
+    const row = q.jobRow(live.jobId)
+    if (row && (row.phase === 'submitting' || row.phase === 'collecting')) {
+      const stallMs = Math.max(60_000, selNum('jobStallMs', 150_000))
+      const lastProgress = Math.max(row.last_progress_at ?? 0, live.startedAt)
+      if (Date.now() - lastProgress > stallMs) {
+        const msg =
+          'Google Flow generation stalled — the session likely ended or the account hit its quota. Reconnect Google Flow; this run can still finish with real photos.'
+        const pending = q.pendingItems(live.jobId)
+        for (const it of pending) {
+          const t = S.tasks.get(it.task_id)
+          if (t && t.status !== 'done' && t.status !== 'error') {
+            t.status = 'error'
+            t.error = msg
+          }
+          q.itemError(it.task_id, msg)
+        }
+        q.setJobPhase(live.jobId, 'stalled', msg)
+        live.stopped = true // the engine loop exits gracefully
+        S.lastError = msg
+        console.warn(
+          `[flow-bridge] WATCHDOG: job ${live.jobId.slice(0, 12)} stalled — ${pending.length} pending items failed honestly (app autoFallback takes over)`
+        )
+      }
+    }
+  }
+
+  // 2) POOL LRU — idle per-user contexts free their RAM
+  const idleMs = Math.max(60_000, selNum('poolIdleCloseMs', 600_000))
+  for (const [uid, ctx] of S.pool ?? new Map<string, PoolCtx>()) {
+    if (Date.now() - ctx.lastUsed > idleMs && !q.executingJobFor(uid)) {
+      console.log(`[flow-bridge] pool LRU: closing the idle context for user "${uid}"`)
+      S.pool?.delete(uid)
+      void ctx.context.close().catch(() => {})
+    }
+  }
+
+  // 3) CLAIM — the fairness gate (one executor per user)
+  const active = S.activeJobUsers ?? new Set<string>()
+  const claim = q.claimNextJob(active)
+  if (!claim) return
+  active.add(claim.user_id)
+  if (claim.user_id === 'default') {
+    void runDefaultJob(claim).catch((err) => console.warn('[flow-bridge] default job crashed:', err))
+  } else {
+    void runPoolJob(claim)
+      .catch((err) => console.warn('[flow-bridge] pool job crashed:', err))
+      .finally(() => active.delete(claim.user_id))
+  }
+}
+
+/** Execute a queued job on the DEFAULT engine (persistent profile + live view). */
+async function runDefaultJob(row: q.QueueJobRow): Promise<void> {
+  const active = S.activeJobUsers ?? new Set<string>()
+  // busy engine → hand the job back to the queue (the claim gate normally
+  // prevents this; the guard survives hot-reload edge cases)
+  if (S.batch && ['starting', 'submitting', 'collecting'].includes(S.batch.phase)) {
+    q.setJobPhase(row.job_id, 'queued')
+    return
+  }
+  active.add('default')
+  try {
+    const items = q.pendingItems(row.job_id)
+    if (items.length === 0) {
+      q.finishJob(row.job_id, 'done')
+      return
+    }
+    // mirror the job's items into the live engine registry
+    for (const it of items) {
+      const known = S.tasks.get(it.task_id)
+      if (known && (known.status === 'done' || known.status === 'running')) continue
+      S.tasks.set(it.task_id, {
+        id: it.task_id,
+        prompt: it.prompt,
+        status: 'queued',
+        mode: S.mode,
+        createdAt: it.created_at
+      })
+    }
+    S.batch = {
+      jobId: row.job_id,
+      ids: items.map((i) => i.task_id),
+      submitIdx: 0,
+      phase: 'starting',
+      startedAt: Date.now(),
+      deadline: Math.max(row.deadline_at, Date.now() + 90_000),
+      seen: new Set<string>(),
+      terminalPolls: 0,
+      stopped: false
+    }
+    q.setJobPhase(row.job_id, 'starting')
+    await runBatch()
+  } finally {
+    active.delete('default')
+  }
+}
+
+/** Shared enqueue: SQLite job + (default user) the live-engine mirror.
+ *  NEVER blocks on the browser — O(1) writes, the scheduler does the rest. */
+function enqueueForUser(userId: string, clean: Array<{ id: string; prompt: string }>): q.EnqueueResult {
+  const r = q.enqueueBatch(userId, clean, 0)
+  if (userId === 'default') {
+    // mirror into S.tasks so the engine can walk the items
+    for (const it of clean) {
+      const known = S.tasks.get(it.id)
+      if (known && (known.status === 'done' || known.status === 'queued' || known.status === 'running')) continue
+      S.tasks.set(it.id, {
+        id: it.id,
+        prompt: it.prompt,
+        status: 'queued',
+        mode: S.mode,
+        createdAt: Date.now()
+      })
+    }
+    const liveBatch = S.batch && ['starting', 'submitting', 'collecting'].includes(S.batch.phase) ? S.batch : null
+    const liveRow = liveBatch?.jobId ? q.jobRow(liveBatch.jobId) : null
+    const mergeable = !!(liveBatch && (!liveRow || !['done', 'error', 'stalled', 'canceled'].includes(liveRow.phase)))
+    if (mergeable && liveBatch) {
+      for (const it of clean) {
+        const t = S.tasks.get(it.id)
+        if (t && (t.status === 'queued' || t.status === 'running') && !liveBatch.ids.includes(it.id)) {
+          liveBatch.ids.push(it.id)
+        }
+      }
+      liveBatch.deadline = Math.max(
+        liveBatch.deadline,
+        Math.min(Date.now() + 90_000 + 60_000 * clean.length, liveBatch.startedAt + selNum('batchMaxMs', 900_000))
+      )
+      liveBatch.terminalPolls = 0
+      console.log(`[flow-bridge] batch MERGE — +${clean.length} items → ${liveBatch.ids.length} total`)
+    } else if (!liveBatch) {
+      const row = q.jobRow(r.jobId)
+      if (row) void runDefaultJob(row).catch(() => {})
+    } else {
+      // the engine is winding down (watchdog/terminal) — the job stays queued
+      // and the scheduler dispatches it the moment the engine frees
+      console.log(`[flow-bridge] engine winding down — job ${r.jobId.slice(0, 12)} waits for the scheduler`)
+    }
+  }
+  return r
+}
+
+/** Task-shaped view of a queue row (post-restart lookups). */
+function qTaskFallback(id: string): Task | null {
+  const row = q.itemRow(id)
+  if (!row) return null
+  return {
+    id: row.task_id,
+    prompt: row.prompt,
+    status: row.status as Task['status'],
+    error: row.error ?? undefined,
+    file: row.file ?? undefined,
+    ext: row.ext ?? undefined,
+    mode: 'real',
+    createdAt: row.created_at,
+    doneAt: row.done_at ?? undefined
+  }
+}
+
+const POOL_GOOGLE_SESSION_NAMES = new Set([
+  'SID',
+  '__Secure-1SID',
+  'HSID',
+  'SSID',
+  'SAPISID',
+  '__Secure-1PAPISID',
+  '__Secure-3PAPISID',
+  'SIDCC',
+  '__Secure-1SIDCC',
+  '__Secure-3SIDCC'
+])
+
+/** Launch (or reuse) the per-user pool context. */
+async function ensurePoolPage(userId: string, forceCookies?: PwCookie[]): Promise<PoolCtx> {
+  const existing = S.pool?.get(userId)
+  if (existing) return existing
+  const cap = Math.max(0, selNum('maxPoolContexts', 2))
+  if (cap === 0) {
+    throw new Error('The multi-account pool is disabled on this bridge (maxPoolContexts = 0) — only the default Flow account runs jobs.')
+  }
+  while ((S.pool?.size ?? 0) >= cap) {
+    let oldest: PoolCtx | null = null
+    for (const c of S.pool?.values() ?? []) if (!oldest || c.lastUsed < oldest.lastUsed) oldest = c
+    if (!oldest) break
+    S.pool?.delete(oldest.userId)
+    await oldest.context.close().catch(() => {})
+  }
+  const exe = findChromium()
+  if (!exe) throw new Error('No Chromium binary found for pool contexts.')
+  const dir = path.join(ROOT, 'pool-profiles', `u-${userId}`)
+  fs.mkdirSync(dir, { recursive: true })
+  console.log(`[flow-bridge] pool: launching the context for user "${userId}"`)
+  const context = await chromium.launchPersistentContext(dir, {
+    headless: true,
+    executablePath: exe,
+    viewport: VIEWPORT,
+    acceptDownloads: false,
+    userAgent: selStr('userAgentOverride', hardenUserAgent(exe)),
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--disable-blink-features=AutomationControlled']
+  })
+  try {
+    await context.addInitScript(() => {
+      try {
+        Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined, configurable: true })
+      } catch {
+        /* non-fatal */
+      }
+    })
+  } catch {
+    /* non-fatal */
+  }
+  const page = context.pages()[0] ?? (await context.newPage())
+  context.on('close', () => {
+    S.pool?.delete(userId)
+  })
+  // session restore — same stale-inject guard as the default profile
+  try {
+    const inject = forceCookies ?? (q.loadUserSession(userId)?.cookies as PwCookie[] | undefined)
+    if (inject && inject.length > 0) {
+      const hasFresher = forceCookies
+        ? false
+        : (await context.cookies()).some(
+            (c) => typeof c.domain === 'string' && c.domain.includes('google') && POOL_GOOGLE_SESSION_NAMES.has(c.name)
+          )
+      if (hasFresher) {
+        console.log(`[flow-bridge] pool: profile for "${userId}" already holds a session — skipped the stale re-inject`)
+      } else {
+        await clearGoogleCookies(context)
+        await context.addCookies(inject)
+        console.log(`[flow-bridge] pool: injected the saved session for user "${userId}" (${inject.length} cookies)`)
+      }
+    }
+  } catch (err) {
+    console.warn(`[flow-bridge] pool: cookie restore for "${userId}" skipped:`, err instanceof Error ? err.message : String(err))
+  }
+  const entry: PoolCtx = { userId, context, page, lastUsed: Date.now() }
+  S.pool?.set(userId, entry)
+  return entry
+}
+
+/** Execute a job on the user's OWN pool context (their own Flow account). */
+async function runPoolJob(row: q.QueueJobRow): Promise<void> {
+  q.setJobPhase(row.job_id, 'starting')
+  // SIMULATION: fast placeholders, no browser (mirrors the default engine's
+  // sim path — verifies the whole v2 queue without touching Google).
+  if (S.mode === 'simulation') {
+    q.setJobPhase(row.job_id, 'submitting')
+    for (;;) {
+      const items = q.pendingItems(row.job_id)
+      if (items.length === 0) break
+      const it = items[0]
+      const t: Task = S.tasks.get(it.task_id) ?? {
+        id: it.task_id,
+        prompt: it.prompt,
+        status: 'queued',
+        mode: 'simulation',
+        createdAt: it.created_at
+      }
+      t.status = 'running'
+      S.tasks.set(it.task_id, t)
+      q.itemSubmitted(it.task_id)
+      try {
+        await runSimulation(t)
+        t.status = 'done'
+        q.itemDone(it.task_id, t.file ?? '', t.ext ?? 'jpg')
+      } catch (err) {
+        t.status = 'error'
+        t.error = err instanceof Error ? err.message : String(err)
+        q.itemError(it.task_id, t.error)
+      }
+      await sleep(250)
+    }
+    q.finishJob(row.job_id, 'done')
+    return
+  }
+  const job: BatchJob = {
+    jobId: row.job_id,
+    ids: [],
+    submitIdx: 0,
+    phase: 'starting',
+    startedAt: Date.now(),
+    deadline: Math.max(row.deadline_at, Date.now() + 90_000),
+    seen: new Set<string>(),
+    terminalPolls: 0,
+    stopped: false
+  }
+  try {
+    const ctx = await ensurePoolPage(row.user_id)
+    ctx.lastUsed = Date.now()
+    const sess = q.loadUserSession(row.user_id)
+    const projectUrl = sess?.projectUrl ?? selStr('flowProjectUrl', '')
+    let url = ctx.page.url() ?? ''
+    if (!url.includes('flow.google.com/project')) {
+      if (!projectUrl) {
+        throw new Error(`No Flow project URL saved for user "${row.user_id}" — re-import their cookies with projectUrl.`)
+      }
+      await withTimeout(
+        ctx.page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+        35_000,
+        `opening user ${row.user_id}'s Flow project`
+      )
+      url = ctx.page.url() ?? ''
+    }
+    if (/flow\.google\.com\/about/.test(url) || url.includes('accounts.google.com')) {
+      throw new Error(`The Flow session for user "${row.user_id}" is signed out — re-import their Cookie-Editor export.`)
+    }
+    await ensureImageMode(ctx.page)
+    job.seen = await snapshotImageSrcs(ctx.page)
+    console.log(`[flow-bridge] pool job ${row.job_id.slice(0, 12)} START (user ${row.user_id}) — rapid-fire mode`)
+    job.phase = 'submitting'
+    q.setJobPhase(row.job_id, 'submitting')
+
+    let consecutiveBoxFails = 0
+    for (;;) {
+      if (job.stopped) break
+      // v2 appends join live
+      for (const pr of q.pendingItems(row.job_id)) {
+        if (!job.ids.includes(pr.task_id)) {
+          if (!S.tasks.get(pr.task_id)) {
+            S.tasks.set(pr.task_id, {
+              id: pr.task_id,
+              prompt: pr.prompt,
+              status: 'queued',
+              mode: 'real',
+              createdAt: pr.created_at
+            })
+          }
+          job.ids.push(pr.task_id)
+          job.terminalPolls = 0
+        }
+      }
+      // submit
+      while (job.submitIdx < job.ids.length) {
+        if (job.stopped) break
+        const id = job.ids[job.submitIdx]
+        const t = S.tasks.get(id)
+        if (!t || t.status === 'done' || t.status === 'error') {
+          job.submitIdx++
+          continue
+        }
+        if (t.status === 'queued') {
+          let submitted = false
+          const retries = Math.max(1, selNum('batchSubmitRetries', 3))
+          for (let r = 0; r < retries && !submitted && !job.stopped; r++) {
+            submitted = await submitPromptOnce(ctx.page, t.prompt)
+            if (!submitted) await sleep(1500)
+          }
+          if (submitted) {
+            t.status = 'running'
+            q.itemSubmitted(id)
+            consecutiveBoxFails = 0
+            job.deadline = Math.max(job.deadline, Date.now() + selNum('batchItemCollectMs', 150_000))
+            q.extendDeadline(row.job_id, job.deadline)
+          } else {
+            t.status = 'error'
+            t.error = "The Flow prompt box was not found for this user's session."
+            q.itemError(id, t.error)
+            consecutiveBoxFails++
+          }
+        }
+        job.submitIdx++
+        await sleep(selNum('batchSettleMs', 350))
+        if (consecutiveBoxFails >= 3) {
+          throw new Error(`The Flow session for user "${row.user_id}" ended mid-batch — re-import their cookies.`)
+        }
+      }
+      await collectPass(ctx.page, job)
+      job.phase = job.submitIdx >= job.ids.length ? 'collecting' : 'submitting'
+      q.setJobPhase(row.job_id, job.phase)
+      ctx.lastUsed = Date.now()
+
+      const pending = job.ids.filter((id) => {
+        const t = S.tasks.get(id)
+        return t && t.status !== 'done' && t.status !== 'error'
+      })
+      if (pending.length === 0) {
+        job.terminalPolls++
+        if (job.terminalPolls >= Math.max(2, selNum('batchGracePolls', 5))) break
+      } else {
+        job.terminalPolls = 0
+      }
+
+      // in-loop stall watchdog (mirrors the scheduler's default-engine one)
+      const rowNow = q.jobRow(row.job_id)
+      const stallMs = Math.max(60_000, selNum('jobStallMs', 150_000))
+      if (rowNow?.last_progress_at && job.submitIdx >= job.ids.length && Date.now() - rowNow.last_progress_at > stallMs) {
+        const msg = `Google Flow generation stalled for user "${row.user_id}" — the session likely ended or the quota is exhausted.`
+        for (const id of pending) {
+          const t = S.tasks.get(id)
+          if (t) {
+            t.status = 'error'
+            t.error = msg
+          }
+          q.itemError(id, msg)
+        }
+        q.setJobPhase(row.job_id, 'stalled', msg)
+        job.stopped = true
+        break
+      }
+
+      const hardCap = Math.max(selNum('batchMaxMs', 900_000), 120_000 + job.ids.length * 15_000)
+      if (Date.now() > Math.min(job.deadline, job.startedAt + hardCap)) {
+        for (const id of pending) {
+          const t = S.tasks.get(id)
+          if (t) {
+            t.status = 'error'
+            t.error = 'Timed out waiting for this image (pool batch deadline).'
+          }
+          q.itemError(id, 'Timed out waiting for this image (pool batch deadline).')
+        }
+        break
+      }
+      await sleep(selNum('batchPollMs', 700))
+    }
+    q.finishJob(row.job_id, 'done')
+    const done = job.ids.filter((id) => S.tasks.get(id)?.status === 'done').length
+    console.log(`[flow-bridge] pool job ${row.job_id.slice(0, 12)} DONE — ${done}/${job.ids.length} images`)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    q.failPendingItems(row.job_id, msg)
+    q.setJobPhase(row.job_id, 'error', msg)
+    console.warn(`[flow-bridge] pool job ${row.job_id.slice(0, 12)} FAILED: ${msg.slice(0, 200)}`)
+  }
+}
+
+/** POST /api/cookies with userId — the multi-tenant import (that user's OWN
+ *  Google account): save → launch their pool context → verify → their project. */
+async function importUserCookies(userId: string, mapped: PwCookie[], projectUrlRaw: unknown): Promise<Response> {
+  const projectUrl =
+    typeof projectUrlRaw === 'string' && projectUrlRaw.startsWith('https://flow.google.com/') ? projectUrlRaw : null
+  try {
+    // a live context for this user holds the OLD (now stale) session — close it
+    const old = S.pool?.get(userId)
+    if (old) {
+      S.pool?.delete(userId)
+      await old.context.close().catch(() => {})
+    }
+    q.saveUserSession(userId, { email: null, projectUrl, savedAt: Date.now(), cookies: mapped })
+    const ctx = await ensurePoolPage(userId, mapped)
+    await withTimeout(
+      ctx.page.goto('https://www.google.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+      45_000,
+      `activating user ${userId}'s cookies on google.com`
+    )
+    await sleep(2500)
+    const probe = await withTimeout(
+      ctx.page.evaluate(() => {
+        const text = document.body ? document.body.innerText : ''
+        const m = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.exec(text)
+        return {
+          email: m ? m[0] : null,
+          signOut: !!document.querySelector('a[href*="Sign out"]'),
+          accountChip: !!document.querySelector('[aria-label*="Google Account" i]')
+        }
+      }),
+      12_000,
+      `reading user ${userId}'s Google account state`
+    )
+    const email = probe && typeof probe.email === 'string' && probe.email ? probe.email : null
+    if (email || probe?.signOut || probe?.accountChip) {
+      q.saveUserSession(userId, { email, projectUrl, savedAt: Date.now(), cookies: mapped })
+      if (projectUrl) {
+        try {
+          await withTimeout(
+            ctx.page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+            40_000,
+            `opening user ${userId}'s Flow project`
+          )
+        } catch {
+          /* non-fatal — the cookies are the win */
+        }
+      }
+      console.log(`[flow-bridge] multi-tenant cookie transfer SUCCEEDED — user "${userId}" logged in as ${email ?? '(account chip)'}`)
+      return json({ ok: true, loginState: 'ready', email, userId })
+    }
+    // rejected — clean the dead cookies, keep the bridge healthy
+    try {
+      await clearGoogleCookies(ctx.context)
+    } catch {
+      /* best effort */
+    }
+    S.pool?.delete(userId)
+    await ctx.context.close().catch(() => {})
+    return json(
+      {
+        ok: false,
+        error: `Google rejected this cookie export for user "${userId}". Have them re-export from their signed-in flow.google.com tab (exports expire ~2 hours) and paste the fresh result.`
+      },
+      400
+    )
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return json({ ok: false, error: `Cookie import for user "${userId}" failed: ${msg.slice(0, 200)}` }, 500)
   }
 }
 
@@ -1764,6 +2400,14 @@ async function handleRequest(req: Request): Promise<Response> {
     }
     const validationError = validateCookieExport(arr)
     if (validationError) return json({ ok: false, error: validationError }, 400)
+    // MULTI-TENANT (Task 35): a userId routes the export to that user's OWN
+    // Flow account (pool context + sessions/{userId}.json). No userId → the
+    // default persistent-profile dance (unchanged).
+    const bodyObj = (body ?? {}) as Record<string, unknown>
+    const userId = bodyObj && typeof bodyObj === 'object' ? q.sanitizeUserId(bodyObj.userId) : null
+    if (userId && userId !== 'default') {
+      return await importUserCookies(userId, mapCookieEditorExport(arr), bodyObj.projectUrl)
+    }
     return await importCookies(mapCookieEditorExport(arr))
   }
 
@@ -1908,6 +2552,11 @@ async function handleRequest(req: Request): Promise<Response> {
         const mode = String(body.mode ?? '')
         if (mode !== 'simulation' && mode !== 'real') return json({ error: "mode must be 'simulation' or 'real'." }, 400)
         S.mode = mode
+        try {
+          fs.writeFileSync(MODE_PATH, mode)
+        } catch {
+          /* best effort — in-memory mode still works */
+        }
         console.log(`[flow-bridge] mode switched to ${mode}`)
         return json({ ok: true, mode: S.mode })
       }
@@ -1932,40 +2581,22 @@ async function handleRequest(req: Request): Promise<Response> {
     if (!prompt || prompt.length > 4000) return json({ error: 'prompt required (max 4000 chars).' }, 400)
 
     const existing = S.tasks.get(id)
-    if (existing && existing.status === 'done') {
+    const dbExisting = q.itemRow(id)
+    if ((existing && existing.status === 'done') || dbExisting?.status === 'done') {
       return json({ ok: true, alreadyDone: true })
     }
-    if (existing && (existing.status === 'queued' || existing.status === 'running')) {
+    if (
+      (existing && (existing.status === 'queued' || existing.status === 'running')) ||
+      (dbExisting && (dbExisting.status === 'queued' || dbExisting.status === 'running'))
+    ) {
       return json({ ok: true, alreadyQueued: true })
     }
-    S.tasks.set(id, {
-      id,
-      prompt,
-      status: 'queued',
-      mode: S.mode,
-      createdAt: Date.now()
-    })
 
-    // RAPID-FIRE MERGE (Task 34): a single task arriving while a batch is
-    // live joins THE BATCH — never the sequential worker (two writers on one
-    // Flow tab would fight over the prompt box).
-    const active =
-      S.batch && ['starting', 'submitting', 'collecting'].includes(S.batch.phase)
-        ? S.batch
-        : null
-    if (active) {
-      if (!active.ids.includes(id)) active.ids.push(id)
-      active.deadline = Math.max(
-        active.deadline,
-        Math.min(Date.now() + 90_000, active.startedAt + selNum('batchMaxMs', 900_000))
-      )
-      active.terminalPolls = 0
-      return json({ ok: true, merged: true, total: active.ids.length })
-    }
-
-    S.queue.push(id)
-    ensureWorker()
-    return json({ ok: true, queued: S.queue.length, mode: S.mode })
+    // V2 QUEUE (Task 35): single tasks ride the SAME persistent queue — one
+    // executor per user, crash-safe, watchdog'd. The old sequential worker
+    // (a second writer fighting the batch engine for the prompt box) retired.
+    const r = enqueueForUser('default', [{ id, prompt }])
+    return json({ ok: true, merged: r.merged, total: r.total, queued: r.position, mode: S.mode, jobId: r.jobId })
   }
 
   // POST /api/generate-batch — rapid-fire parallel submission (Task 34):
@@ -1996,82 +2627,44 @@ async function handleRequest(req: Request): Promise<Response> {
       clean.push({ id, prompt })
     }
 
-    // Upsert tasks (done ones keep their images; error ones are retried).
-    const ids: string[] = []
-    for (const it of clean) {
-      const existing = S.tasks.get(it.id)
-      if (existing && existing.status === 'done') continue
-      if (existing && (existing.status === 'queued' || existing.status === 'running')) {
-        if (!ids.includes(it.id)) ids.push(it.id)
-        continue
-      }
-      S.tasks.set(it.id, {
-        id: it.id,
-        prompt: it.prompt,
-        status: 'queued',
-        mode: S.mode,
-        createdAt: Date.now()
-      })
-      ids.push(it.id)
+    // V2 QUEUE (Task 35): the batch becomes a persistent SQLite job — crash
+    // safe, watchdog'd, honestly position-reported — and (for the default
+    // user) the live rapid-fire engine mirrors it. The HTTP response returns
+    // in O(1): no browser blocking, no 120s fetch + AbortSignal pattern.
+    const knownDone = (id: string): boolean => {
+      const t = S.tasks.get(id)
+      if (t && (t.status === 'done' || t.status === 'queued' || t.status === 'running')) return true
+      return q.itemRow(id)?.status === 'done'
     }
-    if (ids.length === 0) return json({ ok: true, alreadyDone: true, total: 0 })
-
-    // Another batch already running → MERGE (multi-run / multi-user traffic
-    // serializes submission but keeps parallel collection on ONE Flow tab).
-    const active =
-      S.batch && ['starting', 'submitting', 'collecting'].includes(S.batch.phase)
-        ? S.batch
-        : null
-    if (active) {
-      for (const id of ids) if (!active.ids.includes(id)) active.ids.push(id)
-      active.deadline = Math.max(
-        active.deadline,
-        Math.min(
-          Date.now() + 90_000 + 60_000 * ids.length,
-          active.startedAt + selNum('batchMaxMs', 900_000)
-        )
-      )
-      active.terminalPolls = 0
-      console.log(`[flow-bridge] batch MERGE — +${ids.length} items → ${active.ids.length} total`)
-      return json({ ok: true, merged: true, total: active.ids.length })
-    }
-
-    S.batch = {
-      ids,
-      submitIdx: 0,
-      phase: 'starting',
-      startedAt: Date.now(),
-      deadline: Date.now() + 90_000,
-      seen: new Set<string>(),
-      terminalPolls: 0,
-      stopped: false
-    }
-    void runBatch()
-    return json({ ok: true, total: ids.length, mode: S.mode })
+    const todo = clean.filter((it) => !knownDone(it.id))
+    if (todo.length === 0) return json({ ok: true, alreadyDone: true, total: 0 })
+    const r = enqueueForUser('default', todo)
+    return json({ ok: true, merged: r.merged, total: r.total, mode: S.mode, jobId: r.jobId, position: r.position })
   }
 
   // GET /api/generate-batch/status — live progress of the active batch
   // (idle when none). One poll returns every item's status — far less chatty
   // than N per-task polls.
   if (req.method === 'GET' && p === '/api/generate-batch/status') {
-    const job = S.batch
-    if (!job) {
-      const lastError = S.lastError
-      return json({ ok: true, active: false, phase: 'idle', lastError })
+    // V2 (Task 35): the queue DB is the source of truth — status survives
+    // restarts and reflects watchdog verdicts ('stalled' reports as phase
+    // 'error' with the stall message so older app builds treat it as
+    // terminal; /api/v2/job/:id passes the phase through raw).
+    const row = q.executingJobFor('default')
+    if (!row) {
+      return json({ ok: true, active: false, phase: 'idle', lastError: S.lastError })
     }
-    const items = job.ids.map((id) => {
-      const t = S.tasks.get(id)
-      return { id, status: t?.status ?? 'queued', error: t?.error ?? null }
-    })
+    const items = q.jobItems(row.job_id).map((i) => ({ id: i.task_id, status: i.status, error: i.error }))
     return json({
       ok: true,
       active: true,
-      phase: job.phase,
-      total: job.ids.length,
-      submitted: job.submitIdx,
+      phase: row.phase === 'stalled' ? 'error' : row.phase,
+      jobId: row.job_id,
+      total: items.length,
+      submitted: items.filter((i) => i.status !== 'queued').length,
       done: items.filter((i) => i.status === 'done').length,
       failed: items.filter((i) => i.status === 'error').length,
-      error: job.error ?? null,
+      error: row.error ?? null,
       items
     })
   }
@@ -2080,7 +2673,7 @@ async function handleRequest(req: Request): Promise<Response> {
   // ids containing "::" or other URL-escaped characters still match)
   if (req.method === 'GET' && p.startsWith('/api/generate/')) {
     const id = safeDecode(p.slice('/api/generate/'.length))
-    const t = S.tasks.get(id)
+    const t = S.tasks.get(id) ?? qTaskFallback(id)
     if (!t) return json({ error: 'Unknown task id.' }, 404)
     return json({
       ok: true,
@@ -2097,13 +2690,75 @@ async function handleRequest(req: Request): Promise<Response> {
   // GET /api/image/:id — the generated image bytes
   if (req.method === 'GET' && p.startsWith('/api/image/')) {
     const id = safeDecode(p.slice('/api/image/'.length))
-    const t = S.tasks.get(id)
+    const t = S.tasks.get(id) ?? qTaskFallback(id)
     if (!t || !t.file || !fs.existsSync(t.file)) return json({ error: 'No image for this task yet.' }, 404)
     const buf = fs.readFileSync(t.file)
     const ext = (t.ext || 'png').toLowerCase()
     const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png'
     return new Response(new Uint8Array(buf), {
       headers: { 'content-type': mime, 'cache-control': 'no-store' }
+    })
+  }
+
+  // ── V2 SCALABLE QUEUE API (Task 35 — the 10k-user surface) ──
+
+  // POST /api/v2/batch — enqueue {userId?, items:[{id,prompt}]}. Returns in
+  // O(1) (a few SQLite writes): {jobId, merged, total, position}. Generation
+  // happens on the scheduler — this call NEVER waits for a browser.
+  if (req.method === 'POST' && p === '/api/v2/batch') {
+    let body: Record<string, unknown>
+    try {
+      body = (await req.json()) as Record<string, unknown>
+    } catch {
+      return json({ error: 'Invalid JSON body.' }, 400)
+    }
+    const userId = q.sanitizeUserId(body.userId) ?? 'default'
+    const raw = Array.isArray(body.items) ? (body.items as Array<{ id?: unknown; prompt?: unknown }>).slice(0, 300) : []
+    if (raw.length === 0) return json({ error: 'items[] required (max 300 per call).' }, 400)
+    const clean: { id: string; prompt: string }[] = []
+    for (const it of raw) {
+      const id = String(it?.id ?? '')
+      const prompt = String(it?.prompt ?? '')
+      if (!/^[A-Za-z0-9:_-]{1,120}$/.test(id)) {
+        return json({ error: `Invalid id "${id.slice(0, 40)}" — must match ^[A-Za-z0-9:_-]{1,120}$.` }, 400)
+      }
+      if (!prompt || prompt.length > 4000) {
+        return json({ error: `Prompt required for ${id} (max 4000 chars).` }, 400)
+      }
+      clean.push({ id, prompt })
+    }
+    const r = enqueueForUser(userId, clean)
+    return json({ ok: true, jobId: r.jobId, merged: r.merged, total: r.total, position: r.position, userId })
+  }
+
+  // POST /api/v2/job/:jobId/cancel — fail pending items + stop the engine
+  if (req.method === 'POST' && p.startsWith('/api/v2/job/') && p.endsWith('/cancel')) {
+    const jobId = safeDecode(p.slice('/api/v2/job/'.length).replace(/\/cancel$/, ''))
+    const row = q.jobRow(jobId)
+    if (!row) return json({ ok: false, error: 'Unknown job id.' }, 404)
+    const n = q.failPendingItems(jobId, 'Canceled by the client.')
+    q.setJobPhase(jobId, 'canceled', 'Canceled by the client.')
+    if (S.batch?.jobId === jobId && S.batch) S.batch.stopped = true
+    return json({ ok: true, canceled: n })
+  }
+
+  // GET /api/v2/job/:jobId — full live progress (one cheap SQLite read)
+  if (req.method === 'GET' && p.startsWith('/api/v2/job/')) {
+    const jobId = safeDecode(p.slice('/api/v2/job/'.length))
+    const payload = q.jobStatusPayload(jobId)
+    if (!payload) return json({ ok: false, error: 'Unknown job id.' }, 404)
+    return json(payload)
+  }
+
+  // GET /api/v2/queue (alias /api/v2/status) — honest scale telemetry
+  if (req.method === 'GET' && (p === '/api/v2/queue' || p === '/api/v2/status')) {
+    return json({
+      ok: true,
+      v2: true,
+      queue: q.queueStats([...(S.activeJobUsers ?? [])]),
+      pool: { live: S.pool?.size ?? 0, cap: Math.max(0, selNum('maxPoolContexts', 2)) },
+      scheduler: S.schedulerOn === true,
+      maxBatchItems: 300
     })
   }
 
@@ -2115,6 +2770,7 @@ async function handleRequest(req: Request): Promise<Response> {
       port: PORT,
       endpoints: [
         'GET /api/status',
+        'GET /api/v2/status',
         'GET /api/cookies',
         'POST /api/cookies',
         'GET /api/frame',
@@ -2123,7 +2779,11 @@ async function handleRequest(req: Request): Promise<Response> {
         'POST /api/generate-batch',
         'GET /api/generate-batch/status',
         'GET /api/generate/:id',
-        'GET /api/image/:id'
+        'GET /api/image/:id',
+        'POST /api/v2/batch',
+        'GET /api/v2/job/:jobId',
+        'POST /api/v2/job/:jobId/cancel',
+        'GET /api/v2/queue'
       ]
     })
   }
@@ -2133,6 +2793,9 @@ async function handleRequest(req: Request): Promise<Response> {
 
 // keep the router reference fresh across bun --hot reloads
 S.router = handleRequest
+// same for the scheduler tick — the interval's closure must always reach the
+// NEWEST module instance's functions after a hot reload
+S.schedulerTick = schedulerTick
 
 if (!S.served) {
   Bun.serve({
@@ -2145,4 +2808,13 @@ if (!S.served) {
   S.served = true
   console.log(`[flow-bridge] listening on :${PORT} — mode=${S.mode}`)
   void ensureBrowser().catch((e) => console.warn('[flow-bridge] initial browser launch failed:', e))
+
+  // ── V2 queue (Task 35): crash recovery (COLD boot only — a hot reload keeps
+  // the live engine's job untouched) ──
+  const recovered = q.requeueInterruptedJobs(S.batch?.jobId ?? null)
+  if (recovered > 0) console.log(`[flow-bridge] queue recovery — ${recovered} interrupted job(s) requeued`)
 }
+// The scheduler starts on EVERY module evaluation (idempotent via
+// S.schedulerOn) — a hot reload must not leave it dead until the next cold
+// boot, or queued jobs would never be claimed.
+startScheduler()

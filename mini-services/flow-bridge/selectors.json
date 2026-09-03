@@ -25,5 +25,12 @@
   "batchItemCollectMs": 150000,
   "batchMaxMs": 900000,
   "batchSubmitRetries": 3,
-  "batchGracePolls": 5
+  "batchGracePolls": 5,
+
+  "_comment_v2": "V2 scalable queue (Task 35) — persistent SQLite jobs, per-user fairness, stall watchdog, multi-account pool.",
+  "_comment_v2_jobStallMs": "A live job with ZERO progress (no submissions, no images) for this long fails its pending items honestly -> the app's autoFallback finishes the video with real photos. Closes the 'bridge up but 0/22 for minutes' gap.",
+  "jobStallMs": 150000,
+  "_comment_v2_pool": "maxPoolContexts = how many NON-default Google accounts run in parallel (each = its own Chromium, ~500MB RAM each). 0 disables the pool (default account only). Horizontal scale: raise with RAM. poolIdleCloseMs closes idle contexts.",
+  "maxPoolContexts": 2,
+  "poolIdleCloseMs": 600000
 }
