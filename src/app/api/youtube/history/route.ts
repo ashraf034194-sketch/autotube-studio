@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import path from 'path'
 import { db } from '@/lib/db'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { THUMBNAIL_ROOT } from '@/lib/youtube/thumbnail'
 
 export const runtime = 'nodejs'
@@ -43,8 +44,11 @@ function thumbnailUrlFor(videoJobId: string, thumbnailPath: string | null): stri
 }
 
 export async function GET() {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   try {
     const rows = await db.scheduledUpload.findMany({
+      where: { userId },
       orderBy: { createdAt: 'desc' },
       take: 20
     })

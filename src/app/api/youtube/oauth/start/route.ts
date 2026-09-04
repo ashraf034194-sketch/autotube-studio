@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId } from '@/lib/auth'
 import { appClientCredentials, buildConsentUrl, rememberPendingAuth } from '@/lib/youtube/oauth'
 
 export const runtime = 'nodejs'
@@ -70,6 +71,15 @@ function setupGuidePage(redirectUri: string): NextResponse {
 }
 
 export async function GET(req: NextRequest) {
+  // The connected channel must land on the SIGNED-IN account's row.
+  const userId = await requireUserId()
+  if (!userId) {
+    return new NextResponse('Please sign in to AutoTube Studio first, then press Connect again.', {
+      status: 401,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+    })
+  }
+
   const url = new URL(req.url)
 
   // App credentials configured? If not, show the friendly one-time guide.
@@ -78,8 +88,10 @@ export async function GET(req: NextRequest) {
   const redirectUri = resolveRedirectUri(req)
 
   // Remember the channel the user looked up (10 min TTL) so the callback
-  // can compare it with the channel of the Google account they pick.
+  // can compare it with the channel of the Google account they pick — and
+  // WHICH ACCOUNT owns the connection.
   const state = rememberPendingAuth({
+    userId,
     channelId: url.searchParams.get('channelId') ?? undefined,
     channelTitle: url.searchParams.get('channelTitle') ?? undefined,
     handle: url.searchParams.get('handle') ?? undefined,

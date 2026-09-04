@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { getBridgeStatus } from '@/lib/flow-bridge'
 import {
   cleanupExpiredAutoRuns,
@@ -35,6 +36,9 @@ export const dynamic = 'force-dynamic'
  * The GET then reports the fallback run with { fallback: true }.
  */
 export async function GET(req: NextRequest) {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   cleanupExpiredAutoRuns()
   const autopilotId = req.nextUrl.searchParams.get('autopilotId')
   if (!autopilotId) {
@@ -70,6 +74,9 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   cleanupExpiredAutoRuns()
 
   let body: { autopilotId?: string; action?: string }

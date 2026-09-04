@@ -75,10 +75,11 @@ export async function persistRun(job: AutopilotJobInternal): Promise<void> {
   try {
     await db.$executeRawUnsafe(
       `INSERT INTO AutopilotRun
-         (id, transcript, settings, publishPlan, status, resumeAt, quotaWaits,
+         (id, userId, transcript, settings, publishPlan, status, resumeAt, quotaWaits,
           stages, office, live, artifacts, publish, error, failedStage, createdAt, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
+         userId = excluded.userId,
          transcript = excluded.transcript,
          settings = excluded.settings,
          publishPlan = excluded.publishPlan,
@@ -94,6 +95,7 @@ export async function persistRun(job: AutopilotJobInternal): Promise<void> {
          failedStage = excluded.failedStage,
          updatedAt = excluded.updatedAt`,
       job.id,
+      job.userId,
       job.transcript ?? '',
       JSON.stringify(job.settings),
       job.publishPlan ? JSON.stringify(job.publishPlan) : null,
@@ -150,6 +152,7 @@ export async function persistRunNow(job: AutopilotJobInternal): Promise<void> {
 /** Raw row shape (strings/Date|number per column — normalized in revive). */
 interface RawRunRow {
   id: string
+  userId?: string | null
   transcript: string
   settings: string
   publishPlan: string | null
@@ -198,8 +201,32 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
   const createdAt = toMs(row.createdAt) ?? Date.now()
   const resumeAt = toMs(row.resumeAt) ?? undefined
 
+  // Defensive revive: a legacy/corrupt row's live JSON may parse but miss
+  // sub-objects — merge defaults underneath so consumers never see undefined
+  // live.images / live.voiceover / live.video.
+  const liveDefaults: AutopilotJob['live'] = {
+    voiceover: { status: 'error', completedChunks: 0, totalChunks: 0, currentLabel: null },
+    images: {
+      jobId: null,
+      source: settings.imageSource,
+      status: 'idle',
+      total: 0,
+      completed: 0,
+      failed: 0,
+      progress: 0,
+      currentLabel: null,
+      promptBatchesTotal: null,
+      promptBatchesDone: null,
+      styleDna: null,
+      slots: []
+    },
+    video: { jobId: null, status: 'idle', stage: null, progress: 0 }
+  }
+  const liveParsed = safeJson<Partial<AutopilotJob['live']>>(row.live, {})
+
   const job: AutopilotJobInternal = {
     id: row.id,
+    userId: row.userId ?? '',
     status: row.status as AutopilotJob['status'],
     createdAt,
     settings,
@@ -211,24 +238,11 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
       : undefined,
     office: safeJson<OfficeEvent[]>(row.office, []),
     stages,
-    live: safeJson<AutopilotJob['live']>(row.live, {
-      voiceover: { status: 'error', completedChunks: 0, totalChunks: 0, currentLabel: null },
-      images: {
-        jobId: null,
-        source: settings.imageSource,
-        status: 'idle',
-        total: 0,
-        completed: 0,
-        failed: 0,
-        progress: 0,
-        currentLabel: null,
-        promptBatchesTotal: null,
-        promptBatchesDone: null,
-        styleDna: null,
-        slots: []
-      },
-      video: { jobId: null, status: 'idle', stage: null, progress: 0 }
-    }),
+    live: {
+      voiceover: { ...liveDefaults.voiceover, ...liveParsed.voiceover },
+      images: { ...liveDefaults.images, ...liveParsed.images },
+      video: { ...liveDefaults.video, ...liveParsed.video }
+    },
     artifacts: safeJson<AutopilotJob['artifacts']>(row.artifacts, {}),
     error: row.error ?? undefined,
     failedStage:
@@ -242,7 +256,8 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
   return job
 }
 
-/** Load ONE run row by id (for GET ?id= revival). */
+/** Load ONE run row by id (for GET ?id= revival). Callers MUST verify
+ *  ownership against the session user before serving the snapshot. */
 export async function loadRunRow(id: string): Promise<AutopilotJobInternal | null> {
   try {
     const rows = (await db.$queryRawUnsafe(
@@ -257,7 +272,8 @@ export async function loadRunRow(id: string): Promise<AutopilotJobInternal | nul
   }
 }
 
-/** Load every run row (recovery tick + list merge). Newest first. */
+/** Load every run row (recovery tick + list merge). Filter by userId at the
+ *  call site — the recovery scheduler works for ALL users server-side. */
 export async function loadAllRunRows(): Promise<AutopilotJobInternal[]> {
   try {
     const rows = (await db.$queryRawUnsafe(

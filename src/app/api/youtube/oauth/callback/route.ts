@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
+import { requireUserId } from '@/lib/auth'
 import { exchangeCode, takePendingAuth } from '@/lib/youtube/oauth'
 import { fetchMyChannelWithToken } from '@/lib/youtube/upload'
 
@@ -94,14 +95,20 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    // 1 — exchange the one-time code for tokens
+    // 1 — the account that started the handshake (bound into the state) —
+    //     the channel lands on THAT user's settings row. Paranoia: if the
+    //     session user differs, trust the state's owner (the state value is
+    //     an unguessable UUID minted server-side).
+    const userId = (await requireUserId()) ?? pending.userId
+
+    // 2 — exchange the one-time code for tokens
     const tokens = await exchangeCode(code, resolveRedirectUri(req))
 
-    // 2 — which channel did this Google account actually own?
+    // 3 — which channel did this Google account actually own?
     const channel = await fetchMyChannelWithToken(tokens.accessToken)
 
-    // 3 — keep an older refresh token if Google didn't issue a new one
-    const existing = await db.youtubeSettings.findUnique({ where: { id: 'singleton' } })
+    // 4 — keep an older refresh token if Google didn't issue a new one
+    const existing = await db.youtubeSettings.findUnique({ where: { userId } })
     const refreshToken = tokens.refreshToken ?? existing?.refreshToken
     if (!refreshToken) {
       return landingPage({
@@ -114,11 +121,13 @@ export async function GET(req: NextRequest) {
     const mismatched =
       Boolean(pending.channelId) && pending.channelId !== channel.channelId
 
-    // 4 — store everything (server-side SQLite, survives restarts)
+    // 5 — store everything on the OWNER's row (server-side SQLite, survives
+    //     restarts; scoped to this account only)
     await db.youtubeSettings.upsert({
-      where: { id: 'singleton' },
+      where: { userId },
       create: {
-        id: 'singleton',
+        id: userId,
+        userId,
         authMode: 'oauth',
         refreshToken,
         channelId: channel.channelId,
@@ -142,7 +151,7 @@ export async function GET(req: NextRequest) {
     })
 
     console.log(
-      `[youtube] Channel connected via one-click OAuth: ${channel.channelTitle} (${channel.channelId})${mismatched ? ' — note: different from the entered channel' : ''}`
+      `[youtube] Channel connected via one-click OAuth for user ${userId}: ${channel.channelTitle} (${channel.channelId})${mismatched ? ' — note: different from the entered channel' : ''}`
     )
 
     return landingPage({

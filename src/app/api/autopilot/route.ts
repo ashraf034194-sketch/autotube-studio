@@ -31,6 +31,7 @@ import { startFlowAuto, tryFlowFallback } from '@/lib/autopilot/flow-auto'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
 import { startAutopilotRecovery } from '@/lib/autopilot/recovery'
 import { loadAllRunRows, loadRunRow, persistRunNow } from '@/lib/autopilot/persist'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   autopilotJobs,
   beginStage,
@@ -207,7 +208,7 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
 
       const rewriteStart = await callRoute(
       rewritePOST,
-      jsonPOST(`${INTERNAL_BASE}/api/rewrite`, { transcript })
+      jsonPOST(`${INTERNAL_BASE}/api/rewrite`, { transcript }, job.userId)
     )
     const startData = rewriteStart.json.data as RewriteStartData | undefined
     if (!rewriteStart.ok || !rewriteStart.json.success || !startData?.jobId) {
@@ -228,7 +229,10 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
         }
         const poll = await callRoute(
           rewriteGET,
-          jsonGET(`${INTERNAL_BASE}/api/rewrite?jobId=${encodeURIComponent(startData.jobId)}`)
+          jsonGET(
+            `${INTERNAL_BASE}/api/rewrite?jobId=${encodeURIComponent(startData.jobId)}`,
+            job.userId
+          )
         )
         const data = poll.json.data as
           | { status: 'processing'; completedSections: number; totalSections: number }
@@ -294,11 +298,15 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
     beginStage(job, 'voiceover', 'Starting neural narration…')
     const voStart = await callRoute(
       voiceoverPOST,
-      jsonPOST(`${INTERNAL_BASE}/api/voiceover`, {
-        text: finalScript,
-        voice: job.settings.voice,
-        speed: job.settings.speed
-      })
+      jsonPOST(
+        `${INTERNAL_BASE}/api/voiceover`,
+        {
+          text: finalScript,
+          voice: job.settings.voice,
+          speed: job.settings.speed
+        },
+        job.userId
+      )
     )
     const voStartData = voStart.json.data as VoiceoverStartData | undefined
     if (!voStart.ok || !voStart.json.success || !voStartData?.jobId) {
@@ -319,7 +327,10 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
         }
         const poll = await callRoute(
           voiceoverGET,
-          jsonGET(`${INTERNAL_BASE}/api/voiceover?jobId=${encodeURIComponent(voStartData.jobId)}`)
+          jsonGET(
+            `${INTERNAL_BASE}/api/voiceover?jobId=${encodeURIComponent(voStartData.jobId)}`,
+            job.userId
+          )
         )
         const data = poll.json.data as
           | {
@@ -406,12 +417,16 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
     const visualDirection = isSearch ? undefined : buildVisualDirection(job.settings)
     const imgStart = await callRoute(
       imagesPOST,
-      jsonPOST(`${INTERNAL_BASE}/api/images`, {
-        chunks: voiceover.chunks,
-        visualDirection,
-        mode: isSearch ? 'search' : 'flow',
-        targetResolution: job.settings.resolution
-      })
+      jsonPOST(
+        `${INTERNAL_BASE}/api/images`,
+        {
+          chunks: voiceover.chunks,
+          visualDirection,
+          mode: isSearch ? 'search' : 'flow',
+          targetResolution: job.settings.resolution
+        },
+        job.userId
+      )
     )
     const imgStartData = imgStart.json as unknown as ImagesStartData | undefined
     if (!imgStart.ok || !imgStartData?.jobId) {
@@ -433,7 +448,10 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
         }
         const poll = await callRoute(
           imagesGET,
-          jsonGET(`${INTERNAL_BASE}/api/images?jobId=${encodeURIComponent(imgStartData.jobId)}`)
+          jsonGET(
+            `${INTERNAL_BASE}/api/images?jobId=${encodeURIComponent(imgStartData.jobId)}`,
+            job.userId
+          )
         )
         const data = poll.json as
           | {
@@ -704,6 +722,10 @@ function formatDurLocal(totalSeconds?: number): string {
 // ── POST: start an autopilot run ─────────────────────────────────────────────
 
 export async function POST(req: NextRequest) {
+  // Per-account studio: a run ALWAYS belongs to the signed-in user.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredAutopilotJobs()
 
   let body: {
@@ -869,6 +891,7 @@ export async function POST(req: NextRequest) {
 
   const job: AutopilotJobInternal = {
     id: randomUUID(),
+    userId,
     status: 'running',
     createdAt: Date.now(),
     settings,
@@ -950,11 +973,31 @@ export async function POST(req: NextRequest) {
 // go. Best-effort on the video artifacts themselves (files under
 // /tmp/autotube-videos are shared by job id and swept by their own TTL).
 export async function DELETE(req: NextRequest) {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   const id = req.nextUrl.searchParams.get('id')
   if (!id) {
     return NextResponse.json({ error: 'Missing id query param.' }, { status: 400 })
   }
   const job = getAutopilotJob(id)
+  // Ownership check across BOTH stores (memory + SQLite) — a row that is
+  // not in memory may still exist on disk with a different owner.
+  if (job && job.userId !== userId) {
+    return NextResponse.json(
+      { error: 'This run belongs to a different account.' },
+      { status: 404 }
+    )
+  }
+  if (!job) {
+    const row = await loadRunRow(id)
+    if (row && row.userId !== userId) {
+      return NextResponse.json(
+        { error: 'This run belongs to a different account.' },
+        { status: 404 }
+      )
+    }
+  }
   if (job && job.status === 'running') {
     return NextResponse.json(
       { error: 'This run is actively making your video — wait for it to finish before deleting.' },
@@ -1024,8 +1067,10 @@ function buildRunSummary(job: AutopilotJobInternal): RunSummary {
     createdAt: job.createdAt,
     doneAt: job.doneAt ?? null,
     stageLabel: runStageLabel(job),
-    imagesCompleted: job.live.images.completed,
-    imagesTotal: job.live.images.total,
+    // Defensive: a legacy/corrupt row's live JSON may miss sub-objects —
+    // degrade to zeros instead of 500ing the whole list.
+    imagesCompleted: job.live?.images?.completed ?? 0,
+    imagesTotal: job.live?.images?.total ?? 0,
     error: job.error ?? null,
     videoUrl: job.status === 'completed' && video ? video.fileUrl : null,
     videoJobId: video?.jobId ?? null,
@@ -1036,6 +1081,10 @@ function buildRunSummary(job: AutopilotJobInternal): RunSummary {
 }
 
 export async function GET(req: NextRequest) {
+  // Every read is scoped to the signed-in account.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredAutopilotJobs()
 
   // ── ?list=1 — recent in-memory runs for the dashboard "Your videos" feed ──
@@ -1047,9 +1096,11 @@ export async function GET(req: NextRequest) {
     // id, memory wins. Terminal DB rows keep showing in "Your videos" for
     // 24h even after restarts; non-terminal rows show their saved stage
     // until the recovery scheduler re-drives them.
-    const memJobs = [...autopilotJobs.values()].sort((a, b) => b.createdAt - a.createdAt)
+    const memJobs = [...autopilotJobs.values()]
+      .filter((j) => j.userId === userId)
+      .sort((a, b) => b.createdAt - a.createdAt)
     const memIds = new Set(memJobs.map((j) => j.id))
-    const dbJobs = (await loadAllRunRows()).filter((j) => !memIds.has(j.id))
+    const dbJobs = (await loadAllRunRows()).filter((j) => !memIds.has(j.id) && j.userId === userId)
     const jobs = [...memJobs, ...dbJobs]
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 25)
@@ -1066,7 +1117,7 @@ export async function GET(req: NextRequest) {
     if (uploadIds.length > 0) {
       try {
         const rows = await db.scheduledUpload.findMany({
-          where: { id: { in: uploadIds } },
+          where: { id: { in: uploadIds }, userId },
           select: { id: true, youtubeUrl: true }
         })
         for (const row of rows) {
@@ -1111,6 +1162,14 @@ export async function GET(req: NextRequest) {
         error:
           'Autopilot run not found (it may have expired — finished runs are kept 4 hours, Flow-handoff runs 12 hours).'
       },
+      { status: 404 }
+    )
+  }
+
+  // Ownership: a run is ONLY ever served to the account that created it.
+  if (job.userId !== userId) {
+    return NextResponse.json(
+      { error: 'This run belongs to a different account — sign in with the account that created it.' },
       { status: 404 }
     )
   }

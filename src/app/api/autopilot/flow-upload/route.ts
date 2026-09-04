@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   emptyFlowSlots,
   getFlowImageJob,
@@ -80,6 +81,10 @@ export function mirrorToAutopilot(
 }
 
 export async function POST(req: NextRequest) {
+  // Per-account: uploads only land on the signed-in user's OWN run.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredAutopilotJobs()
 
   const contentType = req.headers.get('content-type') ?? ''
@@ -99,7 +104,7 @@ export async function POST(req: NextRequest) {
       )
     }
     const job = body.autopilotId ? getAutopilotJob(body.autopilotId) : undefined
-    if (!job) {
+    if (!job || job.userId !== userId) {
       return NextResponse.json({ error: 'Autopilot run not found (it may have expired).' }, { status: 404 })
     }
     if (job.status !== 'awaiting_images') {
@@ -144,7 +149,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Missing autopilotId field.' }, { status: 400 })
   }
   const job = getAutopilotJob(autopilotId)
-  if (!job) {
+  if (!job || job.userId !== userId) {
     return NextResponse.json({ error: 'Autopilot run not found (it may have expired).' }, { status: 404 })
   }
   if (job.status !== 'awaiting_images') {

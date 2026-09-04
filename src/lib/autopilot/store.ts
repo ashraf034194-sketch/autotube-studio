@@ -22,6 +22,24 @@ import {
   type OfficeAgentKey,
   type OfficeEvent
 } from '@/lib/autopilot/types'
+// Internal route-call helpers live in the leaf module (internal.ts) — worker
+// routes import them from there to avoid an import cycle with this module.
+import {
+  INTERNAL_BASE,
+  OWNER_HEADER,
+  resolveCallerUserId,
+  jsonGET,
+  jsonPOST,
+  callRoute
+} from './internal'
+export {
+  INTERNAL_BASE,
+  OWNER_HEADER,
+  resolveCallerUserId,
+  jsonGET,
+  jsonPOST,
+  callRoute
+}
 
 // ── Job store ────────────────────────────────────────────────────────────────
 
@@ -47,6 +65,8 @@ export interface FlowResumeContext {
 }
 
 export interface AutopilotJobInternal extends AutopilotJob {
+  /** Owning account — every read of this run checks the session against it. */
+  userId: string
   resume?: FlowResumeContext
   /** The ORIGINAL pasted script (the run's input). Kept server-side only —
    *  never sent to the client, always persisted to the AutopilotRun row so
@@ -135,7 +155,7 @@ const OFFICE_HANDOFF_SEARCH: Record<AutopilotStageKey, string> = {
 }
 
 export function logOfficeEvent(
-  job: AutopilotJob,
+  job: AutopilotJob | AutopilotJobInternal,
   agent: OfficeAgentKey,
   kind: OfficeEvent['kind'],
   text: string
@@ -147,11 +167,11 @@ export function logOfficeEvent(
   if (events.length > MAX_OFFICE_EVENTS) events.splice(0, events.length - MAX_OFFICE_EVENTS)
 }
 
-export function findStage(job: AutopilotJob, key: AutopilotStageKey): AutopilotStage {
+export function findStage(job: AutopilotJob | AutopilotJobInternal, key: AutopilotStageKey): AutopilotStage {
   return job.stages.find((s) => s.key === key)!
 }
 
-export function beginStage(job: AutopilotJob, key: AutopilotStageKey, detail: string): void {
+export function beginStage(job: AutopilotJobInternal, key: AutopilotStageKey, detail: string): void {
   const s = findStage(job, key)
   s.status = 'active'
   s.detail = detail
@@ -178,7 +198,7 @@ export function beginStage(job: AutopilotJob, key: AutopilotStageKey, detail: st
 }
 
 export function updateStage(
-  job: AutopilotJob,
+  job: AutopilotJobInternal,
   key: AutopilotStageKey,
   detail: string,
   progress?: number | null
@@ -191,7 +211,7 @@ export function updateStage(
   persistRunSoon(job)
 }
 
-export function finishStage(job: AutopilotJob, key: AutopilotStageKey, detail: string): void {
+export function finishStage(job: AutopilotJobInternal, key: AutopilotStageKey, detail: string): void {
   const s = findStage(job, key)
   s.status = 'done'
   s.detail = detail
@@ -301,36 +321,6 @@ export function enterQuotaWait(job: AutopilotJobInternal, stageKey: AutopilotSta
   void persistRunNow(job)
 }
 
-// ── Internal route-call helpers (same-process, no HTTP self-calls) ───────────
-
-export const INTERNAL_BASE = 'http://autopilot.internal'
-
-export function jsonGET(url: string): NextRequest {
-  return new NextRequest(new URL(url), { method: 'GET' })
-}
-
-export function jsonPOST(url: string, body: unknown): NextRequest {
-  return new NextRequest(new URL(url), {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body)
-  })
-}
-
-export async function callRoute(
-  handler: (req: NextRequest) => Promise<NextResponse>,
-  req: NextRequest
-): Promise<{ ok: boolean; status: number; json: Record<string, unknown> }> {
-  const res = await handler(req)
-  let json: Record<string, unknown>
-  try {
-    json = (await res.json()) as Record<string, unknown>
-  } catch {
-    json = {}
-  }
-  return { ok: res.ok, status: res.status, json }
-}
-
 // ── Formatting helpers ───────────────────────────────────────────────────────
 
 export function formatDur(totalSeconds?: number): string {
@@ -372,23 +362,27 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
     void bridgeControl('close-browser').catch(() => {})
     const videoStart = await callRoute(
       videoPOST,
-      jsonPOST(`${INTERNAL_BASE}/api/video`, {
-        imageJobId: resume.imageJobId,
-        imageCount: job.artifacts.imageCount ?? 0,
-        audioBase64: resume.audioBase64,
-        audioDuration: resume.audioDuration,
-        mimeType: resume.mimeType,
-        script: resume.script,
-        chunks: resume.chunks,
-        captionsEnabled: job.settings.captions,
-        transitionsEnabled: job.settings.transitions,
-        titleCardEnabled: job.settings.titleCard,
-        textHighlightsEnabled: job.settings.highlights,
-        outroEnabled: job.settings.outro,
-        musicSource: job.settings.music === 'none' ? 'none' : 'library',
-        musicTrack: job.settings.music === 'none' ? undefined : job.settings.music,
-        resolution: job.settings.resolution
-      })
+      jsonPOST(
+        `${INTERNAL_BASE}/api/video`,
+        {
+          imageJobId: resume.imageJobId,
+          imageCount: job.artifacts.imageCount ?? 0,
+          audioBase64: resume.audioBase64,
+          audioDuration: resume.audioDuration,
+          mimeType: resume.mimeType,
+          script: resume.script,
+          chunks: resume.chunks,
+          captionsEnabled: job.settings.captions,
+          transitionsEnabled: job.settings.transitions,
+          titleCardEnabled: job.settings.titleCard,
+          textHighlightsEnabled: job.settings.highlights,
+          outroEnabled: job.settings.outro,
+          musicSource: job.settings.music === 'none' ? 'none' : 'library',
+          musicTrack: job.settings.music === 'none' ? undefined : job.settings.music,
+          resolution: job.settings.resolution
+        },
+        job.userId
+      )
     )
     const videoStartData = videoStart.json as { jobId?: string } | undefined
     if (!videoStart.ok || !videoStartData?.jobId) {
@@ -426,7 +420,10 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
         }
         const poll = await callRoute(
           videoGET,
-          jsonGET(`${INTERNAL_BASE}/api/video?jobId=${encodeURIComponent(videoStartData!.jobId!)}`)
+          jsonGET(
+            `${INTERNAL_BASE}/api/video?jobId=${encodeURIComponent(videoStartData!.jobId!)}`,
+            job.userId
+          )
         )
         const data = poll.json as
           | {

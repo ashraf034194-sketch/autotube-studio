@@ -646,7 +646,11 @@ async function worker(run: FlowAutoRun): Promise<void> {
         log(run, `All ${completed} images generated — resuming video assembly automatically.`)
         const fin = await callRoute(
           flowFinishPOST,
-          jsonPOST(`${INTERNAL_BASE}/api/autopilot/flow-finish`, { autopilotId: run.autopilotId })
+          jsonPOST(
+            `${INTERNAL_BASE}/api/autopilot/flow-finish`,
+            { autopilotId: run.autopilotId },
+            job.userId
+          )
         )
         if (fin.ok) {
           run.status = 'completed'

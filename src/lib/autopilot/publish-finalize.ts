@@ -59,13 +59,22 @@ export async function finalizeScheduledPublish(
       throw new Error('Finished video file not found on disk — cannot schedule the upload.')
     }
 
-    // ── 1 — AI SEO pack (LLM, direct server call) ──
+    // ── 0b — the OWNER's channel must be connected (their OWN credentials) ──
+    const yt = await db.youtubeSettings.findUnique({ where: { userId: job.userId } })
+    if (!yt) {
+      throw new Error(
+        'Your YouTube channel is not connected — the finished video stays in your Projects, and you can upload it manually any time (YouTube Connect page).'
+      )
+    }
+
+    // ── 1 — AI SEO pack (LLM, direct server call; the OWNER's Groq key) ──
     publish.status = 'seo'
     logOfficeEvent(job, 'publish', 'handoff', 'Final cut handed to the publisher')
     logOfficeEvent(job, 'publish', 'start', 'Writing the title, description & tags (SEO pack)')
     const { pack } = await buildYoutubeSeoPack({
       script: script.slice(0, 40_000),
-      ...(durationSeconds ? { durationSeconds } : {})
+      ...(durationSeconds ? { durationSeconds } : {}),
+      ownerUserId: job.userId
     })
     publish.title = pack.title
 
@@ -102,12 +111,15 @@ export async function finalizeScheduledPublish(
     fs.copyFileSync(sourcePath, persistedPath)
 
     // ── 4 — the ScheduledUpload row (SQLite; picked up at the exact time) ──
+    // The row carries the OWNER — the scheduler uploads it with THAT user's
+    // connected channel credentials, and the history lists it only for them.
     publish.status = 'scheduled'
     const VALID_CATEGORY_IDS = new Set([
       '1', '2', '10', '15', '17', '19', '20', '22', '23', '24', '25', '26', '27', '28', '29'
     ])
     const row = await db.scheduledUpload.create({
       data: {
+        userId: job.userId,
         videoJobId,
         filePath: persistedPath,
         variant: 'original',

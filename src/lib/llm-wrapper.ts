@@ -155,6 +155,8 @@ export const GROQ_TIMEOUT_MS = 120_000
 const GROQ_TERMINAL_COOLDOWN_MS = 10 * 60_000
 const GROQ_CONFIG_FILE = path.join(process.cwd(), '.groq-config.json')
 const GROQ_FILE_TTL_MS = 15_000
+/** Per-user DB key cache TTL (ms) — the User row read in resolveGroqConfig. */
+const GROQ_USER_CACHE_TTL_MS = 15_000
 
 interface GroqFileConfig {
   apiKey?: string
@@ -165,7 +167,7 @@ interface GroqFileConfig {
 export interface GroqResolvedConfig {
   apiKey: string
   model: string
-  source: 'runtime' | 'env' | 'file'
+  source: 'runtime' | 'user' | 'env' | 'file'
 }
 
 export interface GroqTerminalState {
@@ -174,9 +176,16 @@ export interface GroqTerminalState {
   at: number
 }
 
+/** Per-user Groq state. Every account owns its OWN key (User row) — runtime
+ *  overrides, terminal verdicts and DB caches are keyed by userId. The
+ *  legacy single-value globals remain ONLY for the global env/file keys
+ *  (admin fallbacks) and are read when a call has no userId context. */
 const gGroq = globalThis as unknown as {
-  __groqRuntime?: { apiKey: string; model?: string }
-  __groqTerminal?: GroqTerminalState
+  __groqRuntime?: { apiKey: string; model?: string } // legacy global (env/file tier)
+  __groqTerminal?: GroqTerminalState // legacy global terminal
+  __groqRuntimeByUser?: Map<string, { apiKey: string; model?: string }>
+  __groqTerminalByUser?: Map<string, GroqTerminalState>
+  __groqUserKeyCache?: Map<string, { apiKey: string; model: string | null; at: number } | null>
   // Legacy DeepSeek globals from the retired engine (HMR may keep them alive
   // across module reloads) — cleared once at module evaluation so the old
   // engine can never intercept anything.
@@ -185,6 +194,13 @@ const gGroq = globalThis as unknown as {
 }
 delete gGroq.__deepSeekRuntime
 delete gGroq.__deepSeekTerminal
+
+const groqRuntimeByUser: Map<string, { apiKey: string; model?: string }> =
+  (gGroq.__groqRuntimeByUser ??= new Map())
+const groqTerminalByUser: Map<string, GroqTerminalState> =
+  (gGroq.__groqTerminalByUser ??= new Map())
+const groqUserKeyCache: Map<string, { apiKey: string; model: string | null; at: number } | null> =
+  (gGroq.__groqUserKeyCache ??= new Map())
 
 let cachedGroqFile: GroqFileConfig | null = null
 let cachedGroqFileAt = 0
@@ -203,8 +219,43 @@ async function loadGroqFileConfig(): Promise<GroqFileConfig | null> {
   return cachedGroqFile
 }
 
-/** Resolve the active Groq config at CALL TIME (runtime → env → file). */
-export async function resolveGroqConfig(): Promise<GroqResolvedConfig | null> {
+/** The user's OWN Groq key from the User table (short cache). Raw SQL on
+ *  purpose: identical behavior on fresh AND stale Prisma clients (HMR). */
+async function loadUserGroqKey(userId: string): Promise<{ apiKey: string; model: string | null } | null> {
+  const cached = groqUserKeyCache.get(userId)
+  if (cached && Date.now() - cached.at < GROQ_USER_CACHE_TTL_MS) return cached
+  let value: { apiKey: string; model: string | null; at: number } | null = null
+  try {
+    const { db } = await import('@/lib/db')
+    const rows = (await db.$queryRawUnsafe(
+      `SELECT groqApiKey, groqModel FROM User WHERE id = ? LIMIT 1`,
+      userId
+    )) as { groqApiKey: string | null; groqModel: string | null }[]
+    const key = rows[0]?.groqApiKey?.trim()
+    if (key) value = { apiKey: key, model: rows[0]?.groqModel?.trim() || null, at: Date.now() }
+  } catch {
+    value = null
+  }
+  groqUserKeyCache.set(userId, value)
+  return value
+}
+
+/** Resolve the active Groq config at CALL TIME for a given account:
+ *  per-user runtime → the user's OWN saved key (User row) → env → file.
+ *  Each user's pipeline rides their own key — nobody shares. */
+export async function resolveGroqConfig(userId?: string): Promise<GroqResolvedConfig | null> {
+  if (userId) {
+    const rt = groqRuntimeByUser.get(userId)
+    if (rt?.apiKey) {
+      return { apiKey: rt.apiKey, model: rt.model || GROQ_DEFAULT_MODEL, source: 'runtime' }
+    }
+    const own = await loadUserGroqKey(userId)
+    if (own) {
+      return { apiKey: own.apiKey, model: own.model || GROQ_DEFAULT_MODEL, source: 'user' }
+    }
+    // No personal key → fall through to the global env/file tiers (the
+    // bundled fallback), NOT to another user's runtime override.
+  }
   const rt = gGroq.__groqRuntime
   if (rt?.apiKey) {
     return { apiKey: rt.apiKey, model: rt.model || GROQ_DEFAULT_MODEL, source: 'runtime' }
@@ -234,29 +285,53 @@ export function groqKeyHint(apiKey: string): string {
   return `${apiKey.slice(0, 7)}…${apiKey.slice(-4)}`
 }
 
-/** Terminal Groq verdict (auth) still inside its cooldown. */
-export function getGroqTerminal(): GroqTerminalState | null {
-  const t = gGroq.__groqTerminal
+/** Terminal Groq verdict (auth) still inside its cooldown — scoped to the
+ *  account whose key failed (falls back to the shared global verdict for
+ *  env/file keys when no userId context exists). */
+export function getGroqTerminal(userId?: string): GroqTerminalState | null {
+  const store: GroqTerminalState | undefined = userId
+    ? groqTerminalByUser.get(userId)
+    : gGroq.__groqTerminal
+  const t = store
   if (!t) return null
   if (Date.now() - t.at > GROQ_TERMINAL_COOLDOWN_MS) {
-    gGroq.__groqTerminal = undefined
+    if (userId) groqTerminalByUser.delete(userId)
+    else gGroq.__groqTerminal = undefined
     return null
   }
   return t
 }
 
-function setGroqTerminal(code: 'auth', message: string): void {
-  gGroq.__groqTerminal = { code, message, at: Date.now() }
+function setGroqTerminal(code: 'auth', message: string, userId?: string): void {
+  const verdict: GroqTerminalState = { code, message, at: Date.now() }
+  if (userId) groqTerminalByUser.set(userId, verdict)
+  else gGroq.__groqTerminal = verdict
 }
 
-/** Runtime override — set/cleared by /api/llm/groq (no restart needed). */
-export function setGroqRuntime(apiKey: string | undefined, model?: string): void {
+/** Runtime override for ONE account — set/cleared by /api/llm/groq (also
+ *  persisted to the User row; no restart needed). */
+export function setGroqRuntime(
+  userId: string | undefined,
+  apiKey: string | undefined,
+  model?: string
+): void {
+  if (userId) {
+    if (apiKey) {
+      groqRuntimeByUser.set(userId, { apiKey, model: model || groqRuntimeByUser.get(userId)?.model })
+    } else {
+      groqRuntimeByUser.delete(userId)
+    }
+    // A key change invalidates that user's terminal verdict + DB cache.
+    groqTerminalByUser.delete(userId)
+    groqUserKeyCache.delete(userId)
+    return
+  }
+  // Legacy global override (env/file tier admin tooling).
   if (apiKey) {
     gGroq.__groqRuntime = { apiKey, model: model || gGroq.__groqRuntime?.model }
   } else {
     delete gGroq.__groqRuntime
   }
-  // A key change invalidates any terminal verdict recorded for the old key.
   gGroq.__groqTerminal = undefined
 }
 
@@ -384,11 +459,11 @@ export const RETRY_QUEUE_MAX_ROUNDS = RETRY_QUEUE_BACKOFF_MS.length // 6
  * Quick health summary used by /api/llm/groq + the disable-flags debug
  * endpoint. Async because the Groq tier may read .groq-config.json.
  */
-export async function llmProviderStatus(): Promise<{
+export async function llmProviderStatus(userId?: string): Promise<{
   groq: {
     live: boolean
     model: string
-    source?: 'runtime' | 'env' | 'file'
+    source?: 'runtime' | 'user' | 'env' | 'file'
     keyHint?: string
     reason?: string
   }
@@ -400,8 +475,8 @@ export async function llmProviderStatus(): Promise<{
   const dz = DISABLE_ZAI_GET()
   const dcf = DISABLE_CLOUDFLARE_GET()
   const dg = DISABLE_GROQ_GET()
-  const grq = await resolveGroqConfig()
-  const grqTerminal = getGroqTerminal()
+  const grq = await resolveGroqConfig(userId)
+  const grqTerminal = getGroqTerminal(userId)
   return {
     groq: {
       live: !!grq && !dg && !grqTerminal,
@@ -409,7 +484,9 @@ export async function llmProviderStatus(): Promise<{
       source: grq?.source,
       keyHint: grq ? groqKeyHint(grq.apiKey) : undefined,
       reason: !grq
-        ? 'not configured — connect on the Dashboard → AI Engine card (or GROQ_API_KEY in .env)'
+        ? userId
+          ? 'no personal Groq key connected — paste one below (console.groq.com/keys, free)'
+          : 'not configured — connect on the Dashboard → AI Engine card (or GROQ_API_KEY in .env)'
         : dg
           ? 'disabled via LLM_DISABLE_GROQ (or runtime override)'
           : grqTerminal
@@ -1020,6 +1097,13 @@ export async function pingGroq(apiKey: string, model?: string): Promise<{
 
 export interface CallLLMOptions {
   /**
+   * The account that owns this call — used to resolve that user's OWN Groq
+   * key (User row) for the tier-1 path. When omitted, the global env/file
+   * key (bundled fallback) applies. Threaded from the autopilot job's owner
+   * or the signed-in session.
+   */
+  userId?: string
+  /**
    * Max attempts on the Z.ai fallback path. Default 3. Each Z.ai retry uses
    * jittered exponential backoff on transient 429s. A
    * DailyQuotaExhaustedError aborts the Z.ai path immediately (no retry)
@@ -1192,7 +1276,7 @@ export async function callLLM(
       = 'not-configured'
     let groqLastError = ''
 
-    const grqTerminal = getGroqTerminal()
+    const grqTerminal = getGroqTerminal(options.userId)
     if (grqTerminal) {
       // Terminal verdict (auth) still inside its cooldown — skip the tier
       // this pass; the retry-queue re-checks after the cooldown lapses.
@@ -1202,7 +1286,7 @@ export async function callLLM(
       groqFailureReason = 'disabled'
       // No log — too noisy on every retry-queue round.
     } else {
-      const grqCfg = await resolveGroqConfig()
+      const grqCfg = await resolveGroqConfig(options.userId)
       if (grqCfg) {
         for (let attempt = 1; attempt <= groqMaxAttempts; attempt++) {
           groqAttempts = attempt
@@ -1234,7 +1318,7 @@ export async function callLLM(
           if (result.terminalCode) {
             // Terminal (401/403 invalid key): record the verdict, abort the
             // tier immediately, fall to Z.ai.
-            setGroqTerminal(result.terminalCode, result.error)
+            setGroqTerminal(result.terminalCode, result.error, options.userId)
             groqFailureReason = 'terminal'
             console.error(
               `[llm-wrapper:${tag}] Groq TERMINAL failure (${result.terminalCode}): ${result.error.slice(0, 160)} — falling back to Z.ai.`

@@ -38,12 +38,14 @@ async function callLLM(
   systemPrompt: string,
   userContent: string,
   tag: string,
-  maxAttempts = 1
+  maxAttempts = 1,
+  ownerUserId?: string
 ): Promise<string> {
   const result = await callLLMWrapper(
     { systemPrompt, userContent },
     {
       tag,
+      userId: ownerUserId,
       // FAST-FAIL PROFILE (2026-10 speed fix): these are fail-soft DECORATIONS
       // (title card / highlights / outro CTA) invoked by /api/video BEFORE the
       // assembly starts. They must NEVER stall the video build — the old
@@ -101,13 +103,16 @@ A lazy generic title like "Motivation Video" or "Interesting Ideas" is a FAILURE
  * for the title card. Returns null on failure (fail-soft — caller skips the
  * title card rather than failing the whole video build).
  */
-export async function generateTitleCard(script: string): Promise<string | null> {
+export async function generateTitleCard(
+  script: string,
+  ownerUserId?: string
+): Promise<string | null> {
   const trimmed = (script || '').trim()
   if (trimmed.length < 20) return null
 
   try {
     const userContent = `Read the following narration script and write ONE short, catchy title (3-9 words, Title Case, no trailing period) that captures the central idea.\n\n---SCRIPT START---\n${trimmed}\n---SCRIPT END---`
-    const raw = await callLLM(TITLE_SYSTEM_PROMPT, userContent, 'title-card')
+    const raw = await callLLM(TITLE_SYSTEM_PROMPT, userContent, 'title-card', 1, ownerUserId)
 
     // Clean the response: strip quotes, code fences, preamble.
     let title = raw.trim()
@@ -267,7 +272,8 @@ function parseHighlights(
 export async function extractKeyHighlights(
   script: string,
   segments: string[],
-  segmentCount: number
+  segmentCount: number,
+  ownerUserId?: string
 ): Promise<TextHighlight[]> {
   const trimmed = (script || '').trim()
   if (trimmed.length < 20 || !Array.isArray(segments) || segments.length === 0) {
@@ -290,7 +296,7 @@ ${segList}
 
 Return ONLY the JSON array (3-5 entries, never highlight segment 0 or the last segment).`
 
-    const raw = await callLLM(HIGHLIGHT_SYSTEM_PROMPT, userContent, 'highlights')
+    const raw = await callLLM(HIGHLIGHT_SYSTEM_PROMPT, userContent, 'highlights', 1, ownerUserId)
     const parsed = parseHighlights(raw, segmentCount)
 
     if (parsed.length === 0) {
@@ -299,7 +305,9 @@ Return ONLY the JSON array (3-5 entries, never highlight segment 0 or the last s
       const retry = await callLLM(
         HIGHLIGHT_SYSTEM_PROMPT,
         `${userContent}\n\nIMPORTANT: Your previous response could not be parsed as a JSON array. This time, output ONLY a JSON array — no prose, no markdown fences. Example:\n[{"segmentIndex":2,"text":"37x better"}]`,
-        'highlights-retry'
+        'highlights-retry',
+        1,
+        ownerUserId
       )
       return parseHighlights(retry, segmentCount)
     }
@@ -349,13 +357,13 @@ A lazy generic CTA like "Subscribe" or "Like and subscribe" is a FAILURE — it 
  * habits"). Returns null on failure (fail-soft — caller falls back to
  * "Subscribe for more" so the outro is still applied).
  */
-export async function generateOutroCta(script: string): Promise<string | null> {
+export async function generateOutroCta(script: string, ownerUserId?: string): Promise<string | null> {
   const trimmed = (script || '').trim()
   if (trimmed.length < 20) return null
 
   try {
     const userContent = `Read the following narration script and write ONE short, sincere call-to-action line (4-8 words, no trailing period) for the end card that ties to the video's theme.\n\n---SCRIPT START---\n${trimmed}\n---SCRIPT END---`
-    const raw = await callLLM(OUTRO_SYSTEM_PROMPT, userContent, 'outro-cta')
+    const raw = await callLLM(OUTRO_SYSTEM_PROMPT, userContent, 'outro-cta', 1, ownerUserId)
 
     let cta = raw.trim()
     const fenceMatch = cta.match(/^```[a-zA-Z]*\n([\s\S]*?)\n```$/)

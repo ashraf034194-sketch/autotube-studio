@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { randomUUID } from 'crypto'
 import { callLLM, friendlyLLMError } from '@/lib/llm-wrapper'
+import { resolveCallerUserId } from '@/lib/autopilot/internal'
+import { UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   GenerationRequest,
   PromptAnalysis,
@@ -181,6 +183,12 @@ function parseStructureResponse(raw: string): {
 
 export async function POST(req: NextRequest) {
   try {
+    // Per-account: internal orchestrator header or signed-in session.
+    const ownerUserId = await resolveCallerUserId(req)
+    if (!ownerUserId) {
+      return NextResponse.json({ success: false, ...UNAUTHORIZED_JSON }, { status: 401 })
+    }
+
     // ── 1. Parse body ──
     let body: unknown
     try {
@@ -229,6 +237,7 @@ export async function POST(req: NextRequest) {
       { systemPrompt: SYSTEM_PROMPT, userContent },
       {
         tag: 'flow-prompt',
+        userId: ownerUserId,
         zaiMaxAttempts: 3,
         cloudflareMaxAttempts: 3,
         groqMaxAttempts: 2,

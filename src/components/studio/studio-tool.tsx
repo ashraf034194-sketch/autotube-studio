@@ -87,14 +87,6 @@ import type {
 
 const MIN_CHARS = 50
 
-const SAMPLE_SCRIPT = `Hey everyone, welcome back to the channel. Today we are diving into something that quietly shapes almost everything you do: habits. Researchers estimate that around forty percent of the actions you perform every single day are not conscious decisions at all. They are habits, running on autopilot.
-
-So how does this autopilot actually work? Every habit follows a three step loop. First, there is a cue, something in your environment that triggers the behavior. Second, there is the routine, which is the behavior itself. And third, there is the reward, the small hit of satisfaction that teaches your brain to repeat the loop again next time.
-
-The good news is that you can hack this loop. Want to stop scrolling your phone at night? Make the cue invisible. Leave the charger in another room. Want to start exercising? Make the reward obvious. Track your streaks and celebrate the small wins.
-
-Remember, you do not rise to the level of your goals. You fall to the level of your systems. Thanks for watching, and I will see you in the next one.`
-
 const VOICE_OPTIONS = [
   { value: 'en-US-ChristopherNeural', label: 'Christopher · deep male narrator' },
   { value: 'en-US-AndrewNeural', label: 'Andrew · warm male' },
@@ -692,16 +684,6 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                       Script
                     </CardTitle>
                     <div className="flex gap-1.5">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => setTranscript(SAMPLE_SCRIPT)}
-                        disabled={busy}
-                        className="h-9"
-                      >
-                        Load sample
-                      </Button>
                       <Button
                         type="button"
                         variant="outline"

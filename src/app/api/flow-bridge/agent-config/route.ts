@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { bridgeAgentConfigGet, bridgeAgentConfigSave } from '@/lib/flow-bridge'
 
 export const runtime = 'nodejs'
@@ -15,6 +16,9 @@ export const dynamic = 'force-dynamic'
  * http(s) URL."). Invalid JSON at the app level → 400.
  */
 export async function GET() {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   const result = await bridgeAgentConfigGet()
   if (!result.ok) {
     return NextResponse.json({ ok: false, error: result.error }, { status: 502 })
@@ -23,6 +27,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   let body: Record<string, unknown>
   try {
     body = (await req.json()) as Record<string, unknown>

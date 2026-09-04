@@ -5,6 +5,8 @@ import {
   friendlyLLMError,
   DailyQuotaExhaustedError
 } from '@/lib/llm-wrapper'
+import { resolveCallerUserId } from '@/lib/autopilot/internal'
+import { UNAUTHORIZED_JSON } from '@/lib/auth'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -78,6 +80,8 @@ interface RewriteJobResult {
 
 interface RewriteJob {
   id: string
+  /** Owning account — the user's own Groq key is billed for their rewrite. */
+  userId?: string
   status: 'processing' | 'waiting' | 'done' | 'error'
   createdAt: number
   totalSections: number
@@ -263,6 +267,7 @@ async function callRewriteLLM(
     { systemPrompt: SYSTEM_PROMPT, userContent },
     {
       tag: aggressive ? 'rewrite-aggressive' : 'rewrite',
+      userId: job.userId,
       zaiMaxAttempts: 3,
       cloudflareMaxAttempts: 3,
       groqMaxAttempts: 2,
@@ -404,6 +409,13 @@ async function processJob(job: RewriteJob, transcript: string, sections: string[
  */
 export async function POST(req: NextRequest) {
   try {
+    // Per-account: resolve the owner (internal orchestrator header or the
+    // signed-in session). Unauthenticated callers are rejected.
+    const ownerUserId = await resolveCallerUserId(req)
+    if (!ownerUserId) {
+      return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+    }
+
     cleanupExpiredJobs()
 
     let body: unknown
@@ -448,6 +460,7 @@ export async function POST(req: NextRequest) {
 
     const job: RewriteJob = {
       id: randomUUID(),
+      userId: ownerUserId,
       status: 'processing',
       createdAt: Date.now(),
       totalSections: sections.length,
@@ -480,6 +493,10 @@ export async function POST(req: NextRequest) {
  * GET /api/rewrite?jobId=... — poll endpoint for job progress / result.
  */
 export async function GET(req: NextRequest) {
+  // Per-account: poll state only for the owner (internal header or session).
+  const ownerUserId = await resolveCallerUserId(req)
+  if (!ownerUserId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   const jobId = req.nextUrl.searchParams.get('jobId')
 
   if (!jobId) {

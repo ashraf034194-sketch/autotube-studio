@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import fs from 'fs'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
+import { userOwnsVideoJob } from '@/lib/autopilot/video-ownership'
 import { getVideoOutputPath, getVideoCompressedOutputPath } from '@/lib/video-assembly'
 
 export const runtime = 'nodejs'
@@ -15,9 +17,21 @@ export const dynamic = 'force-dynamic'
  * (no param or anything else) stays the original output.mp4.
  */
 export async function GET(req: NextRequest) {
+  // Per-account: downloads are only served to the video's owner.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   const jobId = req.nextUrl.searchParams.get('jobId')
   if (!jobId) {
     return NextResponse.json({ error: 'Missing jobId query param.' }, { status: 400 })
+  }
+
+  // Ownership check BEFORE any file access.
+  if (!(await userOwnsVideoJob(jobId, userId))) {
+    return NextResponse.json(
+      { error: 'This video belongs to a different account.' },
+      { status: 404 }
+    )
   }
 
   const compressed = req.nextUrl.searchParams.get('variant') === 'compressed'

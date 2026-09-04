@@ -523,6 +523,8 @@ export type SearchAutoStatus =
 
 export interface SearchAutoRun {
   autopilotId: string
+  /** Owning account (from the autopilot job) — GET serves runs per-user. */
+  userId: string
   imageJobId: string
   status: SearchAutoStatus
   total: number
@@ -648,6 +650,7 @@ export async function startSearchAuto(
 
   const run: SearchAutoRun = {
     autopilotId,
+    userId: job.userId,
     imageJobId: job.live.images.jobId,
     status: 'starting',
     total: imageJob.total,
@@ -1037,9 +1040,13 @@ async function worker(run: SearchAutoRun): Promise<void> {
         )
         const fin = await callRoute(
           flowFinishPOST,
-          jsonPOST(`${INTERNAL_BASE}/api/autopilot/flow-finish`, {
-            autopilotId: run.autopilotId
-          })
+          jsonPOST(
+            `${INTERNAL_BASE}/api/autopilot/flow-finish`,
+            {
+              autopilotId: run.autopilotId
+            },
+            job.userId
+          )
         )
         if (fin.ok) {
           run.status = 'completed'

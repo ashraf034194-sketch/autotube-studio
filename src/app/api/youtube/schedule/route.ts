@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import fs from 'fs'
 import path from 'path'
 import { db } from '@/lib/db'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { getVideoCompressedOutputPath, getVideoOutputPath } from '@/lib/video-assembly'
 import { THUMBNAIL_ROOT } from '@/lib/youtube/thumbnail'
 
@@ -23,8 +24,11 @@ export const dynamic = 'force-dynamic'
  * scheduled time and performs the upload server-side — no browser, no laptop.
  */
 export async function GET() {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   try {
     const rows = await db.scheduledUpload.findMany({
+      where: { userId },
       orderBy: { createdAt: 'desc' },
       take: 25
     })
@@ -38,6 +42,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   let body: {
     videoJobId?: string
     variant?: string
@@ -79,10 +86,10 @@ export async function POST(req: NextRequest) {
     )
   }
 
-  // No double-scheduling: one live upload per video+variant. A second click
-  // on the same video gets a friendly explanation instead of a duplicate.
+  // No double-scheduling: one live upload per video+variant FOR THIS USER.
   const existing = await db.scheduledUpload.findFirst({
     where: {
+      userId,
       videoJobId,
       variant,
       status: { in: ['pending', 'uploading', 'done'] }
@@ -102,8 +109,8 @@ export async function POST(req: NextRequest) {
     )
   }
 
-  // Only allow scheduling when a channel is connected (honest failure up front).
-  const settings = await db.youtubeSettings.findUnique({ where: { id: 'singleton' } })
+  // Only allow scheduling when THIS account's channel is connected.
+  const settings = await db.youtubeSettings.findUnique({ where: { userId } })
   if (!settings) {
     return NextResponse.json(
       { error: 'Connect your YouTube channel first (one-time setup).' },
@@ -164,6 +171,7 @@ export async function POST(req: NextRequest) {
 
   const row = await db.scheduledUpload.create({
     data: {
+      userId,
       videoJobId,
       filePath,
       variant,
@@ -186,12 +194,15 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   const id = req.nextUrl.searchParams.get('id')
   if (!id) {
     return NextResponse.json({ error: 'Missing id query param.' }, { status: 400 })
   }
   const row = await db.scheduledUpload.findUnique({ where: { id } })
-  if (!row) {
+  if (!row || row.userId !== userId) {
     return NextResponse.json({ error: 'Scheduled upload not found.' }, { status: 404 })
   }
   if (row.status === 'done') {

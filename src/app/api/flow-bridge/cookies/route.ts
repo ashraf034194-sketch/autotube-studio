@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -67,6 +68,9 @@ function looksLikeCookieExport(value: unknown): boolean {
 }
 
 export async function POST(req: NextRequest) {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   cleanupExpiredJobs()
 
   let body: { cookies?: unknown }
@@ -126,6 +130,9 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   cleanupExpiredJobs()
   const requestId = req.nextUrl.searchParams.get('requestId')
   if (!requestId) {

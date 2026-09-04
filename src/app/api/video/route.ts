@@ -16,6 +16,8 @@ import {
   extractKeyHighlights,
   generateOutroCta
 } from '@/lib/video-script-llm'
+import { resolveCallerUserId } from '@/lib/autopilot/internal'
+import { UNAUTHORIZED_JSON } from '@/lib/auth'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -246,6 +248,10 @@ interface PostBody {
 }
 
 export async function POST(req: NextRequest) {
+  // Per-account: internal orchestrator header or signed-in session.
+  const ownerUserId = await resolveCallerUserId(req)
+  if (!ownerUserId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   let body: PostBody
   try {
     body = (await req.json()) as PostBody
@@ -447,7 +453,7 @@ export async function POST(req: NextRequest) {
 
   if (titleCardRequested) {
     try {
-      titleCardText = await generateTitleCard(scriptText)
+      titleCardText = await generateTitleCard(scriptText, ownerUserId)
       if (!titleCardText) {
         console.warn('[video] Title card LLM returned no usable title — skipping title card.')
       }
@@ -462,7 +468,7 @@ export async function POST(req: NextRequest) {
 
   if (highlightsRequested) {
     try {
-      highlights = await extractKeyHighlights(scriptText, segments, body.imageCount as number)
+      highlights = await extractKeyHighlights(scriptText, segments, body.imageCount as number, ownerUserId)
       if (highlights.length === 0) {
         console.warn('[video] Highlights LLM returned no usable highlights — skipping text highlights.')
       }
@@ -477,7 +483,7 @@ export async function POST(req: NextRequest) {
 
   if (outroRequested) {
     try {
-      outroCtaText = await generateOutroCta(scriptText)
+      outroCtaText = await generateOutroCta(scriptText, ownerUserId)
       if (!outroCtaText) {
         // Fail-soft: the LLM returned nothing usable, but the user explicitly
         // enabled the outro, so use a fixed fallback CTA rather than skipping
@@ -599,6 +605,10 @@ export async function POST(req: NextRequest) {
 // ─── GET: poll job progress ──────────────────────────────────────────────────
 
 export async function GET(req: NextRequest) {
+  // Per-account: poll state only for the owner (internal header or session).
+  const ownerUserId = await resolveCallerUserId(req)
+  if (!ownerUserId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   const jobId = req.nextUrl.searchParams.get('jobId')
   if (!jobId) {
     return NextResponse.json({ error: 'Missing jobId query param.' }, { status: 400 })

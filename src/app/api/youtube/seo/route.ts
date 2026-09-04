@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { buildYoutubeSeoPack } from '@/lib/youtube/seo'
 
 export const runtime = 'nodejs'
@@ -18,6 +19,10 @@ export const maxDuration = 120
  * /api/youtube/thumbnail.
  */
 export async function POST(req: NextRequest) {
+  // The SEO pack rides the signed-in account's OWN Groq key.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   let body: { script?: string; durationSeconds?: number; topic?: string }
   try {
     body = await req.json()
@@ -40,7 +45,7 @@ export async function POST(req: NextRequest) {
   const topic = body.topic?.trim() || undefined
 
   try {
-    const { pack, source } = await buildYoutubeSeoPack({ script, durationSeconds, topic })
+    const { pack, source } = await buildYoutubeSeoPack({ script, durationSeconds, topic, ownerUserId: userId })
     return NextResponse.json({ ok: true, source, pack })
   } catch (err) {
     return NextResponse.json(

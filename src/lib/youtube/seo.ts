@@ -44,6 +44,8 @@ export interface SeoRequest {
   script: string
   durationSeconds?: number
   topic?: string
+  /** Owning account — the SEO pack rides the user's OWN Groq key. */
+  ownerUserId?: string
 }
 
 export interface SeoResult {
@@ -183,7 +185,7 @@ ${script}
 """`.slice(0, 60_000)
 }
 
-async function callLlmOnce(prompt: string): Promise<string | null> {
+async function callLlmOnce(prompt: string, ownerUserId?: string): Promise<string | null> {
   try {
     // Routed through the shared wrapper: Groq (user's key, no daily cap) →
     // Z.ai → Cloudflare, with the smart retry-queue behind it. Tight retry
@@ -198,6 +200,7 @@ async function callLlmOnce(prompt: string): Promise<string | null> {
       },
       {
         tag: 'youtube-seo',
+        userId: ownerUserId,
         retryQueueMaxRounds: 2,
         groqAbortMs: 120_000
       }
@@ -330,7 +333,7 @@ export async function buildYoutubeSeoPack(req: SeoRequest): Promise<SeoResult> {
 
   const prompt = buildPrompt(req)
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const raw = await callLlmOnce(prompt)
+    const raw = await callLlmOnce(prompt, req.ownerUserId)
     if (!raw) continue
     const json = extractJson(raw)
     if (!json) continue

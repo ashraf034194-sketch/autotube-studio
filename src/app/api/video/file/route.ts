@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import fs from 'fs'
 import path from 'path'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
+import { userOwnsVideoJob } from '@/lib/autopilot/video-ownership'
 import { getVideoOutputPath, VIDEO_DIR_ROOT } from '@/lib/video-assembly'
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
@@ -19,6 +21,10 @@ import { getVideoOutputPath, VIDEO_DIR_ROOT } from '@/lib/video-assembly'
  *   400 + JSON error             — when the jobId is missing or invalid
  */
 export async function GET(req: NextRequest) {
+  // Per-account: the finished video is only served to its owner.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   const jobId = req.nextUrl.searchParams.get('jobId')
 
   // Accepts the real video job-id format (vid-<timestamp>-<rand>). No slashes,
@@ -28,6 +34,14 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       { success: false, error: 'Invalid or missing jobId.' },
       { status: 400 }
+    )
+  }
+
+  // Ownership check BEFORE any file access.
+  if (!(await userOwnsVideoJob(jobId, userId))) {
+    return NextResponse.json(
+      { success: false, error: 'This video belongs to a different account.' },
+      { status: 404 }
     )
   }
 

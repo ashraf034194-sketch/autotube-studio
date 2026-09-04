@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import fs from 'fs'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { generateViralThumbnail, resolveThumbnailPath } from '@/lib/youtube/thumbnail'
 
 export const runtime = 'nodejs'
@@ -55,6 +56,10 @@ function sweepThumbJobs(): void {
 
 export async function POST(req: NextRequest) {
   sweepThumbJobs()
+
+  // Per-account: the viral thumbnail for THIS user's video.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
 
   let body: { videoJobId?: string; text?: string; concept?: string }
   try {
@@ -119,6 +124,11 @@ export async function POST(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
+  // Thumbnails are served inside the signed-in user's OWN project cards —
+  // keep the session gate, but images themselves are non-secret JPEGs.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   const jobId = req.nextUrl.searchParams.get('jobId') ?? ''
   const version = req.nextUrl.searchParams.get('v') ?? ''
   const wantStatus = req.nextUrl.searchParams.get('status') === '1'

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { appClientCredentials, playgroundClientCredentials } from '@/lib/youtube/oauth'
 import { fetchMyChannel } from '@/lib/youtube/upload'
 
@@ -7,30 +8,30 @@ export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 /**
- * YouTube channel connection status.
+ * YouTube channel connection status — PER ACCOUNT.
  *
- *  GET    — connection status (never returns the secrets themselves) +
- *           appConfigured (one-click connect available?)
+ * Every user connects THEIR OWN channel (one YoutubeSettings row per user,
+ * keyed by userId). Nobody else's credentials are ever readable.
+ *
+ *  GET    — this account's connection status (never returns the secrets)
+ *           + appConfigured (one-click connect available?)
  *  POST   — connect with a key. THREE modes, auto-detected:
  *             1. ZERO-SETUP (default): { refreshToken } only — the key from
- *                Google's own OAuth Playground. No Google Cloud Console, no
- *                project, no bank card — we verify it against the Playground's
- *                public client and store it as authMode "playground".
+ *                Google's own OAuth Playground.
  *             2. ENV app client: { refreshToken } with GOOGLE_CLIENT_ID /
  *                GOOGLE_CLIENT_SECRET set → authMode "manual" + env creds.
- *             3. ADVANCED: { clientId, clientSecret, refreshToken } for users
- *                who already have their own OAuth pair.
- *           Optional channel display context (from the lookup card):
- *           { channelUrl, handle, avatar, subscribers }.
- *  DELETE — disconnect (clears stored credentials; scheduled uploads stop)
+ *             3. ADVANCED: { clientId, clientSecret, refreshToken }.
+ *  DELETE — disconnect this account's channel
  *
  * The credentials live in the on-disk SQLite db, so the connection survives
  * server restarts — every future upload is fully headless.
  */
 export async function GET() {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   try {
     const [s, appConfigured] = await Promise.all([
-      db.youtubeSettings.findUnique({ where: { id: 'singleton' } }),
+      db.youtubeSettings.findUnique({ where: { userId } }),
       Promise.resolve(appClientCredentials() !== null)
     ])
     if (!s) return NextResponse.json({ connected: false, appConfigured })
@@ -57,6 +58,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   let body: {
     clientId?: string
     clientSecret?: string
@@ -146,9 +150,10 @@ export async function POST(req: NextRequest) {
       scopeLimited = true
     }
     await db.youtubeSettings.upsert({
-      where: { id: 'singleton' },
+      where: { userId },
       create: {
-        id: 'singleton',
+        id: userId,
+        userId,
         authMode,
         clientId: authMode === 'manual' ? clientId || null : null,
         clientSecret: authMode === 'manual' ? clientSecret || null : null,
@@ -192,8 +197,10 @@ export async function POST(req: NextRequest) {
 }
 
 export async function DELETE() {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   try {
-    await db.youtubeSettings.deleteMany({ where: { id: 'singleton' } })
+    await db.youtubeSettings.deleteMany({ where: { userId } })
     return NextResponse.json({ ok: true })
   } catch (err) {
     return NextResponse.json(

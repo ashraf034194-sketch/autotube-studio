@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { spawn } from 'child_process'
 import fs from 'fs'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
+import { userOwnsVideoJob } from '@/lib/autopilot/video-ownership'
 import {
   getVideoJob,
   getVideoOutputPath,
@@ -151,6 +153,10 @@ function runCompression(jobId: string, state: CompressState, durationSec: number
 // ─── POST: start (idempotently) the background compression ───────────────────
 
 export async function POST(req: NextRequest) {
+  // Per-account: compress only the signed-in user's own videos.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json({ ok: false, ...UNAUTHORIZED_JSON }, { status: 401 })
+
   let body: { jobId?: unknown }
   try {
     body = (await req.json()) as { jobId?: unknown }
@@ -160,6 +166,15 @@ export async function POST(req: NextRequest) {
   const jobId = typeof body.jobId === 'string' ? body.jobId : ''
   if (!jobId) {
     return NextResponse.json({ ok: false, error: '"jobId" is required.' }, { status: 400 })
+  }
+
+  // Ownership check (in-memory runs OR persisted rows — works after restarts
+  // even when the video job's own 2h TTL store has expired).
+  if (!(await userOwnsVideoJob(jobId, userId))) {
+    return NextResponse.json(
+      { ok: false, error: 'This video belongs to a different account.' },
+      { status: 404 }
+    )
   }
 
   const job = getVideoJob(jobId)
@@ -236,6 +251,9 @@ export async function POST(req: NextRequest) {
 // ─── GET: poll compression status ────────────────────────────────────────────
 
 export async function GET(req: NextRequest) {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   const jobId = req.nextUrl.searchParams.get('jobId')
   if (!jobId) {
     return NextResponse.json({ error: 'Missing jobId query param.' }, { status: 400 })

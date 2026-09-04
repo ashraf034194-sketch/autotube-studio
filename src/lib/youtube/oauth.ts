@@ -37,6 +37,9 @@ export const YOUTUBE_SCOPES = [
 
 interface PendingAuth {
   state: string
+  /** The signed-in account that started the handshake — the channel lands
+   *  on THIS user's settings row. */
+  userId: string
   channelId?: string
   channelTitle?: string
   handle?: string
@@ -58,6 +61,7 @@ function sweepPending(): void {
 }
 
 export interface PendingAuthInput {
+  userId: string
   channelId?: string
   channelTitle?: string
   handle?: string
@@ -116,13 +120,28 @@ export function playgroundClientCredentials(): { clientId: string; clientSecret:
 
 /** Resolve upload credentials by connection mode: zero-setup (Playground)
  * tokens always refresh with the Playground client; oauth/manual use env
- * (app client) first, then the stored pair. */
-export async function resolveUploadCredentials(): Promise<{
+ * (app client) first, then the stored pair. Per-USER: every account's
+ * scheduled uploads ride that account's OWN connected channel. */
+export async function resolveUploadCredentials(userId?: string): Promise<{
   clientId: string
   clientSecret: string
   refreshToken: string
 }> {
-  const settings = await db.youtubeSettings.findUnique({ where: { id: 'singleton' } })
+  let settings:
+    | {
+        authMode: string
+        clientId: string | null
+        clientSecret: string | null
+        refreshToken: string
+      }
+    | null = null
+  try {
+    settings = userId
+      ? await db.youtubeSettings.findUnique({ where: { userId } })
+      : await db.youtubeSettings.findFirst()
+  } catch {
+    settings = null
+  }
   if (!settings?.refreshToken) {
     throw new Error('YouTube channel is not connected.')
   }

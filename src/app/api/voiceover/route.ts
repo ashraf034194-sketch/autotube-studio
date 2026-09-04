@@ -6,6 +6,8 @@ import { mkdtemp, writeFile, readFile, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import path from 'path'
 import { randomUUID } from 'crypto'
+import { resolveCallerUserId } from '@/lib/autopilot/internal'
+import { UNAUTHORIZED_JSON } from '@/lib/auth'
 
 const execFileAsync = promisify(execFile)
 
@@ -559,6 +561,10 @@ async function processVoiceoverJob(
  * any script long enough to push TTS+ffmpeg past ~60s).
  */
 export async function POST(req: NextRequest) {
+  // Per-account: internal orchestrator header or signed-in session.
+  const ownerUserId = await resolveCallerUserId(req)
+  if (!ownerUserId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredJobs()
 
   try {
@@ -668,6 +674,10 @@ export async function POST(req: NextRequest) {
  * GET /api/voiceover?jobId=... — poll endpoint for job progress / result.
  */
 export async function GET(req: NextRequest) {
+  // Per-account: poll state only for the owner (internal header or session).
+  const ownerUserId = await resolveCallerUserId(req)
+  if (!ownerUserId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredJobs()
 
   const jobId = req.nextUrl.searchParams.get('jobId')

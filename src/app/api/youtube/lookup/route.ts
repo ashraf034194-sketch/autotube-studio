@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { lookupChannel } from '@/lib/youtube/lookup'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -13,6 +14,10 @@ export const dynamic = 'force-dynamic'
  * which channel was found before pressing Connect.
  */
 export async function POST(req: NextRequest) {
+  // Session-gated (any signed-in account may look up public channels).
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   let body: { input?: string }
   try {
     body = await req.json()

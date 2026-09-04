@@ -1,7 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion } from 'framer-motion'
+import { useSession, signOut } from 'next-auth/react'
 import {
   BookOpen,
   Clapperboard,
@@ -10,6 +11,7 @@ import {
   ImageIcon,
   LayoutDashboard,
   Loader2,
+  LogOut,
   Menu,
   Play,
   ShieldCheck,
@@ -25,6 +27,7 @@ import {
   SheetTitle,
   SheetTrigger
 } from '@/components/ui/sheet'
+import { AuthScreen, AuthSplash } from '@/components/auth-screen'
 import { StudioTool, type StudioVariant } from '@/components/studio/studio-tool'
 import { BuildView } from '@/components/views/build-view'
 import { DashboardView } from '@/components/views/dashboard-view'
@@ -33,10 +36,19 @@ import { ProjectsView } from '@/components/views/projects-view'
 import { WizardView } from '@/components/views/wizard-view'
 import { YoutubeView } from '@/components/views/youtube-view'
 import { WhyUsView } from '@/components/views/why-us-view'
-import { subscribeRun, type RunInfo } from '@/lib/ui/run-store'
+import { publishRun, subscribeRun, type RunInfo } from '@/lib/ui/run-store'
 import type { AppPage } from '@/lib/ui/pages'
 
 const PAGE_KEY = 'autotube_page'
+
+/** User-scoped localStorage keys — cleared whenever the signed-in account
+ *  changes, so a new user never inherits the previous user's run/draft. */
+const USER_SCOPED_LS_KEYS = [
+  'autotube.wizard.runId',
+  'autotube.wizard.draft.v1',
+  'autotube.build.runId',
+  PAGE_KEY
+]
 
 /** Sidebar navigation model. */
 const NAV: {
@@ -97,9 +109,37 @@ function formatElapsed(seconds: number): string {
 }
 
 export function AppShell() {
+  const { data: session, status } = useSession()
   const [page, setPage] = useState<AppPage>('create')
   const [studioVariant, setStudioVariant] = useState<StudioVariant>('search')
   const [mobileOpen, setMobileOpen] = useState(false)
+  const user = session?.user
+
+  // Account switch hygiene: whenever the signed-in user id CHANGES (sign-in,
+  // sign-out), wipe the previous account's client-side residue — the live-run
+  // indicator, the wizard's saved run id + script draft, the build page's run
+  // pointer. Server data is already per-user (every API is scoped).
+  const lastUserId = useRef<string | null>(null)
+  useEffect(() => {
+    const id = user?.id ?? null
+    if (lastUserId.current === null && id === null) return // initial logged-out state
+    if (lastUserId.current === id) return
+    lastUserId.current = id
+    // External-store + storage cleanup is safe synchronously; the React
+    // state resets are deferred to the frame before paint (no cascading
+    // renders, no flash — the same pattern as the page-restore effect).
+    publishRun(null)
+    try {
+      for (const key of USER_SCOPED_LS_KEYS) window.localStorage.removeItem(key)
+    } catch {
+      /* private mode */
+    }
+    const raf = requestAnimationFrame(() => {
+      setPage('create')
+      setMobileOpen(false)
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [user?.id])
 
   // Restore the last visited page — post-hydration (localStorage is
   // client-only), deferred to the frame before paint so there is no flash
@@ -133,11 +173,18 @@ export function AppShell() {
   // so an active run keeps polling + reporting even while you read the guide.
   const onStudioPage = page === 'google' || page === 'flow'
 
+  // ── Session gate ──
+  // The ONLY user-visible route is "/" — so the auth gate lives here: a
+  // splash while the session restores, the sign-in/sign-up screen when
+  // logged out, and the studio only for authenticated accounts.
+  if (status === 'loading') return <AuthSplash />
+  if (!user) return <AuthScreen />
+
   return (
     <div className="flex min-h-screen w-full bg-background text-foreground">
       {/* ── Desktop sidebar ── */}
       <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col border-r border-neon/15 bg-sidebar lg:flex">
-        <SidebarContent page={page} onNavigate={navigate} />
+        <SidebarContent page={page} onNavigate={navigate} user={user} />
       </aside>
 
       {/* ── Right column: mobile topbar + content + footer ── */}
@@ -164,7 +211,7 @@ export function AppShell() {
                 <SheetTitle>AutoTube navigation</SheetTitle>
               </SheetHeader>
               <div className="h-full">
-                <SidebarContent page={page} onNavigate={navigate} mobile />
+                <SidebarContent page={page} onNavigate={navigate} user={user} mobile />
               </div>
             </SheetContent>
           </Sheet>
@@ -223,10 +270,12 @@ export function AppShell() {
 function SidebarContent({
   page,
   onNavigate,
+  user,
   mobile = false
 }: {
   page: AppPage
   onNavigate: (page: AppPage) => void
+  user: { id: string; name?: string | null; email?: string | null }
   mobile?: boolean
 }) {
   const [run, setRun] = useState<RunInfo | null>(null)
@@ -335,11 +384,43 @@ function SidebarContent({
         )}
       </nav>
 
-      {/* Bottom badge */}
-      <div className="border-t border-neon/15 px-4 py-3">
+      {/* Bottom: account chip + sign out */}
+      <div className="space-y-2.5 border-t border-neon/15 px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          <span
+            aria-hidden="true"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-neon/30 bg-neon/10 text-xs font-bold text-neon"
+          >
+            {(user.name || user.email || '?')
+              .split(/\s+/)
+              .filter(Boolean)
+              .slice(0, 2)
+              .map((w) => w[0]?.toUpperCase())
+              .join('') || '?'}
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-semibold" title={user.name ?? user.email ?? ''}>
+              {user.name || user.email}
+            </p>
+            <p className="truncate text-[10px] text-muted-foreground" title={user.email ?? ''}>
+              {user.email}
+            </p>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label="Sign out of your studio"
+            title="Sign out"
+            className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
+            onClick={() => void signOut({ callbackUrl: '/' })}
+          >
+            <LogOut className="h-4 w-4" aria-hidden="true" />
+          </Button>
+        </div>
         <Badge variant="outline" className="w-full justify-center border-neon/25 bg-neon/10 text-neon">
           <ShieldCheck className="mr-1 h-3 w-3" aria-hidden="true" />
-          Zero API keys
+          Private studio
         </Badge>
       </div>
     </div>

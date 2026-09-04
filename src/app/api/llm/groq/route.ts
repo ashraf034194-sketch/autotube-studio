@@ -1,39 +1,33 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { db } from '@/lib/db'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   GROQ_DEFAULT_MODEL,
-  clearGroqConfigFile,
   groqKeyHint,
   getGroqTerminal,
   getZaiQuotaState,
   llmProviderStatus,
   pingGroq,
   resolveGroqConfig,
-  saveGroqConfigFile,
   setGroqRuntime
 } from '@/lib/llm-wrapper'
 
-// ─── /api/llm/groq — the Groq engine control endpoint ──────────────────────
+// ─── /api/llm/groq — the Groq engine control endpoint (PER ACCOUNT) ─────────
 //
 // The user-facing surface of the "private brain" integration. The overnight
 // promise ("Start the video, close the laptop") died once on the bundled
 // Z.ai 300/day quota — Groq on the user's OWN key has a generous free
 // allowance, so overnight runs never sleep on a shared quota.
 //
-//   GET    /api/llm/groq
-//          → engine status: configured?, source (runtime/env/file), model,
-//            key hint, terminal verdict (auth), Z.ai quota snapshot,
-//            full 3-tier chain health.
+// Every account owns its key: the signed-in user's key is stored on THEIR
+// User row (never shared, never visible to other accounts) + an in-memory
+// per-user runtime override (works instantly, no restart needed).
 //
-//   POST   /api/llm/groq   body: { apiKey: "gsk-..." }
-//          → validates the key with a tiny ping call BEFORE accepting it
-//            (401/403 → rejected; 200 → connected), then:
-//              1. saves .groq-config.json  (survives restarts)
-//              2. sets the in-memory runtime override (works instantly —
-//                 no dev-server restart needed)
-//
-//   DELETE /api/llm/groq
-//          → removes the saved file + runtime override (GROQ_API_KEY in
-//            .env, if set, still applies).
+//   GET    /api/llm/groq      → the caller's engine status
+//   POST   /api/llm/groq      body: { apiKey: "gsk-..." } → ping-validate,
+//                             save to the User row + runtime override
+//   DELETE /api/llm/groq      → clear THIS account's key (falls back to the
+//                             bundled provider)
 //
 // The key NEVER reaches the browser beyond the hint ("gsk_AbC1…x9Zz") and is
 // stored server-side only.
@@ -41,9 +35,12 @@ import {
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
-async function engineStatus() {
-  const [cfg, status] = await Promise.all([resolveGroqConfig(), llmProviderStatus()])
-  const terminal = getGroqTerminal()
+async function engineStatus(userId: string) {
+  const [cfg, status] = await Promise.all([
+    resolveGroqConfig(userId),
+    llmProviderStatus(userId)
+  ])
+  const terminal = getGroqTerminal(userId)
   const zaiQuota = getZaiQuotaState()
   return {
     configured: !!cfg,
@@ -71,13 +68,18 @@ async function engineStatus() {
 }
 
 export async function GET() {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json({ success: false, ...UNAUTHORIZED_JSON }, { status: 401 })
   return NextResponse.json({
     success: true,
-    data: await engineStatus()
+    data: await engineStatus(userId)
   })
 }
 
 export async function POST(req: NextRequest) {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json({ success: false, ...UNAUTHORIZED_JSON }, { status: 401 })
+
   let body: unknown
   try {
     body = await req.json()
@@ -110,59 +112,70 @@ export async function POST(req: NextRequest) {
       {
         success: false,
         error: ping.error ?? 'Groq rejected this key.',
-        data: await engineStatus()
+        data: await engineStatus(userId)
       },
       { status: ping.status === 429 ? 429 : 400 }
     )
   }
 
+  // Persist to the user's OWN row — survives restarts, scoped to this
+  // account. Raw SQL: behaves identically on fresh + stale Prisma clients.
   try {
-    await saveGroqConfigFile(key)
+    await db.$executeRawUnsafe(
+      `UPDATE User SET groqApiKey = ?, groqModel = ?, updatedAt = ? WHERE id = ?`,
+      key,
+      GROQ_DEFAULT_MODEL,
+      new Date().toISOString(),
+      userId
+    )
   } catch (err) {
     return NextResponse.json(
       {
         success: false,
-        error: `The key works, but saving it to disk failed: ${
+        error: `The key works, but saving it to your account failed: ${
           err instanceof Error ? err.message : String(err)
-        }. It is still active for this session — restart-safe storage needs a writable project folder.`,
+        }. It is still active for this session.`,
       },
       { status: 500 }
     )
   }
-  setGroqRuntime(key)
+  setGroqRuntime(userId, key)
 
   console.log(
-    `[api/llm/groq] Groq engine CONNECTED (key ${groqKeyHint(key)}, model ${GROQ_DEFAULT_MODEL}) — now the primary brain; Z.ai demoted to fallback.`
+    `[api/llm/groq] Groq engine CONNECTED for user ${userId} (key ${groqKeyHint(key)}, model ${GROQ_DEFAULT_MODEL}) — now the primary engine; Z.ai demoted to fallback.`
   )
 
   return NextResponse.json({
     success: true,
     data: {
-      ...(await engineStatus()),
+      ...(await engineStatus(userId)),
       warning: ping.warning ?? null
     },
     message:
       ping.warning ??
-      'Groq connected — it is now the primary engine. Overnight runs no longer depend on the bundled 300/day quota.'
+      'Groq connected — it is now your studio\u2019s primary engine. Your overnight runs no longer depend on the bundled 300/day quota.'
   })
 }
 
 export async function DELETE() {
-  const cfg = await resolveGroqConfig()
-  await clearGroqConfigFile()
-  setGroqRuntime(undefined)
-  if (cfg?.source === 'env') {
-    return NextResponse.json({
-      success: true,
-      data: await engineStatus(),
-      message:
-        'Saved key removed. GROQ_API_KEY is still set in .env — remove that line to fully disconnect.'
-    })
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json({ success: false, ...UNAUTHORIZED_JSON }, { status: 401 })
+
+  const cfg = await resolveGroqConfig(userId)
+  try {
+    await db.$executeRawUnsafe(
+      `UPDATE User SET groqApiKey = NULL, groqModel = NULL, updatedAt = ? WHERE id = ?`,
+      new Date().toISOString(),
+      userId
+    )
+  } catch {
+    /* best-effort — the runtime override below still disconnects this session */
   }
-  console.log('[api/llm/groq] Groq engine disconnected — back to the bundled Z.ai brain.')
+  setGroqRuntime(userId, undefined)
+  console.log(`[api/llm/groq] Groq engine disconnected for user ${userId} — back to the bundled provider.`)
   return NextResponse.json({
     success: true,
-    data: await engineStatus(),
-    message: 'Groq disconnected — the studio is back on the bundled provider.'
+    data: await engineStatus(userId),
+    message: 'Groq disconnected — your studio is back on the bundled provider.'
   })
 }

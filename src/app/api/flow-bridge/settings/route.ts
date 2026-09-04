@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { getFlowSettings, saveFlowSettings } from '@/lib/flow-settings'
 
 export const runtime = 'nodejs'
@@ -14,10 +15,16 @@ export const dynamic = 'force-dynamic'
  * the exact scheduled time.
  */
 export async function GET() {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   return NextResponse.json(getFlowSettings())
 }
 
 export async function POST(req: NextRequest) {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   let body: { autoFallback?: unknown }
   try {
     body = (await req.json()) as { autoFallback?: unknown }

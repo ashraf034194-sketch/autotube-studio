@@ -38,9 +38,12 @@ async function dueForRetry(lastAttemptAt: Date | null, attempts: number): boolea
   return Date.now() - lastAttemptAt.getTime() >= RETRY_BASE_MS * Math.min(attempts, 5)
 }
 
-/** Try ONE scheduled upload row end-to-end and persist the outcome. */
+/** Try ONE scheduled upload row end-to-end and persist the outcome.
+ *  The row's OWNER decides which connected channel uploads it (per-user
+ *  YoutubeSettings + per-user credentials). */
 async function processUploadRow(row: {
   id: string
+  userId: string
   videoJobId: string
   filePath: string
   title: string
@@ -51,11 +54,11 @@ async function processUploadRow(row: {
   thumbnailPath: string | null
   attempts: number
 }): Promise<void> {
-  const settings = await prisma.youtubeSettings.findUnique({ where: { id: 'singleton' } })
+  const settings = await prisma.youtubeSettings.findUnique({ where: { userId: row.userId } })
   if (!settings) return // disconnected since the row was created — leave pending
 
   try {
-    const creds = await resolveUploadCredentials()
+    const creds = await resolveUploadCredentials(row.userId)
     const result = await uploadVideo(
       creds,
       {

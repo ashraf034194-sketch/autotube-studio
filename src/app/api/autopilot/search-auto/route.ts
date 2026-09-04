@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   cleanupExpiredSearchRuns,
   getSearchAutoRun,
@@ -25,16 +26,26 @@ export const dynamic = 'force-dynamic'
  * search-mode run pauses, so the UI button is a safety net.
  */
 export async function GET(req: NextRequest) {
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredSearchRuns()
   const autopilotId = req.nextUrl.searchParams.get('autopilotId')
   if (!autopilotId) {
     return NextResponse.json({ error: 'Missing autopilotId query parameter.' }, { status: 400 })
   }
   const run = getSearchAutoRun(autopilotId)
+  if (run?.userId && run.userId !== userId) {
+    return NextResponse.json({ autopilotId, status: 'none' })
+  }
   return NextResponse.json(run ? serializeSearchRun(run) : { autopilotId, status: 'none' })
 }
 
 export async function POST(req: NextRequest) {
+  // Per-account: the fetch engine runs for the signed-in user's OWN run.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredSearchRuns()
 
   let body: { autopilotId?: string; action?: string }

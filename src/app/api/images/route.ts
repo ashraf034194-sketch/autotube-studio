@@ -5,6 +5,8 @@ import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { callLLM as callLLMWrapper } from '@/lib/llm-wrapper'
 import { extractKeywordPairs } from '@/lib/keywords-local'
+import { resolveCallerUserId } from '@/lib/autopilot/internal'
+import { UNAUTHORIZED_JSON } from '@/lib/auth'
 
 const execFileAsync = promisify(execFile)
 
@@ -36,6 +38,8 @@ interface ImageSlot {
 
 interface ImageJob {
   id: string
+  /** Owning account — the user's own Groq key is billed for their prompts. */
+  ownerUserId?: string
   /** Lifecycle: styling → prompting → awaiting → done/error.
    *  'awaiting' = prompts/keywords ready, waiting for images — either from
    *  the user's Google Flow session (mode 'flow') or from the server-side
@@ -139,7 +143,11 @@ Output ONLY the Style DNA paragraph itself — no preamble, no markdown, no labe
 const DEFAULT_STYLE_DNA =
   'cinematic photorealistic 16:9, warm golden-hour palette with amber and teal tones, soft directional lighting with gentle bokeh background, eye-level medium shots, intimate contemplative mood, no text overlay, no watermark'
 
-async function generateStyleDna(script: string, visualDirection?: string): Promise<string> {
+async function generateStyleDna(
+  script: string,
+  visualDirection: string | undefined,
+  ownerUserId?: string
+): Promise<string> {
   // Use up to 8KB of the script — enough to capture the subject + tone without
   // blowing the input token budget.
   const scriptSlice = script.slice(0, 8000)
@@ -159,6 +167,7 @@ async function generateStyleDna(script: string, visualDirection?: string): Promi
     },
     {
       tag: 'style-dna',
+      userId: ownerUserId,
       zaiMaxAttempts: 3,
       cloudflareMaxAttempts: 3,
       groqMaxAttempts: 2,
@@ -223,7 +232,8 @@ a hand pouring water into a clear glass on a wooden nightstand, cinematic photor
 
 async function generateOneBatch(
   batchChunks: ImageChunk[],
-  styleDna: string
+  styleDna: string,
+  ownerUserId?: string
 ): Promise<string[]> {
   const chunkList = batchChunks
     .map((c, i) => `[Chunk ${i + 1}] ${c.text}`)
@@ -239,6 +249,7 @@ async function generateOneBatch(
     },
     {
       tag: `image-prompts-batch-${batchChunks.length}`,
+      userId: ownerUserId,
       zaiMaxAttempts: 3,
       cloudflareMaxAttempts: 3,
       groqMaxAttempts: 2,
@@ -283,6 +294,7 @@ async function generateOneBatch(
 async function generatePromptBatches(
   chunks: ImageChunk[],
   styleDna: string,
+  ownerUserId?: string,
   onProgress?: (done: number, total: number) => void
 ): Promise<string[]> {
   const batches: ImageChunk[][] = []
@@ -298,7 +310,7 @@ async function generatePromptBatches(
     while (nextBatch < batches.length) {
       const b = nextBatch++
       try {
-        results[b] = await generateOneBatch(batches[b], styleDna)
+        results[b] = await generateOneBatch(batches[b], styleDna, ownerUserId)
       } catch (err) {
         // Fall back to chunk-text-anchored generic prompts (subject FIRST,
         // then style DNA wrapping) so the batch can still proceed with
@@ -374,6 +386,10 @@ function splitTextIntoChunksLocal(text: string, maxLength: number): string[] {
 // ─── POST: start a Flow-mode image job (prompts → Google Flow handoff) ─────────
 
 export async function POST(req: NextRequest) {
+  // Per-account: internal orchestrator header or signed-in session.
+  const ownerUserId = await resolveCallerUserId(req)
+  if (!ownerUserId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredJobs()
   let body: {
     text?: string
@@ -401,6 +417,7 @@ export async function POST(req: NextRequest) {
     const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const job: ImageJob = {
       id: jobId,
+      ownerUserId,
       mode: body.mode === 'search' ? 'search' : 'flow',
       targetWidth: body.mode === 'search' ? (body.targetResolution === '4k' ? 3840 : 1920) : undefined,
       targetHeight: body.mode === 'search' ? (body.targetResolution === '4k' ? 2160 : 1080) : undefined,
@@ -435,6 +452,7 @@ export async function POST(req: NextRequest) {
     const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const job: ImageJob = {
       id: jobId,
+      ownerUserId,
       mode,
       targetWidth,
       targetHeight,
@@ -483,6 +501,7 @@ export async function POST(req: NextRequest) {
   const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const job: ImageJob = {
     id: jobId,
+    ownerUserId,
     mode,
     targetWidth: mode === 'search' ? (body.targetResolution === '4k' ? 3840 : 1920) : undefined,
     targetHeight: mode === 'search' ? (body.targetResolution === '4k' ? 2160 : 1080) : undefined,
@@ -516,6 +535,10 @@ export async function POST(req: NextRequest) {
 // ─── GET: poll job progress ─────────────────────────────────────────────────
 
 export async function GET(req: NextRequest) {
+  // Per-account: poll state only for the owner (internal header or session).
+  const ownerUserId = await resolveCallerUserId(req)
+  if (!ownerUserId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredJobs()
   const jobId = req.nextUrl.searchParams.get('jobId')
   if (!jobId) {
@@ -615,7 +638,7 @@ async function processJob(
     try {
       job.currentLabel = 'Designing visual style for the video'
       const scriptForStyle = promptRequest.chunks.map((c) => c.text).join(' ')
-      job.styleDna = await generateStyleDna(scriptForStyle, promptRequest.visualDirection)
+      job.styleDna = await generateStyleDna(scriptForStyle, promptRequest.visualDirection, job.ownerUserId)
       const totalBatches = Math.ceil(promptRequest.chunks.length / PROMPT_BATCH_SIZE)
       job.promptBatchesTotal = totalBatches
       job.promptBatchesDone = 0
@@ -649,6 +672,7 @@ async function processJob(
       const prompts = await generatePromptBatches(
         promptRequest.chunks,
         job.styleDna!,
+        job.ownerUserId,
         (done, total) => {
           job.promptBatchesDone = done
           job.promptBatchesTotal = total

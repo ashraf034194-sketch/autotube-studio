@@ -31,7 +31,7 @@ const QUICK_START = [
   {
     icon: FileText,
     title: 'Paste your script',
-    body: 'Any topic, minimum 50 characters. A 5,000-word script becomes a ~20-minute video. Load the sample to see how it looks.'
+    body: 'Any topic, minimum 50 characters. A 5,000-word script becomes a ~20-minute video. Paste your own script — nothing is pre-filled.'
   },
   {
     icon: Zap,

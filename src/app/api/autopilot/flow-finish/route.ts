@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { finalizeFlowImages, getFlowImageJob } from '@/app/api/images/route'
 import {
   beginStage,
@@ -22,6 +23,10 @@ export const dynamic = 'force-dynamic'
  * exactly as the pre-handoff autopilot would have.
  */
 export async function POST(req: NextRequest) {
+  // Per-account: only the run's owner can finish the handoff.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
+
   cleanupExpiredAutopilotJobs()
 
   let body: { autopilotId?: string }
@@ -35,7 +40,7 @@ export async function POST(req: NextRequest) {
   }
 
   const job = getAutopilotJob(body.autopilotId)
-  if (!job) {
+  if (!job || job.userId !== userId) {
     return NextResponse.json({ error: 'Autopilot run not found (it may have expired).' }, { status: 404 })
   }
   if (job.status !== 'awaiting_images') {

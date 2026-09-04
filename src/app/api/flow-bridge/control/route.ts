@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { bridgeControl } from '@/lib/flow-bridge'
 
 export const runtime = 'nodejs'
@@ -20,6 +21,9 @@ const ACTIONS = new Set([
 ])
 
 export async function POST(req: NextRequest) {
+  // Session-gated: the studio bridge is for signed-in accounts only.
+  const userId = await requireUserId()
+  if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
   let body: Record<string, unknown>
   try {
     body = (await req.json()) as Record<string, unknown>
