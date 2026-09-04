@@ -1,0 +1,86 @@
+{
+  "savedAt": 1788541608898,
+  "ua": null,
+  "cookies": [
+    {
+      "name": "GPS",
+      "value": "1",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1788543401.572422,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "YSC",
+      "value": "LmZciUJIpsw",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": -1,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://youtube.com",
+      "_crHasCrossSiteAncestor": false
+    },
+    {
+      "name": "VISITOR_INFO1_LIVE",
+      "value": "ttuv0hu4DCE",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1804093601.572494,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://youtube.com",
+      "_crHasCrossSiteAncestor": false
+    },
+    {
+      "name": "VISITOR_PRIVACY_METADATA",
+      "value": "CgJISxIEGgAgbg%3D%3D",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1804093601.572513,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://youtube.com",
+      "_crHasCrossSiteAncestor": false
+    },
+    {
+      "name": "__Secure-YNID",
+      "value": "21.YT=gqDfe1EpB5HFW8vlAkudt8qqAQBK3OxV6v6sOSqVGT_mcIxz6BIjsWCHrdhlZbd-Yvem0HciiVV-V-nNyhp4lTEwpQtbb0USJp8CcIG3wffkb7L-QOe4VwQF3x4InKYDqnwZwzGl9ZIKnxCNdzw3N0Rl8_lR7obHZL32x9qYCLG-I-LR4Keb2nB8E1g4vrv_1lQod0hVan7YuRh94MVBbG7RBzp6mAS_nGkYnin7DMkWWegg-F9EkEl_uYqlHB79abG_KKjeqs7l9lgIDb7FFn4NTSTw0hKLqx8OxN69AZ6fS-Dz_haE4A_Q68bEFYzEbLfUtZIH0IUF-ePmH2s-OQ",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1804093601.105482,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://youtube.com",
+      "_crHasCrossSiteAncestor": false
+    },
+    {
+      "name": "__Secure-ROLLOUT_TOKEN",
+      "value": "CMj5-4yKt6q_YhD5msbWtNWWAxiFiOzWtNWWAw%3D%3D",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1804093602.105584,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://youtube.com",
+      "_crHasCrossSiteAncestor": false
+    },
+    {
+      "name": "PREF",
+      "value": "tz=UTC",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1823101604.020799,
+      "httpOnly": false,
+      "secure": true,
+      "sameSite": "Lax"
+    }
+  ]
+}

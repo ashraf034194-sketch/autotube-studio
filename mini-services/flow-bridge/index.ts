@@ -57,6 +57,9 @@ const SELECTORS_PATH = path.join(ROOT, 'selectors.json')
 // The persisted cookie-transfer session. These are Google account SECRETS —
 // never returned over HTTP; only its presence and email are reported.
 const SESSION_COOKIES_PATH = path.join(ROOT, 'session-cookies.json')
+/** YouTube cookie snapshot for the B-roll clip agent (yt-dlp) — written by
+ *  POST /api/control {action:'warm-youtube'} after a real-Chrome YT visit. */
+const YT_COOKIES_PATH = path.join(ROOT, 'yt-cookies.json')
 
 const VIEWPORT = { width: 1280, height: 800 }
 
@@ -186,6 +189,8 @@ interface BridgeState {
   agentProgress?: Map<string, AgentBatchProgress>
   /** AGENT-BATCH (Task 39): agent settings applied this browser session? */
   agentSettingsDone?: boolean
+  /** UA the persistent context launched with (reused for yt-dlp cookie parity). */
+  launchUA?: string
 }
 
 /** One per-user Chromium context in the multi-tenant pool (Task 35). */
@@ -524,12 +529,14 @@ async function launch(target: 'flow' | 'signin' = 'flow'): Promise<void> {
     //   • init script below — belt-and-braces webdriver strip on every page/frame
     // Verified against the live sign-in flow: Google accepts this browser (the
     // identifier step returns normal account errors, not the security block).
+    const launchUA = selStr('userAgentOverride', hardenUserAgent(exe))
+    S.launchUA = launchUA
     S.context = await chromium.launchPersistentContext(PROFILE_DIR, {
       headless: true,
       executablePath: exe,
       viewport: VIEWPORT,
       acceptDownloads: true,
-      userAgent: selStr('userAgentOverride', hardenUserAgent(exe)),
+      userAgent: launchUA,
       args: [
         '--no-sandbox',
         '--disable-dev-shm-usage',
@@ -3218,6 +3225,63 @@ async function handleRequest(req: Request): Promise<Response> {
         // present when Google's block page is showing.
         await healBlockedProfile(true)
         return json({ ok: true, url: S.page?.url() ?? null })
+      }
+      if (action === 'warm-youtube') {
+        // B-ROLL AGENT SUPPORT: drive this REAL Chromium to YouTube so the
+        // profile mints genuine .youtube.com cookies (YSC / VISITOR_INFO1_LIVE /
+        // PREF — JS-attested, datacenter-IP-clean). The full jar is snapshotted
+        // to yt-cookies.json for yt-dlp (video clip downloads). The page parks
+        // back on about:blank afterwards (idle CPU guard style) and whatever
+        // the user's live Flow tab was doing is untouched — this action is
+        // fire-and-forget from the video pipeline.
+        try {
+          await ensureBrowser()
+          if (!S.page || !S.context) {
+            return json({ ok: false, error: S.lastError || 'Browser is not running.' }, 503)
+          }
+          await withTimeout(
+            S.page.goto('https://www.youtube.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }),
+            55_000,
+            'opening youtube.com for the cookie warmup'
+          )
+          await sleep(5000) // let YT JS mint/rotate cookies
+          const ytCookies: PwCookie[] = []
+          try {
+            const all = await withTimeout(S.context.cookies(), 12_000, 'yt cookie snapshot')
+            for (const c of all) {
+              if (String(c.domain).includes('youtube.com')) ytCookies.push(c)
+            }
+          } catch {
+            /* snapshot best effort */
+          }
+          try {
+            fs.writeFileSync(
+              YT_COOKIES_PATH,
+              JSON.stringify(
+                { savedAt: Date.now(), ua: S.launchUA ?? null, cookies: ytCookies },
+                null,
+                2
+              )
+            )
+          } catch {
+            /* disk best effort */
+          }
+          // Park the page (idle-CPU guard pattern) — no lingering YT tab.
+          try {
+            await withTimeout(S.page.goto('about:blank'), 10_000, 'parking after youtube warmup')
+          } catch {
+            /* non-fatal */
+          }
+          console.log(
+            `[flow-bridge] youtube warm-up done — ${ytCookies.length} .youtube.com cookies saved to yt-cookies.json`
+          )
+          return json({ ok: true, youtubeCookies: ytCookies.length })
+        } catch (err) {
+          return json(
+            { ok: false, error: err instanceof Error ? err.message : String(err) },
+            500
+          )
+        }
       }
       if (action === 'close-browser') {
         // Frees the Chromium RAM (video assembly needs it). The persistent

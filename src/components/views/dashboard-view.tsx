@@ -354,6 +354,68 @@ const STAGES = [
   { icon: Clapperboard, title: 'Video', text: 'Karaoke captions + smart editing' }
 ]
 
+// ── Demo video — present in EVERY account ────────────────────────────────────
+// A real finished AutoTube video (restored from the studio's own output) that
+// ships with the app itself: a brand-new account sees exactly what the engine
+// produces BEFORE making its first video. It is a bundled showcase asset —
+// clearly labeled "Demo" — never mixed into the user's own "Your videos" feed
+// (that feed stays 100% real per-user data).
+
+function DemoVideoCard({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
+  return (
+    <motion.section
+      initial={{ opacity: 0, y: 10 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.35, delay: 0.05 }}
+      aria-labelledby="demo-video-heading"
+    >
+      <Card className="overflow-hidden">
+        <CardHeader className="pb-3">
+          <CardTitle id="demo-video-heading" className="flex flex-wrap items-center gap-2 text-base">
+            <Play className="h-4 w-4 text-neon" aria-hidden="true" />
+            Demo — see a finished video first
+            <Badge variant="outline" className="border-neon/30 bg-neon/10 text-neon">
+              Included in every account
+            </Badge>
+          </CardTitle>
+          <CardDescription>
+            This is a real AutoTube output — script in, finished MP4 out: voiceover,
+            karaoke captions, images and music. Yours will look like this.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="overflow-hidden rounded-lg border border-neon/15 bg-black">
+            <video
+              className="aspect-video w-full"
+              controls
+              preload="metadata"
+              poster="/demo/autotube-demo-poster.jpg"
+              aria-label="Demo video — a finished AutoTube Studio video"
+            >
+              <source src="/demo/autotube-demo.mp4" type="video/mp4" />
+              Your browser cannot play this demo video.
+            </video>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-muted-foreground">
+              ~80 seconds · 1080p · made end-to-end by the same engine your script will use.
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              className="neon-glow"
+              onClick={() => onNavigate('create')}
+            >
+              <Play className="mr-1.5 h-4 w-4" aria-hidden="true" />
+              Make yours now
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </motion.section>
+  )
+}
+
 function formatElapsed(seconds: number): string {
   const s = Math.max(0, seconds)
   const m = Math.floor(s / 60)
@@ -858,6 +920,9 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
           </Button>
         </div>
       </motion.section>
+
+      {/* ── Demo video — bundled showcase, present in every account ── */}
+      <DemoVideoCard onNavigate={onNavigate} />
 
       {/* ── AI Engine (Groq) card ── */}
       <AiEngineCard status={engine} onStatus={setEngine} />

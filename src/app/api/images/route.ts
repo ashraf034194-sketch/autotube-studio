@@ -67,6 +67,11 @@ interface ImageJob {
    *  instead of the literal abstract word (which drags in unrelated stock
    *  photos like fitness imagery — the root cause of off-topic images). */
   altPrompts?: string[]
+  /** Search mode: CHARACTER NAMES detected in the script (owner request —
+   *  "script ma jo jo character aye ga character names k hissab sy images
+   *  ley ga hur hall ma"). Chunks that mention one of these get the character
+   *  query FIRST in the fetch ladder. Also powers the YouTube B-roll search. */
+  characters?: string[]
   /** Visual style preamble prepended to every prompt — keeps the whole batch
    *  looking like one movie instead of unrelated frames. (Flow mode only.) */
   styleDna?: string
@@ -571,6 +576,7 @@ export async function GET(req: NextRequest) {
     })),
     prompts: job.prompts,
     altPrompts: job.altPrompts ?? [],
+    characters: job.characters ?? [],
     chunks: job.chunks,
     styleDna: job.styleDna ?? null,
     promptBatchesTotal: job.promptBatchesTotal ?? null,
@@ -608,9 +614,13 @@ async function processJob(
   if (job.mode === 'search' && job.status === 'prompting' && promptRequest) {
     try {
       // LOCAL extraction — deterministic, instant, never rate-limited.
+      // CHARACTER MODE (owner request): the script's proper-noun characters
+      // are detected once; every chunk mentioning one leads with that
+      // character's query — in EVERY scenario.
       const keywords = extractKeywordPairs(promptRequest.chunks)
       job.prompts = keywords.primaries
       job.altPrompts = keywords.alternates
+      job.characters = keywords.characters
       job.total = keywords.primaries.length
       job.slots = keywords.primaries.map((_, i) => ({
         index: i,
@@ -618,9 +628,19 @@ async function processJob(
         chunkText: promptRequest.chunks[i]?.text ?? ''
       }))
       job.status = 'awaiting'
-      job.currentLabel = `${job.total} search keyword pairs ready (primary + visual alternate) — the fetch engine downloads real photos (${job.targetWidth}×${job.targetHeight})`
+      job.currentLabel =
+        (keywords.characters.length > 0
+          ? `${keywords.characters.length} characters detected (${keywords.characters
+              .slice(0, 3)
+              .join(', ')}) — `
+          : '') +
+        `${job.total} search keyword pairs ready (primary + visual alternate) — the fetch engine downloads real photos (${job.targetWidth}×${job.targetHeight})`
       console.log(
-        `[images] Job ${job.id} keyword pairs ready LOCALLY: ${job.total} queries (primary+alternate) — REAL-PHOTO FETCH (no Z.ai anywhere in this path)`
+        `[images] Job ${job.id} keyword pairs ready LOCALLY: ${job.total} queries (primary+alternate)` +
+          (keywords.characters.length > 0
+            ? `, CHARACTERS: ${keywords.characters.slice(0, 5).join(' | ')}`
+            : '') +
+          ' — REAL-PHOTO FETCH (no Z.ai anywhere in this path)'
       )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)

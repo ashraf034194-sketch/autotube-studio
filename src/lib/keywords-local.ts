@@ -25,8 +25,214 @@ export interface LocalKeywordPair {
   alternate: string
 }
 
-/** Extract one (primary, alternate) query pair from a narration chunk. */
-export function extractKeywordPair(chunkText: string): LocalKeywordPair {
+// ── CHARACTER-NAME EXTRACTION (owner request) ─────────────────────────────────
+//
+// "Google sy jo images leta ha agent wo script ma jo jo character aye ga
+//  character names k hissab sy images ley ga hur hall ma" — when a script
+//  names CHARACTERS (Albert Einstein, Napoleon, a city, a brand…), the image
+//  search must follow THOSE names, in every scenario.
+//
+// This is a deterministic proper-noun detector (no LLM):
+//   • MID-SENTENCE capitalized words are strong name evidence (sentence-start
+//     capitals are just grammar).
+//   • A sentence-start capital STILL qualifies when the word appears ≥3 times
+//     (recurring subject) or also mid-sentence somewhere.
+//   • Consecutive capitals merge into full names ("Albert Einstein").
+//     Titles (Mr/Dr/President…) attach to the following capital.
+//   • Months/days/languages/nationalities/common acronyms are NOT characters.
+// The output powers both the per-chunk keyword pairs and the YouTube B-roll
+// search queries (src/lib/video/clips-fetch.ts).
+
+const NON_CHARACTER_CAPS = new Set([
+  // months / days
+  'January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
+  'September', 'October', 'November', 'December', 'Monday', 'Tuesday',
+  'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday',
+  // languages / nationalities (grammar, not a searchable character)
+  'English', 'German', 'French', 'Spanish', 'Russian', 'Chinese', 'Japanese',
+  'Korean', 'Arabic', 'Hindi', 'Urdu', 'Italian', 'Portuguese', 'Dutch',
+  'American', 'British', 'European', 'African', 'Asian', 'Indian', 'Pakistani',
+  'Germanys', 'Russias',
+  // common grammar / glue caps
+  'I', 'A', 'An', 'The', 'But', 'And', 'Or', 'So', 'If', 'Then', 'Now',
+  'This', 'That', 'These', 'Those', 'There', 'Here', 'What', 'When', 'Where',
+  'Why', 'How', 'Who', 'Its', "It's", 'You', 'Your', 'We', 'Our', 'They',
+  'Their', 'He', 'She', 'His', 'Her', 'Chapter', 'Part', 'Act', 'Scene',
+  'Episode', 'Section', 'Step', 'First', 'Second', 'Third', 'Finally',
+  'Meanwhile', 'However', 'Therefore', 'Because', 'Also', 'Plus', 'Okay',
+  'Well', 'Anyway', 'Instead', 'Actually', 'Basically', 'Today', 'Tonight',
+  'Yesterday', 'Tomorrow', 'Earth', 'Internet', 'Google', 'Youtube',
+  // acronyms that flood modern scripts but are not characters
+  'AI', 'TV', 'OK', 'US', 'UK', 'EU', 'UN', 'PC', 'PS', 'CD', 'DVD', 'APP',
+  'WSJ', 'CEO', 'CTO', 'CFO', 'USA', 'USSR', 'RSS', 'FAQ'
+])
+
+const TITLE_WORDS = new Set([
+  'Mr', 'Mrs', 'Ms', 'Dr', 'Prof', 'Professor', 'Sir', 'Lady', 'Lord', 'King',
+  'Queen', 'President', 'Captain', 'General', 'Saint', 'St', 'Pope', 'Father',
+  'Brother', 'Sister', 'Uncle', 'Aunt', 'Detective', 'Agent', 'Doctor'
+])
+
+interface CapToken {
+  raw: string
+  lower: string
+  /** capitalized AND NOT at a sentence start (strong evidence). */
+  midSentence: boolean
+}
+
+/** Detect recurring proper nouns ("characters") in a script, ranked by
+ *  strength. Returns display-cased names, strongest first (max 8). */
+export function extractCharacterNames(script: string): string[] {
+  const rawTokens = script.replace(/\s+/g, ' ').trim().split(' ')
+  if (rawTokens.length === 0) return []
+
+  const stripWord = (t: string): string =>
+    t.replace(/^[^A-Za-z]+|[^A-Za-z']+$/g, '').replace(/'s$/i, '')
+  const isCapitalized = (w: string): boolean => /^[A-Z][a-z'\-]+$/.test(w)
+  const isAcronym = (w: string): boolean => /^[A-Z]{2,4}$/.test(w)
+
+  let sentenceStart = true
+  const capRuns: CapToken[][] = []
+  let currentRun: CapToken[] = []
+
+  const flushRun = (): void => {
+    if (currentRun.length > 0) capRuns.push(currentRun)
+    currentRun = []
+  }
+
+  for (const raw of rawTokens) {
+    const stripped = stripWord(raw)
+    if (!stripped) {
+      // punctuation-only token (… — .) — keep going, could end a sentence
+      if (/[.!?]$/.test(raw)) sentenceStart = true
+      continue
+    }
+    const endsSentence = /[.!?…]+$/.test(raw)
+    const cap = isCapitalized(stripped) || isAcronym(stripped)
+    const isTitle = TITLE_WORDS.has(stripped)
+    const filtered = NON_CHARACTER_CAPS.has(stripped) && !isTitle
+
+    if (cap && !filtered) {
+      currentRun.push({
+        raw: isTitle ? stripped : stripped,
+        lower: stripped.toLowerCase(),
+        midSentence: !sentenceStart || isTitle
+      })
+      // A comma / semicolon / colon separates entities — "in Berlin, Kaiser
+      // Wilhelm ruled" must NOT merge Berlin+Kaiser into one name. A sentence
+      // END (. ! ?) separates even harder — "…in Princeton. Napoleon once…"
+      // must never become "Princeton Napoleon".
+      if (/[,;:]+$/.test(raw) || endsSentence) flushRun()
+    } else {
+      // A lowercase/filtered word breaks a name run — EXCEPT a title that was
+      // filtered as standalone still binds forward when next is capital? No:
+      // filtered titles only bind when the title ITSELF survives the caps test
+      // (they do: "Dr" is capitalized and in TITLE_WORDS).
+      flushRun()
+    }
+    sentenceStart = endsSentence
+  }
+  flushRun()
+
+  // Collapse each run into candidate names (1..3 tokens).
+  interface Candidate {
+    name: string
+    lower: string
+    midCount: number
+    totalCount: number
+    multiToken: boolean
+  }
+  const candidates = new Map<string, Candidate>()
+  const bump = (name: string, mid: boolean): void => {
+    const lower = name.toLowerCase()
+    const c = candidates.get(lower) ?? {
+      name,
+      lower,
+      midCount: 0,
+      totalCount: 0,
+      multiToken: name.includes(' ')
+    }
+    if (mid) c.midCount++
+    c.totalCount++
+    candidates.set(lower, c)
+  }
+
+  for (const run of capRuns) {
+    // Titles lean forward: "President Lincoln" → keep the title inside the name
+    // only when followed by a capital (they are, by run construction).
+    // Emit the FULL run (≤3 tokens) plus, for 3-token runs, the last 2 tokens
+    // (often the personal name: "Dr. Albert Einstein" → "Albert Einstein").
+    const tokens = run.map((t) => t.raw)
+    if (tokens.length <= 3) {
+      bump(tokens.join(' '), run.some((t) => t.midSentence))
+    } else {
+      // Long run (likely a place/organization chain) — take 2-word windows.
+      for (let i = 0; i + 1 < tokens.length; i += 2) {
+        bump(`${tokens[i]} ${tokens[i + 1]}`, run[i].midSentence || run[i + 1].midSentence)
+      }
+    }
+    if (tokens.length >= 2) {
+      const tail = tokens.filter((t) => !TITLE_WORDS.has(t))
+      if (tail.length >= 1 && tail.length <= 2) {
+        bump(tail.join(' '), run.some((t) => t.midSentence))
+      }
+    }
+    // Every single token also counts (single-word characters: "Napoleon").
+    for (const t of run) {
+      if (!TITLE_WORDS.has(t.raw)) bump(t.raw, t.midSentence)
+    }
+  }
+
+  // Qualification: mid-sentence evidence ≥1, OR total ≥3 (recurring subject).
+  // Score: mid-sentence evidence weighs double; multi-token names get a bonus.
+  // The dedupe below prefers FULL multi-token names over their single tokens
+  // ("Albert Einstein" beats both "Albert" and "Einstein" — the full name is
+  // the strongest image-search query).
+  const qualified = [...candidates.values()]
+    .filter((c) => c.name.length > 2 && (c.midCount >= 1 || c.totalCount >= 3))
+    .map((c) => ({ ...c, score: c.midCount * 2 + c.totalCount }))
+    .sort((a, b) => (a.multiToken === b.multiToken ? b.score - a.score : a.multiToken ? -1 : 1))
+
+  // Prefer the richest form: if "albert einstein" and "einstein" both
+  // qualified, keep the longer name (dedupe by token-overlap).
+  const kept: Candidate[] = []
+  for (const c of qualified) {
+    const clashing = kept.some((k) => {
+      const kt = k.lower.split(' ')
+      const ct = c.lower.split(' ')
+      return kt.some((t) => ct.includes(t))
+    })
+    if (!clashing) kept.push(c)
+    if (kept.length >= 8) break
+  }
+  return kept.map((k) => k.name)
+}
+
+/** Which of the detected characters are mentioned in this chunk? (All tokens
+ *  of the name must appear — order-insensitive, case-insensitive.) */
+export function charactersInChunk(chunkText: string, characters: string[]): string[] {
+  const lower = ` ${chunkText
+    .toLowerCase()
+    .replace(/['’]s\b/g, ' ')
+    .replace(/[^a-z0-9'\s]/g, ' ')
+    .replace(/\s+/g, ' ')} `
+  const hits: string[] = []
+  for (const name of characters) {
+    const toks = name.toLowerCase().split(/\s+/).filter((t) => t.length > 1)
+    if (toks.length === 0) continue
+    if (toks.every((t) => lower.includes(` ${t} `))) hits.push(name)
+  }
+  return hits
+}
+
+/** Extract one (primary, alternate) query pair from a narration chunk.
+ *  When `characters` are known and one is mentioned in this chunk, the
+ *  CHARACTER query becomes the primary — in EVERY scenario (owner request:
+ *  images follow character names, always). */
+export function extractKeywordPair(
+  chunkText: string,
+  characters: string[] = []
+): LocalKeywordPair {
   const raw = chunkText.replace(/\s+/g, ' ').trim()
   const words = raw
     .toLowerCase()
@@ -56,6 +262,35 @@ export function extractKeywordPair(chunkText: string): LocalKeywordPair {
 
   // Literal pool = concrete words only (no abstract, no pure numbers).
   const literal = content.filter((w) => !abstractWords.has(w))
+
+  // ── 0. CHARACTER-NAME PRIORITY (owner request — "hur hall ma") ──────────
+  // If a detected character is mentioned in this chunk, its query leads.
+  const charsHere = charactersInChunk(raw, characters)
+  const nameTokens = new Set(charsHere.flatMap((n) => n.toLowerCase().split(/\s+/)))
+  // Context words: the chunk's own salient content that is NOT part of the
+  // name — grounds the photo in the scene ("albert einstein lecture hall").
+  const ctxWords = literal.filter((w) => !nameTokens.has(w)).slice(0, 4)
+  if (charsHere.length > 0) {
+    const main = charsHere[0]
+    const mainTokens = main.toLowerCase().split(/\s+/).length
+    const ctxBudget = mainTokens >= 2 ? 1 : 2
+    const primary = clipWords(`${main} ${ctxWords.slice(0, ctxBudget).join(' ')}`.trim(), 5)
+    let alternate: string
+    if (charsHere.length > 1) {
+      const second = charsHere[1]
+      const secondTokens = second.toLowerCase().split(/\s+/).length
+      alternate = clipWords(
+        `${second} ${ctxWords.slice(secondTokens >= 2 ? 0 : 1, secondTokens >= 2 ? 1 : 3).join(' ')}`.trim(),
+        5
+      )
+    } else {
+      alternate = clipWords(`${main} ${ctxWords.slice(1, 3).join(' ')}`.trim(), 5)
+    }
+    if (normalizeQuery(alternate) === normalizeQuery(primary)) {
+      alternate = `${clipWords(main, 3)} portrait`
+    }
+    return { primary, alternate }
+  }
 
   // ── 2. Salience ranking of the literal words ─────────────────────────────
   const scored = literal.map((w, i) => {
@@ -113,14 +348,20 @@ export function extractKeywordPair(chunkText: string): LocalKeywordPair {
   return { primary, alternate }
 }
 
-/** Keyword pairs for every chunk — instant, no AI calls. */
+/** Keyword pairs for every chunk — instant, no AI calls.
+ *  `script` (optional, defaults to the joined chunks) drives character-name
+ *  detection so queries follow the script's characters. */
 export function extractKeywordPairs(
-  chunks: { text: string }[]
-): { primaries: string[]; alternates: string[] } {
-  const pairs = chunks.map((c) => extractKeywordPair(c.text ?? ''))
+  chunks: { text: string }[],
+  script?: string
+): { primaries: string[]; alternates: string[]; characters: string[] } {
+  const source = script && script.trim().length >= 40 ? script : chunks.map((c) => c.text ?? '').join(' ')
+  const characters = extractCharacterNames(source)
+  const pairs = chunks.map((c) => extractKeywordPair(c.text ?? '', characters))
   return {
     primaries: pairs.map((p) => p.primary),
-    alternates: pairs.map((p) => p.alternate)
+    alternates: pairs.map((p) => p.alternate),
+    characters
   }
 }
 
@@ -165,6 +406,7 @@ const STOPWORDS = new Set([
   'most', 'other', 'others', 'even', 'ever', 'never', 'always', 'still',
   'again', 'back', 'away', 'down', 'off', 'only', 'because', 'while',
   'until', 'since', 'though', 'although', 'however', 'therefore', 'thus',
+  'meanwhile', 'instead', 'perhaps', 'somehow', 'anyway', 'moreover',
   'shall', 'should', 'may', 'might', 'must', 'need', 'needs', 'want', 'wants',
   'says', 'said', 'say', 'tell', 'told', 'know', 'known', 'think', 'thought',
   'see', 'seen', 'come', 'came', 'goes', 'gone', 'went', 'take', 'took',

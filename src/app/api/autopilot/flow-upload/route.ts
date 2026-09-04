@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
+import { UNAUTHORIZED_JSON } from '@/lib/auth'
+import { resolveCallerUserId } from '@/lib/autopilot/internal'
 import {
   emptyFlowSlots,
   getFlowImageJob,
@@ -81,8 +82,9 @@ export function mirrorToAutopilot(
 }
 
 export async function POST(req: NextRequest) {
-  // Per-account: uploads only land on the signed-in user's OWN run.
-  const userId = await requireUserId()
+  // Per-account: uploads only land on the signed-in user's OWN run (the
+  // internal orchestrator passes the owner id via x-autotube-owner).
+  const userId = await resolveCallerUserId(req)
   if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
 
   cleanupExpiredAutopilotJobs()

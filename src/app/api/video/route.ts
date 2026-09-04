@@ -29,7 +29,7 @@ export const dynamic = 'force-dynamic'
 // snapshot shows a "queued" stage) and start as slots free. Cached on
 // globalThis so dev HMR cannot fork the counter across module instances.
 const MAX_CONCURRENT_ASSEMBLIES = 2
-const gSem = globalThis as unknown as { __videoAssemblySem?: { active: number; queue: number[] } }
+const gSem = globalThis as unknown as { __videoAssemblySem?: { active: number; queue: (() => void)[] } }
 const SEM = (gSem.__videoAssemblySem ??= { active: 0, queue: [] })
 
 /**
@@ -596,6 +596,14 @@ export async function POST(req: NextRequest) {
     textHighlightsCount: snap.textHighlightsCount,
     outroApplied: snap.outroApplied,
     outroCtaText: snap.outroCtaText,
+    motionApplied: snap.motionApplied,
+    faceZoomApplied: snap.faceZoomApplied,
+    faceZoomCount: snap.faceZoomCount,
+    effectsApplied: snap.effectsApplied,
+    effectsCount: snap.effectsCount,
+    brollApplied: snap.brollApplied,
+    brollCount: snap.brollCount,
+    brollSource: snap.brollSource,
     resolution: snap.resolution,
     videoWidth: snap.videoWidth,
     videoHeight: snap.videoHeight

@@ -110,7 +110,9 @@ function formatElapsed(seconds: number): string {
 
 export function AppShell() {
   const { data: session, status } = useSession()
-  const [page, setPage] = useState<AppPage>('create')
+  // DIRECT DASHBOARD (owner request): after sign-in / sign-up the app opens
+  // straight on the Dashboard page — no onboarding detour, no wizard-first.
+  const [page, setPage] = useState<AppPage>('dashboard')
   const [studioVariant, setStudioVariant] = useState<StudioVariant>('search')
   const [mobileOpen, setMobileOpen] = useState(false)
   const user = session?.user
@@ -135,36 +137,21 @@ export function AppShell() {
       /* private mode */
     }
     const raf = requestAnimationFrame(() => {
-      setPage('create')
+      // Fresh sign-in (or account switch) → land on the DASHBOARD (owner
+      // request: “sign in / sign up k baad direct dashboard page khule”).
+      setPage('dashboard')
       setMobileOpen(false)
     })
     return () => cancelAnimationFrame(raf)
   }, [user?.id])
 
-  // Restore the last visited page — post-hydration (localStorage is
-  // client-only), deferred to the frame before paint so there is no flash
-  // and no SSR mismatch.
-  useEffect(() => {
-    let saved: AppPage | null = null
-    try {
-      saved = window.localStorage.getItem(PAGE_KEY) as AppPage | null
-    } catch {
-      saved = null
-    }
-    if (!saved || !NAV.some((g) => g.items.some((i) => i.key === saved))) return
-    const id = requestAnimationFrame(() => setPage(saved))
-    return () => cancelAnimationFrame(id)
-  }, [])
-
   const navigate = useCallback((next: AppPage) => {
     setPage(next)
     if (next === 'google') setStudioVariant('search')
     if (next === 'flow') setStudioVariant('flow')
-    try {
-      window.localStorage.setItem(PAGE_KEY, next)
-    } catch {
-      /* private mode */
-    }
+    // NOTE: the page is intentionally NOT persisted anymore — every fresh
+    // session / reload lands on the Dashboard (owner request). PAGE_KEY only
+    // remains in the cleanup list above to wipe legacy residue.
     setMobileOpen(false)
     if (typeof window !== 'undefined') window.scrollTo({ top: 0 })
   }, [])

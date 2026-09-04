@@ -877,9 +877,15 @@ export async function POST(req: NextRequest) {
     }
   }
 
-  // ── MULTI-USER: unlimited concurrent runs ──
-  // The old "one active autopilot at a time" gate was removed at the owner's
-  // request — every user gets their own job (keyed by id in the shared store).
+  // ── MULTI-USER + 3-RUN CAP (owner request: "user at a time 3 videos tak
+  // generate kar sakta hai") ──
+  // Every user gets their own jobs (keyed by id in the shared store), but a
+  // single account may keep at most MAX_RUNS_PER_USER runs working at once.
+  // "Working" = running | awaiting_images | waiting_quota (a quota-waiting run
+  // still counts — it WILL resume and keep a slot busy). The count merges the
+  // LIVE in-memory store and the persisted AutopilotRun rows (recovery
+  // re-drives those server-side), deduped by run id — so browser-closed and
+  // laptop-off runs still hold their slots honestly.
   // Heavy shared resources stay safe naturally:
   //   • image generation  — all engines enqueue into the ONE Flow Bridge,
   //                          which processes tasks strictly one at a time
@@ -887,6 +893,31 @@ export async function POST(req: NextRequest) {
   //                          (queued beyond the cap)
   //   • voiceover / LLM   — per-request, independent
   // Cleanup: stale runs expire via the TTL sweeper in GET.
+  const MAX_RUNS_PER_USER = 3
+  const ACTIVE_STATUSES = new Set(['running', 'awaiting_images', 'waiting_quota'])
+  const activeIds = new Set<string>()
+  for (const j of autopilotJobs.values()) {
+    if (j.userId === userId && ACTIVE_STATUSES.has(j.status)) activeIds.add(j.id)
+  }
+  try {
+    const rows = await db.autopilotRun.findMany({
+      where: { userId, status: { in: ['running', 'awaiting_images', 'waiting_quota'] } },
+      select: { id: true }
+    })
+    for (const r of rows) activeIds.add(r.id)
+  } catch {
+    /* DB hiccup — the in-memory count alone is a good gate */
+  }
+  if (activeIds.size >= MAX_RUNS_PER_USER) {
+    return NextResponse.json(
+      {
+        error:
+          `You already have ${activeIds.size} videos being made right now (the limit is ${MAX_RUNS_PER_USER} at a time). ` +
+          'Wait for one to finish — check the Build page — then start the next one.'
+      },
+      { status: 429 }
+    )
+  }
   cleanupExpiredAutopilotJobs()
 
   const job: AutopilotJobInternal = {

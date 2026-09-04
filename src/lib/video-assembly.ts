@@ -4,6 +4,9 @@ import { promisify } from 'util'
 import fs from 'fs'
 import path from 'path'
 import os from 'os'
+import { detectFaceAnchors, anchorFor, type FaceAnchor } from '@/lib/video/face-detect'
+import { fetchBrollClips, type BrollClip } from '@/lib/video/clips-fetch'
+import { extractCharacterNames } from '@/lib/keywords-local'
 
 const execFileAsync = promisify(execFile)
 
@@ -204,6 +207,42 @@ function buildCoverScale(w: number, h: number): string {
  * a given script always yields the same video.
  */
 const TRANSITION_DURATION = 0.5 // seconds of overlap per transition
+
+// ─── 2026-09 OWNER FEATURES: motion + effects + B-roll ──────────────────────
+// "Pic zoom in or out hogi face or body py" → MOTION timeline: per-image
+// single-packet branches (see the MOTION TIMELINE block for the memory story).
+/** Zoom ceiling for the motion path — enough to feel, not enough to soft. */
+const MOTION_ZOOM = 1.13
+/** Branch-count cap for the motion path — every idle branch holds one decoded
+ *  frame (~8-13MB), so giant timelines fall back to the static pipeline. */
+const MOTION_MAX_BRANCHES = (() => {
+  const n = Number(process.env.AUTOTUBE_MOTION_MAX_BRANCHES)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 90
+})()
+
+// "hur 2,3 images k bad effect images k oppar lagaye ga" → every 3rd image
+// gets a stylize effect baked into its normalized JPEG (zero encode cost).
+const EFFECT_EVERY_N = 3
+const EFFECT_CHAINS: { id: string; label: string; vf: string }[] = [
+  { id: 'vivid', label: 'Vivid pop', vf: 'eq=saturation=1.34:contrast=1.10' },
+  { id: 'vignette', label: 'Cinematic vignette', vf: 'vignette=PI/5' },
+  { id: 'warm', label: 'Warm grade', vf: 'colorbalance=rs=0.05:bs=-0.06' },
+  { id: 'cool', label: 'Cool grade', vf: 'colorbalance=rs=-0.05:bs=0.05' },
+  { id: 'mono', label: 'Mono punch', vf: 'hue=s=0,eq=contrast=1.14' },
+  {
+    id: 'glow',
+    label: 'Dreamy glow',
+    vf: 'split[a][b];[a]boxblur=8:2[bl];[b][bl]blend=all_mode=screen:all_opacity=0.32'
+  }
+]
+function effectForIndex(i: number): { id: string; label: string; vf: string } | null {
+  if ((i + 1) % EFFECT_EVERY_N !== 0) return null // every 3rd image
+  return EFFECT_CHAINS[Math.floor(i / EFFECT_EVERY_N) % EFFECT_CHAINS.length]
+}
+
+// "5 sy 7 choty clips youtube sy saff sothry" → B-roll splice targets.
+const BROLL_TARGET_MIN = 5
+const BROLL_TARGET_MAX = 7
 
 /** Transition types — curated subset of FFmpeg xfade transitions that look
  * subtle + professional (no garish TikTok-style effects). */
@@ -486,6 +525,9 @@ export type VideoStage =
   | 'finalizing'
   | 'done'
   | 'error'
+  // Informal live labels (queue wait, B-roll fetch, …) — kept as plain
+  // strings so the polling UI can show honest human phrases.
+  | (string & {})
 
 /**
  * Phase 6 PART 2 — A key-moment text highlight overlaid on a specific clip.
@@ -536,6 +578,23 @@ export interface VideoJob {
   outroApplied?: boolean
   /** The LLM-generated (or fallback) CTA text shown on the outro end card (for UI display). */
   outroCtaText?: string
+  // ── 2026-09 owner features (motion / effects / B-roll) ──
+  /** 'on' if the motion timeline was used (per-image zoom/pan). */
+  motionApplied?: boolean
+  /** 'on' if at least one zoom/pan was anchored on a detected FACE. */
+  faceZoomApplied?: boolean
+  /** How many images had a face-anchored motion. */
+  faceZoomCount?: number
+  /** 'on' if stylize effects were baked onto every 3rd image. */
+  effectsApplied?: boolean
+  /** How many images received an effect. */
+  effectsCount?: number
+  /** 'on' if B-roll clips were spliced into the timeline. */
+  brollApplied?: boolean
+  /** How many B-roll clips are in the video. */
+  brollCount?: number
+  /** 'youtube' | 'wikimedia' | 'none' — where the B-roll came from. */
+  brollSource?: string
   /** Phase 6 P4 — output resolution. Default '1080p'. '4k' = 3840×2160. */
   resolution?: OutputResolution
   /** Phase 6 P4 — measured output width (ffprobe-verified, for UI display). */
@@ -2386,17 +2445,28 @@ interface FastListEntry {
 
 /** Stage A: normalize ONE source image to the output geometry as a JPEG.
  * `blurred` renders the title-card / outro backgrounds (boxblur + 55% black
- * overlay, matching the legacy drawtext cards' visual language). */
+ * overlay, matching the legacy drawtext cards' visual language).
+ * `supersample` (motion path) normalizes to 1.25× the output geometry so the
+ * per-image zoompan always crops DOWN (crisp at every zoom level).
+ * `effect` bakes a stylize chain onto the image (owner request — an effect
+ * lands on every 3rd image). */
 function buildFastNormalizeArgs(
   src: string,
   outPath: string,
   geo: OutputGeometry,
-  blurred: boolean
+  blurred: boolean,
+  opts?: { supersample?: number; effect?: string }
 ): string[] {
+  const ss = opts?.supersample && opts.supersample > 1 ? opts.supersample : 1
+  const w = Math.round(geo.w * ss)
+  const h = Math.round(geo.h * ss)
+  // Effect AFTER the cover+unsharp base; the glow chain has its own labeled
+  // sub-graph so it is appended as a fresh filter chain segment.
+  const effect = opts?.effect ? `,${opts.effect}` : ''
   const vf =
-    buildCoverScale(geo.w, geo.h) +
+    buildCoverScale(w, h) +
     ',setsar=1' +
-    (blurred ? ',boxblur=20:2,drawbox=color=black@0.55:t=fill' : ',unsharp=5:5:0.35:5:5:0.0')
+    (blurred ? ',boxblur=20:2,drawbox=color=black@0.55:t=fill' : `,unsharp=5:5:0.35:5:5:0.0${effect}`)
   return [
     '-y', '-hide_banner', '-loglevel', 'error',
     '-i', src,
@@ -2639,6 +2709,174 @@ function writeFastConcatList(listPath: string, entries: FastListEntry[]): void {
   fs.writeFileSync(listPath, lines.join('\n') + '\n', 'utf-8')
 }
 
+// ─── MOTION TIMELINE (2026-09 owner request) ────────────────────────────────
+// "Pic zoom in or out hogi face or body py" — every image gets a Ken-Burns
+// zoom/pan aimed at its detected FACE (or body/subject zone).
+//
+// DESIGN (memory-first, measured on this 4GB box):
+//   • N parallel `-loop 1 -t <dur>` image inputs (the classic pattern) buffer
+//     their decoded frames while the concat filter waits for earlier inputs —
+//     1.5GB RSS at 16 images → dev-server OOM-kill (measured).
+//   • THE FIX: every image enters as a SINGLE-PACKET input (`-i img.jpg`, no
+//     loop) and its own zoompan DUPLICATES it: d=<frames>:fps=30. An idle
+//     branch holds ONE frame (~8MB) instead of its whole window. Measured:
+//     16 images → 493MB peak; images + video-clip branches → 580MB. Flat.
+//   • B-roll clips join as finite video inputs (scale/crop/fps + input -t
+//     clamp) — backpressured, bounded.
+//   • Boundary math: branch i covers [round(start_i·fps), round(end_i·fps)) —
+//     each image switch lands within HALF A FRAME of its exact chunk time,
+//     never accumulating. Per-branch zoom/pan cycles restart at each image
+//     (variants rotate) and ANCHOR on the image's face/body.
+
+interface MotionBranch {
+  path: string
+  kind: 'image' | 'card' | 'clip'
+  /** exact display duration (seconds). */
+  durationSec: number
+  /** image index (anchor + variant rotation) — image branches only. */
+  imageIndex?: number
+  /** face/body anchor — image branches only. */
+  anchor?: FaceAnchor
+}
+
+type MotionVariant = 'face-zoom-in' | 'face-zoom-out' | 'face-drift-in' | 'body-zoom-in'
+
+const MOTION_VARIANTS: MotionVariant[] = ['face-zoom-in', 'face-zoom-out', 'face-drift-in', 'body-zoom-in']
+
+/** Branch input args (single packet for images, -t clamp for clips). */
+function motionInputArgs(b: MotionBranch): string[] {
+  if (b.kind === 'clip') {
+    return ['-t', b.durationSec.toFixed(3), '-i', b.path]
+  }
+  return ['-i', b.path]
+}
+
+/** One branch's filter chain → [mN] (30fps, geo-sized, yuv420p). */
+function motionBranchFilter(b: MotionBranch, geo: OutputGeometry, index: number, variant: MotionVariant): string {
+  const out = `[m${index}]`
+  const inLabel = `${index}:v`
+  const frames = Math.max(2, Math.round(b.durationSec * geo.fps))
+  if (b.kind === 'clip') {
+    return (
+      `[${inLabel}]scale=${geo.w}:${geo.h}:force_original_aspect_ratio=increase,` +
+      `crop=${geo.w}:${geo.h},setsar=1,fps=${geo.fps},format=yuv420p${out}`
+    )
+  }
+  if (b.kind === 'card') {
+    // Title/outro backgrounds: static hold (z pinned to 1), geo-sized.
+    return (
+      `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,` +
+      `zoompan=z='1':x='0':y='0':d=${frames}:fps=${geo.fps}:s=${geo.w}x${geo.h},format=yuv420p${out}`
+    )
+  }
+  const a = b.anchor ?? { ax: 0.5, ay: 0.38, bx: 0.5, by: 0.62, hasFace: false, index: -1 }
+  const zMax = MOTION_ZOOM.toFixed(4)
+  const t = frames
+  const clampX = (fx: string): string => `max(0,min(${fx}*iw-(iw/zoom)/2,iw-iw/zoom))`
+  const clampY = (fy: string): string => `max(0,min(${fy}*ih-(ih/zoom)/2,ih-ih/zoom))`
+  const common = `:d=${frames}:fps=${geo.fps}:s=${geo.w}x${geo.h}`
+  switch (variant) {
+    case 'face-zoom-in':
+      // 1.0 → zMax while the crop center holds the FACE.
+      return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,zoompan=z='1+(${zMax}-1)*on/${t}':x='${clampX(a.ax.toFixed(4))}':y='${clampY(a.ay.toFixed(4))}'${common},format=yuv420p${out}`
+    case 'face-zoom-out':
+      // zMax → 1.0 — the face fills the frame, then relaxes to the full shot.
+      return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,zoompan=z='${zMax}-(${zMax}-1)*on/${t}':x='${clampX(a.ax.toFixed(4))}':y='${clampY(a.ay.toFixed(4))}'${common},format=yuv420p${out}`
+    case 'face-drift-in':
+      // Zoom 1.0 → zMax while drifting horizontally INTO the face column.
+      return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,zoompan=z='1+(${zMax}-1)*on/${t}':x='max(0,min((0.5+(${a.ax.toFixed(4)}-0.5)*on/${t})*iw-(iw/zoom)/2,iw-iw/zoom))':y='${clampY(a.ay.toFixed(4))}'${common},format=yuv420p${out}`
+    default: // body-zoom-in — the torso under the face.
+      return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,zoompan=z='1+(${zMax}-1)*on/${t}':x='${clampX(a.bx.toFixed(4))}':y='${clampY(a.by.toFixed(4))}'${common},format=yuv420p${out}`
+  }
+}
+
+/** Stage B (MOTION): ONE encode over single-packet branches. Same OOM-safe
+ *  shape as the static fast path — video-only, -an, single x264 pass; the
+ *  ASS + fades burn on the concatenated timeline. */
+function buildMotionTimelineArgs(o: {
+  branches: MotionBranch[]
+  assPath: string | null
+  outputPath: string
+  totalDuration: number
+  geo: OutputGeometry
+  preset: string
+  crf: string
+  threads: number
+}): string[] {
+  const inputArgs: string[] = []
+  o.branches.forEach((b) => inputArgs.push(...motionInputArgs(b)))
+  const chains = o.branches.map((b, i) =>
+    motionBranchFilter(b, o.geo, i, MOTION_VARIANTS[i % MOTION_VARIANTS.length])
+  )
+  const concatIn = o.branches.map((_, i) => `[m${i}]`).join('')
+  const fadeOutStart = Math.max(0, o.totalDuration - 0.6).toFixed(3)
+  let post = `format=yuv420p,fade=t=in:st=0:d=${FADE_SECONDS},fade=t=out:st=${fadeOutStart}:d=0.6`
+  if (o.assPath) post += `,ass=${escapeFilterPath(o.assPath)}`
+  const filterComplex = [
+    ...chains,
+    `${concatIn}concat=n=${o.branches.length}:v=1:a=0[vcat]`,
+    `[vcat]${post}[vout]`
+  ].join(';')
+  return [
+    '-y', '-hide_banner',
+    ...inputArgs,
+    '-filter_complex', filterComplex,
+    '-map', '[vout]',
+    '-c:v', 'libx264',
+    '-preset', o.preset,
+    '-crf', o.crf,
+    '-pix_fmt', 'yuv420p',
+    '-threads', String(o.threads),
+    '-r', String(o.geo.fps),
+    '-t', o.totalDuration.toFixed(3),
+    '-an', // no audio — Stage C muxes it with stream-copy video
+    '-movflags', '+faststart',
+    o.outputPath
+  ]
+}
+
+// ─── B-roll splice planning ─────────────────────────────────────────────────
+
+interface SplicePlan {
+  /** window index → the clip spliced into it (at most one per window). */
+  byWindow: Map<number, { clip: BrollClip; take: number }>
+}
+
+/** Choose which image windows host the B-roll clips: spread across the
+ * timeline (never the very first/last image), preferring the LARGEST windows
+ * so the take is meaningful while the image still holds a beat on each side.
+ * Total timeline length is unchanged — a clip CONSUMES part of its window. */
+function planBrollSplices(
+  windows: { startSec: number; endSec: number }[],
+  clips: BrollClip[]
+): SplicePlan {
+  const byWindow = new Map<number, { clip: BrollClip; take: number }>()
+  if (clips.length === 0 || windows.length < 4) return { byWindow }
+  const N = windows.length
+  // Candidate windows: spread from ~12% to ~88% of the timeline, ranked by
+  // duration so short windows never steal a clip from a better host.
+  const candidates: { i: number; dur: number }[] = []
+  for (let i = 1; i < N - 1; i++) {
+    const dur = windows[i].endSec - windows[i].startSec
+    if (dur >= 3.4) candidates.push({ i, dur })
+  }
+  // Sort by duration desc; greedily assign while enforcing MIN SPREAD
+  // (no two clips in adjacent windows — the video breathes between them).
+  const sorted = [...candidates].sort((a, b) => b.dur - a.dur)
+  const want = Math.min(clips.length, Math.max(3, Math.floor(N / 3)))
+  const used = new Set<number>()
+  for (const cand of sorted) {
+    if (byWindow.size >= want || byWindow.size >= clips.length) break
+    if (used.has(cand.i - 1) || used.has(cand.i + 1)) continue
+    const clip = clips[byWindow.size]
+    const take = Math.min(clip.durationSec, Math.max(2.0, cand.dur - 1.4))
+    if (take < 1.8) continue
+    byWindow.set(cand.i, { clip, take: Math.min(clip.durationSec, take) })
+    used.add(cand.i)
+  }
+  return { byWindow }
+}
+
 /** Stage B: the video-only single-pass encode (the slideshow + karaoke +
  * title/outro ASS, NO audio).
  *
@@ -2757,8 +2995,7 @@ async function runFastVideoAssembly(
   job.titleCardText = titleCardEnabled ? titleCardText : undefined
   job.outroApplied = outroEnabled
   job.outroCtaText = outroEnabled ? outroCtaText : undefined
-  job.kenBurnsApplied = false // fast pipeline = static slideshow (speed priority)
-  job.transitionsApplied = false // hard cuts — no xfade windows
+  job.transitionsApplied = false // hard cuts — no xfade windows (motion supplies the life)
 
   const captionsEnabled = !!params.captionsEnabled && (hasSegments || !!chunkTimings)
   const karaokeEnabled =
@@ -2833,6 +3070,54 @@ async function runFastVideoAssembly(
       `outro=${outroEnabled ? 'ON' : 'off'}, music=${params.musicPath ? 'ON' : 'off'}`
   )
 
+  // ══ OWNER FEATURES (2026-09): B-roll clips + motion + effects ════════════
+  // B-ROLL: 5-7 clean real-footage clips are fetched for EVERY video (YouTube
+  // via the bridge browser's cookies when possible, Wikimedia Commons as the
+  // keyless real-footage source) and spliced INTO image windows — the total
+  // duration stays the same, so the narration lock is untouched.
+  // MOTION: per-image zoom/pan on face/body anchors ("Pic zoom in or out hogi
+  // face or body py") via single-packet branches. Giant timelines (too many
+  // branches) keep the static path — each idle branch holds a frame, so the
+  // count is capped. AUTOTUBE_MOTION=0 disables.
+  const useMotion = process.env.AUTOTUBE_MOTION !== '0' && N <= MOTION_MAX_BRANCHES
+  const brollDir = path.join(jobDir, 'broll')
+  let brollClips: BrollClip[] = []
+  let brollSource = 'none'
+  if (process.env.AUTOTUBE_BROLL !== '0' && params.audioDuration >= 25) {
+    job.stage = 'fetching B-roll clips (YouTube / Wikimedia)'
+    try {
+      const characters = extractCharacterNames(segments.join(' '))
+      const broll = await fetchBrollClips({
+        segments,
+        characters,
+        targetMin: BROLL_TARGET_MIN,
+        targetMax: BROLL_TARGET_MAX,
+        destDir: brollDir
+      })
+      brollClips = broll.clips.filter((c) => fs.existsSync(c.path) && fs.statSync(c.path).size > 30_000)
+      brollSource = brollClips.length > 0 ? broll.source : 'none'
+    } catch (err) {
+      console.warn(
+        `[video] Job ${job.id}: B-roll fetch failed (continuing without clips):`,
+        err instanceof Error ? err.message : String(err)
+      )
+    }
+    job.brollApplied = brollClips.length > 0
+    job.brollCount = brollClips.length
+    job.brollSource = brollSource
+  } else {
+    job.brollApplied = false
+    job.brollCount = 0
+    job.brollSource = 'none'
+  }
+
+  // Face anchors (motion path only) — one Python/OpenCV batch over the
+  // ORIGINAL images; runs concurrently with Stage A below.
+  const facePromise = useMotion ? detectFaceAnchors(ctx.imagePaths) : Promise.resolve(null)
+  job.effectsApplied = N >= EFFECT_EVERY_N
+  job.effectsCount = 0
+  for (let i = 0; i < N; i++) if (effectForIndex(i)) job.effectsCount = (job.effectsCount ?? 0) + 1
+
   // ── Stage A: normalize every image ONCE (parallel worker pool) ──
   job.stage = 'assembling'
   const tStageA = Date.now()
@@ -2841,6 +3126,8 @@ async function runFastVideoAssembly(
     src: string
     dst: string
     blurred: boolean
+    /** stylize effect to bake in (owner request — every 3rd image). */
+    effectVf?: string
   }
   const normTasks: NormTask[] = []
   if (titleCardEnabled) {
@@ -2852,11 +3139,13 @@ async function runFastVideoAssembly(
     })
   }
   for (let i = 0; i < N; i++) {
+    const eff = effectForIndex(i)
     normTasks.push({
       idx: i,
       src: ctx.imagePaths[i],
       dst: path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
-      blurred: false
+      blurred: false,
+      effectVf: eff?.vf
     })
   }
   if (outroEnabled) {
@@ -2875,7 +3164,9 @@ async function runFastVideoAssembly(
     while (true) {
       const t = normTasks[nextNorm++]
       if (!t) return
-      const args = buildFastNormalizeArgs(t.src, t.dst, geo, t.blurred)
+      const args = buildFastNormalizeArgs(t.src, t.dst, geo, t.blurred, {
+        effect: t.effectVf
+      })
       try {
         await runFFmpeg(args)
       } catch (firstErr) {
@@ -2903,7 +3194,31 @@ async function runFastVideoAssembly(
       `${workers} workers)`
   )
 
-  // ── Build the global ASS + concat list ──
+  // ── Await the face anchors (started before Stage A; one cv2 batch) ──
+  const faceAnchors = await facePromise
+  const faceCount = useMotion
+    ? [...(faceAnchors?.values() ?? [])].filter((a) => a.hasFace).length
+    : 0
+  job.faceZoomApplied = useMotion && faceCount > 0
+  job.faceZoomCount = faceCount
+  // motionApplied/kenBurnsApplied are set by the timeline builder below
+  // (true only when the MOTION encode actually runs).
+
+  // ── B-roll splice plan: which windows host which clip ──
+  const splice = planBrollSplices(imageWindows, brollClips)
+  const splicedCount = splice.byWindow.size
+  // Honest bookkeeping: the job reports the clips actually SPLICED INTO the
+  // video (fetched-but-unspliced clips don't count).
+  job.brollApplied = splicedCount > 0
+  job.brollCount = splicedCount
+  if (brollClips.length > 0) {
+    console.log(
+      `[video] Job ${job.id}: B-roll plan — ${splicedCount}/${brollClips.length} clip(s) spliced into windows ` +
+        `(source: ${brollSource})${splicedCount < brollClips.length ? ` — ${brollClips.length - splicedCount} skipped (no roomy window)` : ''}`
+    )
+  }
+
+  // ── Build the global ASS ──
   const assPath = captionsEnabled || titleCardEnabled || outroEnabled || job.textHighlightsApplied
     ? path.join(jobDir, 'captions-global.ass')
     : null
@@ -2926,46 +3241,151 @@ async function runFastVideoAssembly(
     fs.writeFileSync(assPath, ass, 'utf-8')
   }
 
+  // ══ Timeline construction ════════════════════════════════════════════════
+  // MOTION path: single-packet BRANCHES (see the MOTION TIMELINE block) —
+  // B-roll clips join directly as finite video inputs. STATIC path (giant
+  // videos, > MOTION_MAX_BRANCHES): the concat-demuxer entries with B-roll
+  // extracted as JPEG frame sequences.
+  const profile = fastEncoderProfile(geo, params.audioDuration)
+  const silentPath = path.join(jobDir, 'silent.mp4')
   const listPath = path.join(jobDir, 'fast-list.txt')
-  const entries: FastListEntry[] = []
-  if (titleCardEnabled) {
-    entries.push({ path: path.join(normDir, 'title.jpg'), duration: TITLE_CARD_DURATION })
-  }
-  for (let i = 0; i < N; i++) {
-    const win = imageWindows[i]
-    const imgPath = path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`)
-    const winDur = Math.max(0.1, win.endSec - win.startSec)
-    // WINDOW GUARD (Task 20-b): windows >8s are subdivided into ceil(dur/5)
-    // slices of the SAME normalized image — the slideshow is visually static
-    // either way, but no single concat entry parks an image for 10-15s.
-    // Slices are even except the last, which absorbs the rounding residual so
-    // the total (and therefore A/V sync) is unchanged.
-    const slices = winDur > 8 ? Math.ceil(winDur / 5) : 1
-    const sliceDur = winDur / slices
-    for (let s = 0; s < slices; s++) {
-      const dur = s === slices - 1 ? winDur - sliceDur * (slices - 1) : sliceDur
-      entries.push({ path: imgPath, duration: Math.max(0.1, dur) })
+  let encodeArgs: string[]
+
+  if (useMotion) {
+    const branches: MotionBranch[] = []
+    if (titleCardEnabled) {
+      branches.push({ path: path.join(normDir, 'title.jpg'), kind: 'card', durationSec: TITLE_CARD_DURATION })
     }
+    for (let i = 0; i < N; i++) {
+      const win = imageWindows[i]
+      const imgPath = path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`)
+      const winDur = Math.max(0.1, win.endSec - win.startSec)
+      const anchor = anchorFor(faceAnchors, i)
+      const sp = splice.byWindow.get(i)
+      let spliced = false
+      if (sp) {
+        // B-roll cutaway INSIDE the window: image → clip → image. The take is
+        // clamped to the clip's real length; leading/trailing image holds.
+        const take = Math.min(sp.take, sp.clip.durationSec - 0.05)
+        if (take >= 1.6 && winDur - take >= 1.2) {
+          const lead = Math.max(0.8, (winDur - take) / 2)
+          const trail = Math.max(0.5, winDur - take - lead)
+          branches.push({ path: imgPath, kind: 'image', durationSec: lead, imageIndex: i, anchor })
+          branches.push({ path: sp.clip.path, kind: 'clip', durationSec: take })
+          branches.push({ path: imgPath, kind: 'image', durationSec: trail, imageIndex: i, anchor })
+          spliced = true
+        }
+      }
+      if (!spliced) {
+        // Plain window — window guard: >8s subdivided into ~5s slices (each
+        // slice restarts the motion cycle; no single zoom runs too slow).
+        const slices = winDur > 8 ? Math.ceil(winDur / 5) : 1
+        const sliceDur = winDur / slices
+        for (let s = 0; s < slices; s++) {
+          const dur = s === slices - 1 ? winDur - sliceDur * (slices - 1) : sliceDur
+          branches.push({ path: imgPath, kind: 'image', durationSec: Math.max(0.1, dur), imageIndex: i, anchor })
+        }
+      }
+    }
+    if (outroEnabled) {
+      branches.push({ path: path.join(normDir, 'outro.jpg'), kind: 'card', durationSec: OUTRO_DURATION })
+    }
+    job.motionApplied = true
+    job.kenBurnsApplied = true
+    console.log(
+      `[video] Job ${job.id}: MOTION timeline — ${branches.length} branches ` +
+        `(${N} images, ${faceCount} face-locked, ${job.effectsCount} effects, ` +
+        `${splicedCount} B-roll cutaways, zoom ≤${MOTION_ZOOM})`
+    )
+    encodeArgs = buildMotionTimelineArgs({
+      branches,
+      assPath,
+      outputPath: silentPath,
+      totalDuration,
+      geo,
+      preset: profile.preset,
+      crf: profile.crf,
+      threads: ENCODE_THREADS
+    })
+  } else {
+    // STATIC path (giant videos): concat-demuxer entries; B-roll becomes a
+    // JPEG frame sequence (codec-matched — the demuxer cannot mix h264 video
+    // files with stills).
+    const entries: FastListEntry[] = []
+    if (titleCardEnabled) {
+      entries.push({ path: path.join(normDir, 'title.jpg'), duration: TITLE_CARD_DURATION })
+    }
+    for (let i = 0; i < N; i++) {
+      const win = imageWindows[i]
+      const imgPath = path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`)
+      const winDur = Math.max(0.1, win.endSec - win.startSec)
+      const sp = splice.byWindow.get(i)
+      let brollDone = false
+      if (sp && winDur - Math.min(sp.take, sp.clip.durationSec - 0.05) >= 1.2) {
+        const framesDir = path.join(jobDir, 'broll-frames', String(i))
+        fs.mkdirSync(framesDir, { recursive: true })
+        const framePat = path.join(framesDir, 'f%05d.jpg')
+        const take = Math.min(sp.take, sp.clip.durationSec - 0.05)
+        try {
+          await runFFmpeg([
+            '-y', '-v', 'error',
+            '-t', take.toFixed(3), '-i', sp.clip.path,
+            '-vf', `scale=${geo.w}:${geo.h}:force_original_aspect_ratio=increase,crop=${geo.w}:${geo.h},setsar=1,fps=${geo.fps}`,
+            '-q:v', '3',
+            framePat
+          ])
+          const frameFiles = fs.readdirSync(framesDir).filter((f) => f.endsWith('.jpg')).sort()
+          if (frameFiles.length >= Math.floor(take * geo.fps * 0.9)) {
+            const lead = Math.max(0.8, (winDur - take) / 2)
+            entries.push({ path: imgPath, duration: lead })
+            const frameDur = take / frameFiles.length
+            for (const f of frameFiles) {
+              entries.push({ path: path.join(framesDir, f), duration: frameDur })
+            }
+            entries.push({ path: imgPath, duration: Math.max(0.1, winDur - take - lead) })
+            brollDone = true
+          } else {
+            console.warn(`[video] Job ${job.id}: B-roll frames for window ${i} incomplete — plain image instead`)
+          }
+        } catch (err) {
+          console.warn(
+            `[video] Job ${job.id}: B-roll frame extraction failed for window ${i} — plain image instead:`,
+            err instanceof Error ? err.message : String(err)
+          )
+        }
+      }
+      if (!brollDone) {
+        // WINDOW GUARD (Task 20-b): windows >8s are subdivided into ceil(dur/5)
+        // slices of the SAME normalized image — the slideshow is visually
+        // static either way, but no single concat entry parks an image 10-15s.
+        // Slices are even except the last, which absorbs the rounding residual
+        // so the total (and therefore A/V sync) is unchanged.
+        const slices = winDur > 8 ? Math.ceil(winDur / 5) : 1
+        const sliceDur = winDur / slices
+        for (let s = 0; s < slices; s++) {
+          const dur = s === slices - 1 ? winDur - sliceDur * (slices - 1) : sliceDur
+          entries.push({ path: imgPath, duration: Math.max(0.1, dur) })
+        }
+      }
+    }
+    if (outroEnabled) {
+      entries.push({ path: path.join(normDir, 'outro.jpg'), duration: OUTRO_DURATION })
+    }
+    writeFastConcatList(listPath, entries)
+    encodeArgs = buildFastVideoArgs({
+      listPath,
+      assPath,
+      outputPath: silentPath,
+      totalDuration,
+      geo,
+      preset: profile.preset,
+      crf: profile.crf,
+      threads: ENCODE_THREADS
+    })
   }
-  if (outroEnabled) {
-    entries.push({ path: path.join(normDir, 'outro.jpg'), duration: OUTRO_DURATION })
-  }
-  writeFastConcatList(listPath, entries)
 
   // ── Stage B: ONE video-only encode over the whole timeline (stable — no
   // audio branch in the filtergraph; see the OOM note on buildFastVideoArgs) ──
-  const profile = fastEncoderProfile(geo, params.audioDuration)
-  const silentPath = path.join(jobDir, 'silent.mp4')
-  const encodeArgs = buildFastVideoArgs({
-    listPath,
-    assPath,
-    outputPath: silentPath,
-    totalDuration,
-    geo,
-    preset: profile.preset,
-    crf: profile.crf,
-    threads: ENCODE_THREADS
-  })
 
   const tStageB = Date.now()
   await runFFmpeg(encodeArgs, (secondsEncoded) => {
@@ -2980,9 +3400,9 @@ async function runFastVideoAssembly(
   })
   const stageBMs = Date.now() - tStageB
   console.log(
-    `[video] Job ${job.id}: Stage B (single video-only encode) done in ${(stageBMs / 1000).toFixed(1)}s — ` +
+    `[video] Job ${job.id}: Stage B (single video-only encode, ${useMotion ? 'MOTION' : 'static'}) done in ${(stageBMs / 1000).toFixed(1)}s — ` +
       `${(totalDuration / Math.max(0.1, stageBMs / 1000)).toFixed(2)}× realtime ` +
-      `(${profile.preset}+stillimage, ${entries.length} timeline entries)`
+      `(${profile.preset}${useMotion ? '' : ', concat list'})`
   )
 
   // ── Stage C: mux voiceover (+ music ducking / title delay / outro pad) into
@@ -3069,6 +3489,9 @@ async function runFastVideoAssembly(
     if (fs.existsSync(silentPath)) fs.unlinkSync(silentPath)
     if (fs.existsSync(muxListPath)) fs.unlinkSync(muxListPath)
     if (assPath && fs.existsSync(assPath)) fs.unlinkSync(assPath)
+    if (fs.existsSync(path.join(jobDir, 'broll-frames'))) {
+      fs.rmSync(path.join(jobDir, 'broll-frames'), { recursive: true, force: true })
+    }
   } catch {
     /* ignore cleanup errors */
   }
@@ -3882,6 +4305,23 @@ export interface VideoJobSnapshot {
   outroApplied?: boolean
   /** The LLM-generated (or fallback) CTA text shown on the outro end card (for UI display). */
   outroCtaText?: string
+  // ── 2026-09 owner features (motion / effects / B-roll) ──
+  /** 'on' if the motion timeline was used (per-image zoom/pan on face/body). */
+  motionApplied?: boolean
+  /** 'on' if any zoom/pan was anchored on a detected face. */
+  faceZoomApplied?: boolean
+  /** How many images had a face-anchored motion. */
+  faceZoomCount?: number
+  /** 'on' if stylize effects were baked onto every 3rd image. */
+  effectsApplied?: boolean
+  /** How many images received an effect. */
+  effectsCount?: number
+  /** 'on' if B-roll clips were spliced into the timeline. */
+  brollApplied?: boolean
+  /** How many B-roll clips are in the video. */
+  brollCount?: number
+  /** 'youtube' | 'wikimedia' | 'none' — where the B-roll came from. */
+  brollSource?: string
   /** Phase 6 P4 — output resolution ('1080p' default, or '4k'). */
   resolution?: OutputResolution
   /** Phase 6 P4 — measured output width (ffprobe-verified, for UI display). */
@@ -3916,6 +4356,14 @@ export function snapshotJob(job: VideoJob): VideoJobSnapshot {
     textHighlightsCount: job.textHighlightsCount,
     outroApplied: job.outroApplied,
     outroCtaText: job.outroCtaText,
+    motionApplied: job.motionApplied,
+    faceZoomApplied: job.faceZoomApplied,
+    faceZoomCount: job.faceZoomCount,
+    effectsApplied: job.effectsApplied,
+    effectsCount: job.effectsCount,
+    brollApplied: job.brollApplied,
+    brollCount: job.brollCount,
+    brollSource: job.brollSource,
     resolution: job.resolution,
     videoWidth: job.videoWidth,
     videoHeight: job.videoHeight,

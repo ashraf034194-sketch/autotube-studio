@@ -43,7 +43,7 @@ import {
   type FetchResult,
   type PhotoCandidate
 } from '@/lib/google-image-fetch'
-import { extractKeywordPair } from '@/lib/keywords-local'
+import { extractKeywordPair, charactersInChunk } from '@/lib/keywords-local'
 import { getFlowImageJob, markFlowSlotError, resetFlowSlotErrors, saveFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
@@ -745,9 +745,10 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   }
   // Self-heal legacy keywords: any that came from the old LLM writer (or the
   // fallback) are still fine to search with — but if a keyword is empty-ish,
-  // rebuild it locally from the chunk text.
+  // rebuild it locally from the chunk text (character-aware when the job
+  // detected script characters).
   if (primary.trim().length < 3) {
-    const rebuilt = extractKeywordPair(slot.chunkText ?? '')
+    const rebuilt = extractKeywordPair(slot.chunkText ?? '', imageJob.characters)
     primary = rebuilt.primary
   }
   const alternate = imageJob.altPrompts?.[slotIndex] || `${primary.slice(0, 80)} wide shot`
@@ -768,7 +769,18 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
     log: (m: string) => log(run, m)
   }
 
-  const queries = [primary, alternate, broadenQuery(primary, chunkText)]
+  // CHARACTER-FIRST LADDER (owner request — "hur hall ma"): when the script's
+  // detected characters include one mentioned in THIS chunk, its query is
+  // tried BEFORE the keyword ladder. The keyword writer already prefers
+  // character queries for those chunks — this guarantees the behavior even
+  // for legacy/self-healed prompts.
+  const charQueries: string[] = []
+  for (const name of charactersInChunk(chunkText, imageJob.characters ?? [])) {
+    const q = name.trim()
+    if (q.length >= 3 && !charQueries.includes(q)) charQueries.push(q)
+  }
+
+  const queries = [...charQueries, primary, alternate, broadenQuery(primary, chunkText)]
   let lastReject: string | null = null
   const slotStart = Date.now()
   // URLs this slot already tried and lost (download/QA/duplicate/save) —

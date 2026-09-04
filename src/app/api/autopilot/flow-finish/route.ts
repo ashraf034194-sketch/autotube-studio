@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
+import { UNAUTHORIZED_JSON } from '@/lib/auth'
+import { resolveCallerUserId } from '@/lib/autopilot/internal'
 import { finalizeFlowImages, getFlowImageJob } from '@/app/api/images/route'
 import {
   beginStage,
@@ -23,8 +24,12 @@ export const dynamic = 'force-dynamic'
  * exactly as the pre-handoff autopilot would have.
  */
 export async function POST(req: NextRequest) {
-  // Per-account: only the run's owner can finish the handoff.
-  const userId = await requireUserId()
+  // Per-account: only the run's owner can finish the handoff. Owner id can
+  // arrive via the INTERNAL orchestrator header (the search engine's
+  // auto-finish calls this route server-side with x-autotube-owner — the
+  // header-less requireUserId() 401'd those calls and killed the hands-off
+  // pipeline at the exact "images done → assemble" handoff) or the session.
+  const userId = await resolveCallerUserId(req)
   if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
 
   cleanupExpiredAutopilotJobs()
