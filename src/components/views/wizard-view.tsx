@@ -8,6 +8,7 @@ import {
   Camera,
   Check,
   Clock,
+  Cpu,
   Download,
   Loader2,
   Play,
@@ -228,6 +229,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   // Live external states
   const [channel, setChannel] = useState<ChannelStatusLite | null>(null)
   const [bridge, setBridge] = useState<BridgeStatusLite | null>(null)
+  const [engineReady, setEngineReady] = useState<boolean | null>(null)
 
   // Office preview (?office=preview) — a clearly-labeled simulated floor so
   // the team can be met BEFORE starting a real run (no server work happens).
@@ -357,6 +359,23 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
         if (!cancelled && data) {
           setChannel({ connected: data.connected === true, channelTitle: data.channelTitle ?? null })
         }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [step])
+
+  // ── AI engine (DeepSeek R1) readiness — re-fetched with the channel on
+  //    step 4 so the final review shows an honest overnight-capacity hint
+  //    when only the bundled 300/day provider is available ──
+  useEffect(() => {
+    if (step !== 4) return
+    let cancelled = false
+    fetch('/api/llm/deepseek', { cache: 'no-store' })
+      .then((res) => (res.ok ? (res.json() as Promise<{ success?: boolean; data?: { configured?: boolean } }>) : null))
+      .then((data) => {
+        if (!cancelled) setEngineReady(!!data?.data?.configured)
       })
       .catch(() => undefined)
     return () => {
@@ -1382,6 +1401,28 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       onClick={() => onNavigate('youtube')}
                     >
                       Connect channel
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
+
+              {/* AI engine hint — the private engine makes overnight runs
+                  independent of the bundled 300/day quota */}
+              {engineReady === false && (
+                <Card className="border-amber-500/40 bg-amber-500/[0.06]">
+                  <CardContent className="flex flex-wrap items-center gap-3 p-4">
+                    <Cpu className="h-5 w-5 shrink-0 text-amber-500" aria-hidden="true" />
+                    <p className="min-w-0 flex-1 text-sm text-amber-500">
+                      AI engine: bundled provider only (300 calls/day). Connect your own DeepSeek
+                      R1 key first and overnight runs never touch that cap.
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-11 border-amber-500/40 text-amber-500 hover:bg-amber-500/10"
+                      onClick={() => onNavigate('dashboard')}
+                    >
+                      Connect DeepSeek
                     </Button>
                   </CardContent>
                 </Card>

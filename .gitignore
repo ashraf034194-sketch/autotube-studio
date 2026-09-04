@@ -66,3 +66,6 @@ worklog.md
 # Sandbox / dev-orchestration artifacts (PID files, runtime logs)
 .zscripts/dev.pid
 .zscripts/dev.log
+
+# DeepSeek R1 engine key (written by the Dashboard AI Engine card)
+.deepseek-config.json

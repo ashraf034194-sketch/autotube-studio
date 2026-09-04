@@ -12,7 +12,7 @@ import { POST as videoPOST, GET as videoGET } from '@/app/api/video/route'
 import { bridgeControl } from '@/lib/flow-bridge'
 import { finalizeScheduledPublish } from './publish-finalize'
 import { persistRunNow, persistRunSoon } from './persist'
-import { estimateQuotaResetAt, getZaiQuotaState } from '@/lib/llm-wrapper'
+import { estimateQuotaResetAt, getDeepSeekTerminal, getZaiQuotaState } from '@/lib/llm-wrapper'
 import {
   STAGE_LABELS,
   type AutopilotJob,
@@ -230,10 +230,19 @@ export function failJob(job: AutopilotJobInternal, key: AutopilotStageKey, messa
  *  cycles (≈ minutes-hours apart) is far beyond any real-world wait. */
 const MAX_QUOTA_WAITS = 40
 
-/** Does a stage failure look like the daily quota (message OR the shared
- *  quota state observed exhausted within the last 10 minutes)? */
+/** Does a stage failure look like an exhausted AI capacity problem — the
+ *  Z.ai daily quota (message OR shared state), or a DeepSeek balance/
+ *  auth terminal verdict observed within the last 10 minutes)? */
 export function isQuotaFailure(message: string): boolean {
-  if (/quota/i.test(message)) return true
+  if (
+    /quota|insufficient balance|account balance is used up|DeepSeek rejected the API key/i.test(
+      message
+    )
+  ) {
+    return true
+  }
+  const ds = getDeepSeekTerminal()
+  if (ds && Date.now() - ds.at < 10 * 60_000) return true
   const st = getZaiQuotaState()
   return !!st && Date.now() - st.exhaustedAt < 10 * 60_000
 }
@@ -255,7 +264,14 @@ export function enterQuotaWait(job: AutopilotJobInternal, stageKey: AutopilotSta
     failJob(job, stageKey, 'The AI quota never recovered after many automatic retries — please start the run again.')
     return
   }
-  const resumeAt = Math.max(estimateQuotaResetAt(), Date.now() + 5 * 60_000)
+  // DeepSeek credit problems (402 balance) can be fixed by a top-up within
+  // minutes — re-check every 30 minutes instead of waiting for the daily
+  // reset. The bundled Z.ai daily quota only resets at the quota window.
+  const isBalance = /balance is used up/i.test(message)
+  const resumeAt = Math.max(
+    isBalance ? Date.now() + 30 * 60_000 : estimateQuotaResetAt(),
+    Date.now() + 5 * 60_000
+  )
   job.status = 'waiting_quota'
   job.resumeAt = resumeAt
   job.quotaWaits = waits
@@ -265,14 +281,18 @@ export function enterQuotaWait(job: AutopilotJobInternal, stageKey: AutopilotSta
 
   const s = findStage(job, stageKey)
   s.status = 'active'
-  s.detail = `AI quota used up for today — auto-resume at ${formatWhen(resumeAt)} (server time). The run continues by itself; you can close the laptop.`
+  s.detail = isBalance
+    ? `DeepSeek credits are used up — the studio re-checks at ${formatWhen(resumeAt)} (server time). Top up at platform.deepseek.com and the run picks it up by itself; you can close the laptop.`
+    : `AI quota used up for today — auto-resume at ${formatWhen(resumeAt)} (server time). The run continues by itself; you can close the laptop.`
   s.progress = null
 
   logOfficeEvent(
     job,
     'system',
     'info',
-    `AI capacity for today is used up (${message.slice(0, 90)}) — the studio sleeps until ${formatWhen(resumeAt)} and then re-runs everything automatically. The video will still be made and published.`
+    isBalance
+      ? `The private AI engine is out of credits (${message.slice(0, 90)}) — the studio re-checks every 30 minutes and continues automatically once the balance is topped up. The video will still be made and published.`
+      : `AI capacity for today is used up (${message.slice(0, 90)}) — the studio sleeps until ${formatWhen(resumeAt)} and then re-runs everything automatically. The video will still be made and published.`
   )
   console.log(
     `[autopilot ${job.id}] QUOTA WAIT (${waits}/${MAX_QUOTA_WAITS}) at "${stageKey}" — sleeping until ${new Date(resumeAt).toISOString()}; the recovery scheduler re-drives it.`

@@ -3,19 +3,23 @@
 import { useCallback, useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
 import {
+  AlertTriangle,
   ArrowRight,
   BookOpen,
   CalendarClock,
   Check,
   Clapperboard,
+  Cpu,
   Eye,
   ExternalLink,
   ImageIcon,
+  KeyRound,
   Loader2,
   Mic,
   Palette,
   Play,
   ShieldCheck,
+  Unplug,
   WandSparkles,
   XCircle,
   Youtube
@@ -29,6 +33,7 @@ import {
   CardTitle
 } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
+import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
 import { subscribeRun, type RunInfo, runStatusLabel } from '@/lib/ui/run-store'
@@ -45,6 +50,299 @@ interface YtStatus {
   channelTitle?: string
   subscribers?: string
   avatar?: string
+}
+
+/** /api/llm/deepseek GET payload — the AI engine (DeepSeek R1) status. */
+interface EngineStatus {
+  configured: boolean
+  source: 'runtime' | 'env' | 'file' | null
+  model: string
+  keyHint: string | null
+  live: boolean
+  reason: string | null
+  terminal: { code: string; message: string } | null
+  zaiQuota: { exhaustedAt: number; resetAt: number | null } | null
+}
+
+async function fetchEngineStatus(): Promise<EngineStatus | null> {
+  try {
+    const res = await fetch('/api/llm/deepseek', { cache: 'no-store' })
+    if (!res.ok) return null
+    const data = (await res.json()) as { success?: boolean; data?: EngineStatus }
+    return data?.success && data.data ? data.data : null
+  } catch {
+    return null
+  }
+}
+
+function quotaWhen(epoch: number): string {
+  return new Date(epoch).toLocaleString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit'
+  })
+}
+
+/**
+ * AI Engine card — the DeepSeek R1 control panel.
+ *
+ * The overnight promise once died on the bundled Z.ai 300/day quota. This
+ * card connects the user's own DeepSeek key (validated server-side with a
+ * tiny ping call, stored server-side in .deepseek-config.json): the studio
+ * gains a private reasoning engine with no daily call cap, and overnight
+ * autopilot runs stop sleeping on a shared quota.
+ */
+function AiEngineCard({
+  status,
+  onStatus
+}: {
+  status: EngineStatus | null
+  onStatus: (s: EngineStatus | null) => void
+}) {
+  const [apiKey, setApiKey] = useState('')
+  const [connecting, setConnecting] = useState(false)
+  const [disconnecting, setDisconnecting] = useState(false)
+  const [feedback, setFeedback] = useState<
+    { kind: 'ok' | 'warn' | 'err'; text: string } | null
+  >(null)
+
+  async function connect(): Promise<void> {
+    const key = apiKey.trim()
+    if (!key) {
+      setFeedback({ kind: 'err', text: 'Paste your DeepSeek API key first.' })
+      return
+    }
+    setConnecting(true)
+    setFeedback(null)
+    try {
+      const res = await fetch('/api/llm/deepseek', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ apiKey: key })
+      })
+      const data = (await res.json()) as {
+        success?: boolean
+        error?: string
+        message?: string
+        warning?: string | null
+        data?: EngineStatus
+      }
+      if (data?.success && data.data) {
+        onStatus(data.data)
+        setApiKey('')
+        setFeedback(
+          data.warning
+            ? { kind: 'warn', text: data.warning }
+            : {
+                kind: 'ok',
+                text: 'DeepSeek R1 connected — it is now the primary engine. Overnight runs no longer depend on the bundled 300/day quota.'
+              }
+        )
+      } else {
+        setFeedback({ kind: 'err', text: data?.error ?? 'Connecting failed — please try again.' })
+      }
+    } catch {
+      setFeedback({ kind: 'err', text: 'Could not reach the studio server — please try again.' })
+    } finally {
+      setConnecting(false)
+    }
+  }
+
+  async function disconnect(): Promise<void> {
+    setDisconnecting(true)
+    setFeedback(null)
+    try {
+      const res = await fetch('/api/llm/deepseek', { method: 'DELETE' })
+      const data = (await res.json()) as {
+        success?: boolean
+        message?: string
+        data?: EngineStatus
+      }
+      if (data?.success && data.data) onStatus(data.data)
+      if (data?.message) setFeedback({ kind: 'warn', text: data.message })
+    } catch {
+      setFeedback({ kind: 'err', text: 'Could not reach the studio server — please try again.' })
+    } finally {
+      setDisconnecting(false)
+    }
+  }
+
+  const connected = !!status?.configured
+  const outOfCredits = status?.terminal?.code === 'balance'
+
+  return (
+    <motion.section
+      initial={{ opacity: 0, y: 8 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.3, delay: 0.05 }}
+      aria-label="AI engine settings"
+    >
+      <Card className={connected ? 'border-emerald-500/30 bg-emerald-500/[0.04]' : 'border-amber-500/30 bg-amber-500/[0.04]'}>
+        <CardHeader className="pb-3">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <Cpu className={connected ? 'h-4 w-4 text-emerald-500' : 'h-4 w-4 text-amber-500'} aria-hidden="true" />
+            AI Engine
+            {connected ? (
+              <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                {outOfCredits ? 'DeepSeek R1 · out of credits' : 'DeepSeek R1 · connected'}
+              </Badge>
+            ) : (
+              <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                Bundled only · 300 calls/day
+              </Badge>
+            )}
+          </CardTitle>
+          <CardDescription>
+            {connected
+              ? 'Your private reasoning engine is the primary brain. The bundled provider (and Cloudflare + Groq behind it) stays as automatic backup.'
+              : 'The bundled provider stops at 300 AI calls a day — the thing that once froze an overnight run. Connect your own DeepSeek R1 key and the studio runs on your private engine with no daily cap.'}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {status === null ? (
+            <div className="space-y-2">
+              <Skeleton className="h-9 w-full" />
+              <Skeleton className="h-4 w-2/3" />
+            </div>
+          ) : connected ? (
+            <>
+              <div className="grid gap-2 text-sm sm:grid-cols-2">
+                <div className="flex items-center gap-2">
+                  <Check className="h-4 w-4 shrink-0 text-emerald-500" aria-hidden="true" />
+                  <span className="truncate">
+                    Key <span className="font-mono text-xs">{status.keyHint}</span>
+                    {status.source === 'env' ? ' (from .env)' : ' (saved on this server)'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Cpu className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                  <span className="truncate">Model: {status.model}</span>
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Fallback chain: DeepSeek R1 (your key) → bundled provider (300/day) → Cloudflare →
+                Groq. If DeepSeek ever fails, the next tier takes over automatically — runs never die.
+              </p>
+              {outOfCredits && status.terminal && (
+                <div className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-600 dark:text-amber-400">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    DeepSeek credits are used up — top up at platform.deepseek.com. Until then
+                    the studio automatically falls back to the bundled provider.
+                  </span>
+                </div>
+              )}
+              {status.source !== 'env' && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void disconnect()}
+                  disabled={disconnecting}
+                  className="h-9"
+                >
+                  {disconnecting ? (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Unplug className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  Disconnect
+                </Button>
+              )}
+            </>
+          ) : (
+            <>
+              <ol className="space-y-1 text-xs text-muted-foreground">
+                <li className="flex gap-2">
+                  <span className="font-semibold text-foreground">1.</span>
+                  <span>
+                    Create a key at{' '}
+                    <span className="font-medium text-foreground">platform.deepseek.com → API Keys</span>{' '}
+                    (top up a few dollars — a full autopilot run costs cents).
+                  </span>
+                </li>
+                <li className="flex gap-2">
+                  <span className="font-semibold text-foreground">2.</span>
+                  <span>Paste it below — the studio validates it instantly and makes it the primary engine.</span>
+                </li>
+                <li className="flex gap-2">
+                  <span className="font-semibold text-foreground">3.</span>
+                  <span>Close the laptop. Overnight runs now ride your own engine, not the shared quota.</span>
+                </li>
+              </ol>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <div className="relative flex-1">
+                  <KeyRound
+                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                  <Input
+                    type="password"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder="sk-… paste your DeepSeek API key"
+                    className="h-11 pl-9"
+                    autoComplete="off"
+                    aria-label="DeepSeek API key"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void connect()
+                    }}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  onClick={() => void connect()}
+                  disabled={connecting || !apiKey.trim()}
+                  className="h-11 bg-emerald-500 text-zinc-950 hover:bg-emerald-400"
+                >
+                  {connecting ? (
+                    <>
+                      <Loader2 className="mr-1.5 h-4 w-4 animate-spin" aria-hidden="true" />
+                      Verifying…
+                    </>
+                  ) : (
+                    <>
+                      <Cpu className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                      Connect engine
+                    </>
+                  )}
+                </Button>
+              </div>
+            </>
+          )}
+
+          {status?.zaiQuota && (
+            <p className="text-xs text-muted-foreground">
+              Bundled provider quota was used up at {quotaWhen(status.zaiQuota.exhaustedAt)}
+              {status.zaiQuota.resetAt
+                ? ` — resets ~${quotaWhen(status.zaiQuota.resetAt)}`
+                : ''}
+              . Sleeping runs auto-resume; they never die.
+            </p>
+          )}
+
+          {feedback && (
+            <div
+              className={`flex items-start gap-2.5 rounded-md border p-3 text-sm ${
+                feedback.kind === 'ok'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                  : feedback.kind === 'warn'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                    : 'border-destructive/40 bg-destructive/10 text-destructive'
+              }`}
+              role={feedback.kind === 'err' ? 'alert' : 'status'}
+            >
+              {feedback.kind === 'ok' ? (
+                <Check className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              )}
+              <span>{feedback.text}</span>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </motion.section>
+  )
 }
 
 /** The 5-stage pipeline — shared hero strip for the dashboard. */
@@ -468,6 +766,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
   const [run, setRun] = useState<RunInfo | null>(null)
   const [nowTick, setNowTick] = useState(() => Date.now())
   const [yt, setYt] = useState<YtStatus | null>(null)
+  const [engine, setEngine] = useState<EngineStatus | null>(null)
 
   // Live run status from the shared store (published by the studio pages).
   useEffect(() => subscribeRun(setRun), [])
@@ -495,6 +794,17 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
     }
   }, [])
 
+  // AI engine (DeepSeek R1) status — one-shot, same subscription pattern.
+  useEffect(() => {
+    let cancelled = false
+    fetchEngineStatus().then((s) => {
+      if (!cancelled) setEngine(s)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   const elapsed = run ? Math.max(0, Math.round(((run.doneAt ?? nowTick) - run.createdAt) / 1000)) : 0
   const imgPct =
     run && run.imagesTotal > 0 ? Math.round((run.imagesDone / run.imagesTotal) * 100) : null
@@ -508,9 +818,18 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
         transition={{ duration: 0.4 }}
         aria-labelledby="dash-heading"
       >
-        <Badge variant="outline" className="mb-3 border-neon/30 bg-neon/10 text-neon">
+        <Badge
+          variant="outline"
+          className={
+            engine?.configured
+              ? 'mb-3 border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+              : 'mb-3 border-neon/30 bg-neon/10 text-neon'
+          }
+        >
           <ShieldCheck className="mr-1 h-3 w-3" aria-hidden="true" />
-          Zero API keys · fully automated
+          {engine?.configured
+            ? 'DeepSeek R1 engine · fully automated'
+            : 'Zero API keys · fully automated'}
         </Badge>
         <h2 id="dash-heading" className="text-2xl font-bold tracking-tight sm:text-3xl">
           Welcome to <span className="neon-text">AutoTube Studio</span>
@@ -539,6 +858,9 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
           </Button>
         </div>
       </motion.section>
+
+      {/* ── AI Engine (DeepSeek R1) card ── */}
+      <AiEngineCard status={engine} onStatus={setEngine} />
 
       {/* ── Live run card ── */}
       {run && (

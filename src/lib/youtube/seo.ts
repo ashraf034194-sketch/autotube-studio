@@ -17,7 +17,12 @@
 // fails entirely a LOCAL heuristic pack is produced instead — the button
 // always yields a usable result (zero-dead-end policy).
 //
-// z-ai-web-dev-sdk is used HERE (server-side lib only, never client code).
+// The LLM call goes through the shared 4-tier wrapper (src/lib/llm-wrapper) —
+// DeepSeek R1 primary → Z.ai → Cloudflare → Groq + retry-queue — so the SEO
+// pack generation survives the bundled daily quota (server-side only, never
+// client code).
+
+import { callLLM } from '@/lib/llm-wrapper'
 
 export interface SeoChapter {
   time: string // "0:00", "3:45" …
@@ -180,23 +185,24 @@ ${script}
 
 async function callLlmOnce(prompt: string): Promise<string | null> {
   try {
-    const zaiModule = await import('z-ai-web-dev-sdk')
-    const ZAI = (zaiModule.default ?? zaiModule) as typeof zaiModule.default
-    const zai = await ZAI.create()
-    const completion = await Promise.race([
-      zai.chat.completions.create({
-        messages: [
-          { role: 'assistant', content: 'You are a YouTube SEO expert. You always reply with pure, valid JSON exactly as requested.' },
-          { role: 'user', content: prompt }
-        ],
-        thinking: { type: 'disabled' }
-      }),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('LLM timeout (90s)')), 90_000)
-      )
-    ])
-    const content = completion.choices?.[0]?.message?.content
-    return typeof content === 'string' && content.trim() ? content : null
+    // Routed through the shared wrapper: DeepSeek R1 (user's key, no daily
+    // cap) → Z.ai → Cloudflare → Groq, with the smart retry-queue behind it.
+    // Tight retry budget (2 rounds ≈ 45s of waiting) because the SEO pack has
+    // a local heuristic fallback — better to hand back a usable pack than
+    // stall the publish flow for minutes on a dead provider.
+    const result = await callLLM(
+      {
+        systemPrompt:
+          'You are a YouTube SEO expert. You always reply with pure, valid JSON exactly as requested.',
+        userContent: prompt
+      },
+      {
+        tag: 'youtube-seo',
+        retryQueueMaxRounds: 2,
+        deepseekAbortMs: 180_000
+      }
+    )
+    return result.text
   } catch {
     return null
   }
