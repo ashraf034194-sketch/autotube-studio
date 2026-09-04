@@ -226,8 +226,11 @@ export interface PublishState {
 
 export interface AutopilotJob {
   id: string
-  /** 'awaiting_images' = paused at the Flow handoff (uploads pending). */
-  status: 'running' | 'awaiting_images' | 'completed' | 'failed'
+  /** 'awaiting_images' = paused at the Flow handoff (uploads pending).
+   *  'waiting_quota' = the daily AI quota ran out mid-run; the run SLEEPS
+   *  (resumeAt) and the recovery scheduler re-drives it automatically when
+   *  the quota resets — the "close the laptop" promise survives the night. */
+  status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed'
   createdAt: number
   doneAt?: number
   settings: AutopilotSettings
@@ -246,6 +249,10 @@ export interface AutopilotJob {
   artifacts: AutopilotArtifacts
   failedStage?: AutopilotStageKey
   error?: string
+  /** waiting_quota only: epoch-ms when the recovery scheduler re-drives. */
+  resumeAt?: number
+  /** waiting_quota only: how many quota-sleep cycles so far (honest cap). */
+  quotaWaits?: number
 }
 
 /** What GET /api/autopilot?id= returns (JSON-safe, lean). */
@@ -264,6 +271,10 @@ export interface AutopilotSnapshot {
   artifacts: AutopilotArtifacts
   failedStage?: AutopilotStageKey
   error?: string
+  /** waiting_quota only: epoch-ms when the run auto-resumes. */
+  resumeAt?: number
+  /** waiting_quota only: quota-sleep cycles so far. */
+  quotaWaits?: number
 }
 
 export const STAGE_LABELS: Record<AutopilotStageKey, string> = {

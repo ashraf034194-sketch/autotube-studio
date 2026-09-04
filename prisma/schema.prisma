@@ -71,6 +71,46 @@ model YoutubeSettings {
   updatedAt      DateTime @updatedAt
 }
 
+// ── AutoTube: PERSISTENT autopilot runs ──────────────────────────────────────
+// The "close the laptop — it still gets made & published" promise needs the
+// RUN ITSELF to survive things a browser never sees: dev-server restarts,
+// hot reloads, machine reboots. Runs live in this table; the recovery
+// scheduler (src/lib/autopilot/recovery.ts) re-drives any run the process
+// lost (status running / awaiting_images / waiting_quota) from its saved
+// transcript, and re-attempts quota-waiting runs the moment the daily AI
+// quota resets. The heavy binaries (images / MP4) stay on disk roots — this
+// row is the run's BRAIN (script, settings, stage snapshot, publish plan),
+// never its payload.
+model AutopilotRun {
+  id String @id // the autopilot job UUID (matches the in-memory Map key)
+  /** The ORIGINAL pasted script — the run's input. Re-drive restarts here. */
+  transcript String
+  /** JSON: AutopilotSettings. */
+  settings String
+  /** JSON: PublishPlan (pre-scheduled upload) — nullable. */
+  publishPlan String?
+  /** running | awaiting_images | waiting_quota | completed | failed */
+  status String
+  /** When a waiting_quota run should be re-attempted (epoch ms → DateTime). */
+  resumeAt DateTime?
+  /** How many quota-wait cycles this run has gone through. */
+  quotaWaits Int @default(0)
+  /** JSON: AutopilotStage[] snapshot (labels, status, details, progress). */
+  stages String
+  /** JSON: OfficeEvent[] — the Agent Office feed. */
+  office String
+  /** JSON: live voiceover/images/video sub-states. */
+  live String
+  /** JSON: artifacts (counts, sample prompts, video URLs). No audio blobs. */
+  artifacts String
+  /** JSON: PublishState (SEO pack → scheduled upload progress). */
+  publish String?
+  error String?
+  failedStage String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
 /** One planned / completed upload of a finished AutoTube video.
  *  status: pending → uploading → done | error | canceled */
 model ScheduledUpload {

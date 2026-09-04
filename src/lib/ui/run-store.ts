@@ -10,7 +10,7 @@
 
 export interface RunInfo {
   runId: string
-  status: 'running' | 'awaiting_images' | 'completed' | 'failed'
+  status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed'
   /** 'search' (Google Images) or 'flow' (Flow Studio) — from the RUN settings. */
   imageSource: string
   /** Current active stage key (rewrite / voiceover / prompts / images / video). */
@@ -23,6 +23,8 @@ export interface RunInfo {
   imagesTotal: number
   /** When the run's video is pre-scheduled to auto-publish (epoch ms). */
   publishScheduledAt?: number | null
+  /** waiting_quota only: when the run auto-resumes (epoch ms). */
+  resumeAt?: number | null
 }
 
 type Listener = (info: RunInfo | null) => void
@@ -61,6 +63,8 @@ export function runStatusLabel(status: RunInfo['status']): string {
       return 'Running'
     case 'awaiting_images':
       return 'Images in progress'
+    case 'waiting_quota':
+      return 'Sleeping · auto-resume'
     case 'completed':
       return 'Video ready'
     case 'failed':

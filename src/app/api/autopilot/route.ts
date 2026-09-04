@@ -29,14 +29,18 @@ import {
 } from '@/lib/autopilot/types'
 import { startFlowAuto, tryFlowFallback } from '@/lib/autopilot/flow-auto'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
+import { startAutopilotRecovery } from '@/lib/autopilot/recovery'
+import { loadAllRunRows, loadRunRow, persistRunNow } from '@/lib/autopilot/persist'
 import {
   autopilotJobs,
   beginStage,
   callRoute,
   cleanupExpiredAutopilotJobs,
+  enterQuotaWait,
   failJob,
   finishStage,
   getAutopilotJob,
+  isQuotaFailure,
   INTERNAL_BASE,
   jsonGET,
   jsonPOST,
@@ -48,6 +52,14 @@ import {
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
+
+// ── Night-shift self-start ───────────────────────────────────────────────────
+// instrumentation.ts boots the recovery scheduler at server start, but a
+// dev-server process that was already running when instrumentation changed
+// never re-runs register(). Starting it here too (globalThis-guarded →
+// exactly once per process) guarantees the 30s recovery tick lives in ANY
+// process that can serve autopilot requests.
+startAutopilotRecovery()
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -544,6 +556,7 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           }
           job.status = 'awaiting_images'
           job.artifacts.imageCount = 0
+          void persistRunNow(job)
           console.log(
             `[autopilot ${job.id}] AWAITING IMAGES (${isSearch ? 'google-search' : 'flow'}) — ${data.total} ${isSearch ? 'keywords' : 'prompts'} ready (image job ${imgStartData.jobId}); run paused`
           )
@@ -592,13 +605,87 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
     // by POST /api/autopilot/flow-finish (→ runVideoStage in the store).
   } catch (err) {
     if (err instanceof StageError) {
+      // ── Overnight patience: a daily-quota failure SLEEPS (resumeAt) and the
+      // recovery scheduler re-drives the run when the quota resets — the
+      // "close the laptop" promise survives a 21:00 quota exhaustion.
+      if (isQuotaFailure(err.message)) {
+        enterQuotaWait(job, err.stage, err.message)
+        return
+      }
       failJob(job, err.stage, err.message)
     } else {
+      const message = err instanceof Error ? err.message : String(err)
+      if (isQuotaFailure(message)) {
+        const fallbackKey = beginFallbackKey(job)
+        enterQuotaWait(job, fallbackKey, message)
+        return
+      }
       const fallbackKey: 'images' | 'prompts' =
         beginFallbackKey(job)
-      failJob(job, fallbackKey, err instanceof Error ? err.message : String(err))
+      failJob(job, fallbackKey, message)
     }
   }
+}
+
+// ── Re-drive support (recovery scheduler) ───────────────────────────────────
+
+/** Reset a revived run for a FULL re-drive: stages back to pending (with the
+ *  mode-specific labels), live/artifacts cleared, status back to running.
+ *  The transcript + publishPlan survive — the end promise (video made,
+ *  upload at the exact scheduled time) is preserved. Exported for the
+ *  recovery scheduler. */
+export function resetForRedrive(job: AutopilotJobInternal, reason: string): void {
+  job.stages = makeStages()
+  if (job.settings.imageSource === 'search') {
+    for (const s of job.stages) s.label = STAGE_LABELS_SEARCH[s.key]
+  }
+  if (job.settings.scriptMode === 'asis') {
+    const rewriteStage = job.stages.find((s) => s.key === 'rewrite')
+    if (rewriteStage) rewriteStage.label = 'Script (as-is — rewrite skipped)'
+  }
+  job.status = 'running'
+  job.error = undefined
+  job.failedStage = undefined
+  job.doneAt = undefined
+  job.resumeAt = undefined
+  job.resume = undefined
+  job.publish = undefined
+  job.live = {
+    voiceover: { status: 'processing', completedChunks: 0, totalChunks: 0, currentLabel: null },
+    images: {
+      jobId: null,
+      source: job.settings.imageSource,
+      status: 'idle',
+      total: 0,
+      completed: 0,
+      failed: 0,
+      progress: 0,
+      currentLabel: null,
+      promptBatchesTotal: null,
+      promptBatchesDone: null,
+      styleDna: null,
+      slots: []
+    },
+    video: { jobId: null, status: 'idle', stage: null, progress: 0 }
+  }
+  job.artifacts = {
+    originalWordCount: job.artifacts.originalWordCount
+  }
+  logOfficeEvent(job, 'system', 'info', reason)
+  void persistRunNow(job)
+}
+
+/** Re-drive a run from its saved transcript (recovery scheduler entry).
+ *  The job must already be in the shared Map. */
+export function redriveRun(job: AutopilotJobInternal, reason: string): void {
+  const transcript = job.transcript
+  if (!transcript || transcript.trim().length < MIN_CHARS) {
+    failJob(job, 'rewrite', 'This run lost its script and cannot be re-driven — please start it again from the wizard.')
+    return
+  }
+  resetForRedrive(job, reason)
+  console.log(`[autopilot ${job.id}] RE-DRIVE — ${reason}`)
+  void runAutopilot(job, transcript)
 }
 
 function beginFallbackKey(job: AutopilotJobInternal): 'images' | 'prompts' {
@@ -785,6 +872,7 @@ export async function POST(req: NextRequest) {
     status: 'running',
     createdAt: Date.now(),
     settings,
+    transcript,
     ...(publishPlan ? { publishPlan } : {}),
     stages: makeStages(),
     live: {
@@ -819,6 +907,11 @@ export async function POST(req: NextRequest) {
   }
   autopilotJobs.set(job.id, job)
 
+  // PERSIST THE RUN — the overnight promise starts here: the script + plan
+  // go to SQLite BEFORE the pipeline runs, so even a crash/restart one second
+  // later still leaves a re-drivable run behind.
+  void persistRunNow(job)
+
   // Agent Office opens the job: the studio-wide line the whole floor sees.
   logOfficeEvent(
     job,
@@ -848,6 +941,35 @@ export async function POST(req: NextRequest) {
   )
 
   return NextResponse.json({ autopilotId: job.id })
+}
+
+// ── DELETE: remove a run (memory + SQLite row) ───────────────────────────────
+//
+// Used by the Projects page's per-run delete. Also kills any live pipeline
+// bookkeeping for that run: the shared Map entry and the persisted row both
+// go. Best-effort on the video artifacts themselves (files under
+// /tmp/autotube-videos are shared by job id and swept by their own TTL).
+export async function DELETE(req: NextRequest) {
+  const id = req.nextUrl.searchParams.get('id')
+  if (!id) {
+    return NextResponse.json({ error: 'Missing id query param.' }, { status: 400 })
+  }
+  const job = getAutopilotJob(id)
+  if (job && job.status === 'running') {
+    return NextResponse.json(
+      { error: 'This run is actively making your video — wait for it to finish before deleting.' },
+      { status: 409 }
+    )
+  }
+  autopilotJobs.delete(id)
+  let rowDeleted = 0
+  try {
+    rowDeleted = await db.$executeRawUnsafe(`DELETE FROM AutopilotRun WHERE id = ?`, id)
+  } catch {
+    /* row may not exist — memory deletion still counts */
+  }
+  console.log(`[autopilot ${id}] DELETED (memory${rowDeleted > 0 ? ' + SQLite row' : ''})`)
+  return NextResponse.json({ ok: true, rowDeleted })
 }
 
 // ── GET: poll an autopilot run ───────────────────────────────────────────────
@@ -921,7 +1043,14 @@ export async function GET(req: NextRequest) {
   // the wizard's live screen, which forgets them after the 4h TTL.) The
   // ?id= single-run snapshot below is UNCHANGED.
   if (req.nextUrl.searchParams.get('list') === '1') {
-    const jobs = [...autopilotJobs.values()]
+    // Memory first, then SQLite rows the process lost (restart) — dedup by
+    // id, memory wins. Terminal DB rows keep showing in "Your videos" for
+    // 24h even after restarts; non-terminal rows show their saved stage
+    // until the recovery scheduler re-drives them.
+    const memJobs = [...autopilotJobs.values()].sort((a, b) => b.createdAt - a.createdAt)
+    const memIds = new Set(memJobs.map((j) => j.id))
+    const dbJobs = (await loadAllRunRows()).filter((j) => !memIds.has(j.id))
+    const jobs = [...memJobs, ...dbJobs]
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, 25)
     const summaries = jobs.map(buildRunSummary)
@@ -958,7 +1087,24 @@ export async function GET(req: NextRequest) {
   if (!id) {
     return NextResponse.json({ error: 'Missing id query param.' }, { status: 400 })
   }
-  const job = getAutopilotJob(id)
+  let job = getAutopilotJob(id)
+  if (!job) {
+    // ── SQLite revival: the in-memory run is gone (server restarted / the
+    // 4-12h TTL swept it), but the run's brain lives in the AutopilotRun
+    // row. Revive it so the wizard's saved runId NEVER 404s — the recovery
+    // scheduler re-drives non-terminal revivals within 30s. This kills the
+    // morning-after "Your script back to wizard please try again".
+    const revived = await loadRunRow(id)
+    if (revived) {
+      // The revived object is a THROWAWAY (NOT registered in the live Map —
+      // only actively-driven runs live there); the recovery scheduler owns
+      // re-driving non-terminal rows.
+      job = revived
+      console.log(
+        `[autopilot ${id}] REVIVED from SQLite for a snapshot read (status=${job.status}) — the in-memory copy was lost to a restart/TTL`
+      )
+    }
+  }
   if (!job) {
     return NextResponse.json(
       {
@@ -982,7 +1128,9 @@ export async function GET(req: NextRequest) {
     live: job.live,
     artifacts: job.artifacts,
     failedStage: job.failedStage,
-    error: job.error
+    error: job.error,
+    ...(job.resumeAt != null ? { resumeAt: job.resumeAt } : {}),
+    ...(job.quotaWaits != null ? { quotaWaits: job.quotaWaits } : {})
   }
   return NextResponse.json(snap)
 }

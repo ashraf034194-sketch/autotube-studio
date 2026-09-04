@@ -69,9 +69,11 @@ function formatElapsed(seconds: number): string {
 }
 
 /** Keep polling while the run is live, or up to 10 min past completion
- *  while the automatic publish is still being prepared. */
+ *  while the automatic publish is still being prepared. waiting_quota runs
+ *  poll too (the wake-up can land any moment). */
 function stillPolling(data: AutopilotSnapshot): boolean {
   if (data.status === 'running' || data.status === 'awaiting_images') return true
+  if (data.status === 'waiting_quota') return true
   if (data.status === 'completed' && data.publishPlan) {
     const age = Date.now() - (data.doneAt ?? data.createdAt)
     if (age < 10 * 60_000) {
@@ -96,7 +98,8 @@ function toRunInfo(data: AutopilotSnapshot): RunInfo {
     error: data.error ?? null,
     imagesDone: data.live.images.completed,
     imagesTotal: data.live.images.total,
-    publishScheduledAt: data.publishPlan?.scheduledAt ?? null
+    publishScheduledAt: data.publishPlan?.scheduledAt ?? null,
+    resumeAt: data.resumeAt ?? null
   }
 }
 
@@ -186,7 +189,7 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
       } catch {
         /* transient network blip — retry */
       }
-      if (alive && next) timer = setTimeout(tick, 2500)
+      if (alive && next) timer = setTimeout(tick, snap?.status === 'waiting_quota' ? 15_000 : 2500)
     }
     void tick()
     return () => {
@@ -196,6 +199,7 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
   }, [runId])
 
   const runLive = snap !== null && (snap.status === 'running' || snap.status === 'awaiting_images')
+  const quotaWait = snap?.status === 'waiting_quota'
 
   // 1s clock while the run is live (elapsed timer).
   useEffect(() => {
@@ -284,6 +288,7 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
   // ── Derived render values ──
   const completed = snap?.status === 'completed'
   const failed = snap?.status === 'failed'
+  const quotaResumeAt = snap?.resumeAt ?? null
   const elapsed = snap
     ? Math.max(0, Math.round(((snap.doneAt ?? nowTick) - snap.createdAt) / 1000))
     : 0
@@ -299,6 +304,11 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
         <span className="relative inline-flex h-2 w-2 rounded-full bg-neon" />
       </span>
       LIVE
+    </span>
+  ) : quotaWait ? (
+    <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs font-bold tracking-wider text-amber-500">
+      <Clock className="h-3 w-3" aria-hidden="true" />
+      Sleeping · auto-resume
     </span>
   ) : completed ? (
     <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs font-bold tracking-wider text-emerald-500">
@@ -400,6 +410,34 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
                       Your video uploads automatically at {formatWhen(scheduledAt)}.
                     </p>
                   )}
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {/* ── 2b. THE OVERNIGHT QUOTA BANNER — the run is sleeping, not
+                      dead. The server wakes it when the daily AI quota
+                      resets; the video + publish still happen. ── */}
+          {quotaWait && (
+            <Card className="border-amber-500/40 bg-amber-500/[0.06]">
+              <CardContent className="flex items-start gap-3 p-4 sm:p-5">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-amber-500/40 bg-amber-500/10">
+                  <Clock className="h-5 w-5 text-amber-500" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 space-y-2">
+                  <p className="text-sm font-semibold leading-relaxed">
+                    The studio is sleeping, not stopped — today’s AI quota is used up.
+                  </p>
+                  <p className="text-sm leading-relaxed text-muted-foreground">
+                    The run automatically wakes up
+                    {quotaResumeAt !== null ? (
+                      <> at <span className="font-semibold text-amber-500">{formatWhen(quotaResumeAt)}</span> (server time)</>
+                    ) : (
+                      ' when the quota resets'
+                    )} and finishes the video by itself — then uploads it to your channel
+                    {scheduledAt !== null ? <> at {formatWhen(scheduledAt)}</> : ''}. You can close this tab
+                    and shut the laptop; nothing is lost.
+                  </p>
                 </div>
               </CardContent>
             </Card>

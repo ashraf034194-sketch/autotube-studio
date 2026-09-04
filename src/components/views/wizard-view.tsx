@@ -7,6 +7,7 @@ import {
   ArrowRight,
   Camera,
   Check,
+  Clock,
   Download,
   Loader2,
   Play,
@@ -131,9 +132,11 @@ function formatElapsed(seconds: number): string {
 }
 
 /** Keep polling while the run is live, or up to 10 min past completion
- *  while the automatic publish is still being prepared. */
+ *  while the automatic publish is still being prepared. waiting_quota runs
+ *  poll too — the wake-up happens server-side. */
 function stillPolling(data: AutopilotSnapshot): boolean {
   if (data.status === 'running' || data.status === 'awaiting_images') return true
+  if (data.status === 'waiting_quota') return true
   if (data.status === 'completed' && data.publishPlan) {
     const age = Date.now() - (data.doneAt ?? data.createdAt)
     if (age < 10 * 60_000) {
@@ -157,7 +160,8 @@ function toRunInfo(data: AutopilotSnapshot): RunInfo {
     error: data.error ?? null,
     imagesDone: data.live.images.completed,
     imagesTotal: data.live.images.total,
-    publishScheduledAt: data.publishPlan?.scheduledAt ?? null
+    publishScheduledAt: data.publishPlan?.scheduledAt ?? null,
+    resumeAt: data.resumeAt ?? null
   }
 }
 
@@ -441,7 +445,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
       } catch {
         /* transient network blip — retry */
       }
-      if (alive && next) timer = setTimeout(tick, 2500)
+      if (alive && next) timer = setTimeout(tick, snap?.status === 'waiting_quota' ? 15_000 : 2500)
     }
     void tick()
     return () => {
@@ -653,6 +657,10 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
             <h2 id="wizard-live-heading" className="order-2 w-full text-2xl font-bold tracking-tight sm:order-1 sm:w-auto sm:text-3xl">
               The autopilot hit a snag
             </h2>
+          ) : snap?.status === 'waiting_quota' ? (
+            <h2 id="wizard-live-heading" className="order-2 w-full text-2xl font-bold tracking-tight sm:order-1 sm:w-auto sm:text-3xl">
+              The studio is sleeping — your video still gets made
+            </h2>
           ) : (
             <>
               <span className="neon-glow order-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-neon/40 bg-neon/10">
@@ -706,6 +714,31 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                   </button>
                   — the sidebar “Run in progress” chip and Recent Projects bring you back too.
                 </div>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {/* ── THE OVERNIGHT QUOTA BANNER — sleeping, not dead ── */}
+        {snap?.status === 'waiting_quota' && (
+          <Card className="border-amber-500/40 bg-amber-500/[0.06]">
+            <CardContent className="flex items-start gap-3 p-4 sm:p-5">
+              <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-amber-500/40 bg-amber-500/10">
+                <Clock className="h-5 w-5 text-amber-500" aria-hidden="true" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-semibold leading-relaxed">
+                  Today’s AI quota is used up — the run is paused, not stopped.
+                </p>
+                <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                  It wakes up automatically
+                  {snap.resumeAt != null
+                    ? ` at ${formatWhen(snap.resumeAt)} (server time)`
+                    : ' when the quota resets'}
+                  , finishes the video by itself and uploads it to your channel
+                  {scheduledAt !== null ? ` at ${formatWhen(scheduledAt)}` : ''}. Close this tab and
+                  shut the laptop — nothing is lost, the server owns the night shift.
+                </p>
               </div>
             </CardContent>
           </Card>

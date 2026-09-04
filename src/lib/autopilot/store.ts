@@ -11,6 +11,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import { POST as videoPOST, GET as videoGET } from '@/app/api/video/route'
 import { bridgeControl } from '@/lib/flow-bridge'
 import { finalizeScheduledPublish } from './publish-finalize'
+import { persistRunNow, persistRunSoon } from './persist'
+import { estimateQuotaResetAt, getZaiQuotaState } from '@/lib/llm-wrapper'
 import {
   STAGE_LABELS,
   type AutopilotJob,
@@ -46,6 +48,10 @@ export interface FlowResumeContext {
 
 export interface AutopilotJobInternal extends AutopilotJob {
   resume?: FlowResumeContext
+  /** The ORIGINAL pasted script (the run's input). Kept server-side only —
+   *  never sent to the client, always persisted to the AutopilotRun row so
+   *  the recovery scheduler can re-drive the run after a server restart. */
+  transcript?: string
 }
 
 // Shared job store — cached on globalThis so Next dev HMR re-evaluation (new
@@ -168,6 +174,7 @@ export function beginStage(job: AutopilotJob, key: AutopilotStageKey, detail: st
       )
     }
   }
+  persistRunSoon(job)
 }
 
 export function updateStage(
@@ -181,6 +188,7 @@ export function updateStage(
     s.detail = detail
     if (progress !== undefined) s.progress = progress
   }
+  persistRunSoon(job)
 }
 
 export function finishStage(job: AutopilotJob, key: AutopilotStageKey, detail: string): void {
@@ -192,6 +200,7 @@ export function finishStage(job: AutopilotJob, key: AutopilotStageKey, detail: s
   // ── Agent Office: the desk wraps up (the detail line is already the
   // perfect human summary — "Script polished — 812 words → 779").
   logOfficeEvent(job, key, 'done', detail)
+  persistRunSoon(job)
 }
 
 export function failJob(job: AutopilotJobInternal, key: AutopilotStageKey, message: string): void {
@@ -203,8 +212,72 @@ export function failJob(job: AutopilotJobInternal, key: AutopilotStageKey, messa
   job.failedStage = key
   job.error = message
   job.doneAt = Date.now()
+  job.resumeAt = undefined
   logOfficeEvent(job, key, 'error', message)
   console.error(`[autopilot ${job.id}] FAILED at "${key}": ${message}`)
+  void persistRunNow(job)
+}
+
+// ── Overnight patience — the daily-quota wait ─────────────────────────────
+//
+// THE OVERNIGHT PROMISE, PART 2: a run must never DIE because the shared
+// daily AI quota (300/day) ran out at 21:00. It SLEEPS: status becomes
+// 'waiting_quota', resumeAt holds the wake-up time (the server's reset
+// header when present, else next UTC midnight), and the recovery scheduler
+// re-drives the run automatically. The user can genuinely close the laptop.
+
+/** Honest cap on quota-sleep cycles — a daily quota resets daily, so 40
+ *  cycles (≈ minutes-hours apart) is far beyond any real-world wait. */
+const MAX_QUOTA_WAITS = 40
+
+/** Does a stage failure look like the daily quota (message OR the shared
+ *  quota state observed exhausted within the last 10 minutes)? */
+export function isQuotaFailure(message: string): boolean {
+  if (/quota/i.test(message)) return true
+  const st = getZaiQuotaState()
+  return !!st && Date.now() - st.exhaustedAt < 10 * 60_000
+}
+
+/** The human "when" for the wait (shown in the stage detail + office). */
+function formatWhen(epoch: number): string {
+  return new Date(epoch).toLocaleString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit'
+  })
+}
+
+/** Put a run into the overnight quota wait instead of failing it. */
+export function enterQuotaWait(job: AutopilotJobInternal, stageKey: AutopilotStageKey, message: string): void {
+  const waits = (job.quotaWaits ?? 0) + 1
+  if (waits > MAX_QUOTA_WAITS) {
+    // Something is off with the quota-reset estimate (40+ cycles) — fail
+    // honestly rather than loop forever.
+    failJob(job, stageKey, 'The AI quota never recovered after many automatic retries — please start the run again.')
+    return
+  }
+  const resumeAt = Math.max(estimateQuotaResetAt(), Date.now() + 5 * 60_000)
+  job.status = 'waiting_quota'
+  job.resumeAt = resumeAt
+  job.quotaWaits = waits
+  job.error = undefined
+  job.failedStage = undefined
+  job.doneAt = undefined
+
+  const s = findStage(job, stageKey)
+  s.status = 'active'
+  s.detail = `AI quota used up for today — auto-resume at ${formatWhen(resumeAt)} (server time). The run continues by itself; you can close the laptop.`
+  s.progress = null
+
+  logOfficeEvent(
+    job,
+    'system',
+    'info',
+    `AI capacity for today is used up (${message.slice(0, 90)}) — the studio sleeps until ${formatWhen(resumeAt)} and then re-runs everything automatically. The video will still be made and published.`
+  )
+  console.log(
+    `[autopilot ${job.id}] QUOTA WAIT (${waits}/${MAX_QUOTA_WAITS}) at "${stageKey}" — sleeping until ${new Date(resumeAt).toISOString()}; the recovery scheduler re-drives it.`
+  )
+  void persistRunNow(job)
 }
 
 // ── Internal route-call helpers (same-process, no HTTP self-calls) ───────────
@@ -430,6 +503,7 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
     )
     job.status = 'completed'
     job.doneAt = Date.now()
+    void persistRunNow(job)
     logOfficeEvent(
       job,
       'system',
@@ -455,6 +529,15 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
       `[autopilot ${job.id}] COMPLETED (Flow handoff) — ${job.artifacts.imageCount ?? '?'} images, video job ${videoStartData.jobId}`
     )
   } catch (err) {
-    failJob(job, 'video', err instanceof Error ? err.message : String(err))
+    const message = err instanceof Error ? err.message : String(err)
+    // Overnight patience: the video stage's LLM pieces (title card / outro
+    // CTA text) can also hit the daily quota — sleep instead of dying.
+    if (isQuotaFailure(message)) {
+      enterQuotaWait(job, 'video', message)
+      // NOTE: the resume context (audio + script) stays on the job — the
+      // recovery scheduler re-drives THIS stage directly (not a full redo).
+      return
+    }
+    failJob(job, 'video', message)
   }
 }

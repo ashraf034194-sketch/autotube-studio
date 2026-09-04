@@ -290,6 +290,54 @@ export class DailyQuotaExhaustedError extends Error {
   }
 }
 
+// ─── Daily-quota state (shared, process-wide) ──────────────────────────
+// Set the moment a Z.ai 429 says remaining-daily === 0. The autopilot reads
+// this to decide "fail" vs "sleep until the quota resets and continue"
+// (the overnight promise: the run must never die on a daily quota).
+// Kept on globalThis so dev HMR never forks the state.
+export interface ZaiQuotaState {
+  /** When the quota was last observed exhausted (epoch ms). */
+  exhaustedAt: number
+  /** The daily limit the server reported (display only). */
+  limitDaily: number | null
+  /** When the server says the quota resets (epoch ms; null = unknown). */
+  resetAt: number | null
+}
+
+const gQuota = globalThis as unknown as { __zaiQuotaState?: ZaiQuotaState }
+
+/** Normalize a raw x-ratelimit-reset value (seconds OR ms) to epoch ms. */
+function normalizeResetEpoch(raw: number | null): number | null {
+  if (raw == null || !Number.isFinite(raw) || raw <= 0) return null
+  // < 10^12 → seconds (a 4-digit-year epoch in s is ~1.8e9; in ms ~1.7e12).
+  return raw < 1e12 ? raw * 1000 : raw
+}
+
+/** Latest observed Z.ai daily-quota state (null = never exhausted). */
+export function getZaiQuotaState(): ZaiQuotaState | null {
+  return gQuota.__zaiQuotaState ?? null
+}
+
+/** True when the quota was observed exhausted within the given window —
+ *  used by callers to attribute a stage failure to the quota (vs a real
+ *  error) even when the friendly message masks the word "quota". */
+export function quotaExhaustedRecently(withinMs: number = 10 * 60_000): boolean {
+  const st = gQuota.__zaiQuotaState
+  return !!st && Date.now() - st.exhaustedAt < withinMs
+}
+
+/** Best estimate of when the daily quota resets (epoch ms). Uses the
+ *  server's reset header when known; falls back to next UTC midnight; never
+ *  sooner than 5 minutes from now (prevents hot retry loops on a bad header). */
+export function estimateQuotaResetAt(): number {
+  const st = gQuota.__zaiQuotaState
+  const now = Date.now()
+  if (st?.resetAt && st.resetAt > now) return st.resetAt
+  const d = new Date(now)
+  const nextMidnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
+  return Math.max(nextMidnight, now + 5 * 60_000)
+}
+
 /** Thrown for TRANSIENT Z.ai rate limits (qps / 10-min bucket) — safe to retry. */
 export class TransientRateLimitError extends Error {
   readonly rateLimit: RateLimitInfo
@@ -912,6 +960,13 @@ export async function callLLM(
               // Hard daily-quota exhaustion: abort the Z.ai path immediately.
               // Do NOT retry — futile, and rejected calls still burn user-daily.
               zaiFailureReason = 'quota-exhausted'
+              // Shared, process-wide quota state — the autopilot's overnight
+              // patience (waiting_quota) keys off this timestamp.
+              gQuota.__zaiQuotaState = {
+                exhaustedAt: Date.now(),
+                limitDaily: err.rateLimit.limitDaily,
+                resetAt: normalizeResetEpoch(err.rateLimit.resetEpoch)
+              }
               console.error(
                 `[llm-wrapper:${tag}] Z.ai daily quota exhausted (limit=${err.rateLimit.limitDaily}, remaining=0) — falling back to Cloudflare.`
               )
@@ -1092,6 +1147,23 @@ export async function callLLM(
     }
     lastFailure = result
 
+    // ── Overnight fast-exit: if the Z.ai tier died on the DAILY quota and
+    // no fallback provider is configured, minute-level retries are pure
+    // waste (and rejected calls burn the user-daily bucket further). Fail
+    // fast with a quota-labeled error — callers with overnight patience
+    // (the autopilot) catch this and SLEEP until the quota resets.
+    if (
+      result.zaiReason === 'daily quota exhausted' &&
+      !isCloudflareConfigured() &&
+      !isGroqConfigured()
+    ) {
+      const st = getZaiQuotaState()
+      const resetIso = st?.resetAt ? new Date(st.resetAt).toISOString() : 'unknown'
+      throw new Error(
+        `All 3 LLM providers failed: Z.ai daily quota exhausted (resets ~${resetIso}) and no fallback providers are configured (CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN, GROQ_API_KEY).`
+      )
+    }
+
     // All 3 tiers failed in this round. Decide whether to enter / continue
     // the retry-queue.
     if (retryQueueRounds >= queueMaxRounds) {
@@ -1155,6 +1227,14 @@ export async function callLLM(
  * Never surfaces raw 429 JSON or stack traces to the UI.
  */
 export function friendlyLLMError(err: unknown): string {
+  const rawMsg = err instanceof Error && err.message ? err.message : String(err)
+  if (/Z\.ai daily quota exhausted.*fallback providers are configured/i.test(rawMsg)) {
+    // The overnight fast-exit error — the daily quota is gone and no backup
+    // provider exists. This is the ONE error that is not "try again in a
+    // few minutes" — it is "wait for the daily reset (or add a fallback
+    // provider)". The autopilot converts this into its waiting_quota state.
+    return "The AI service's daily request quota is used up and no backup provider is configured. The run will automatically resume when the quota resets."
+  }
   if (err instanceof DailyQuotaExhaustedError) {
     const rl = err.rateLimit
     const limitStr =
