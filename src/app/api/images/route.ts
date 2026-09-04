@@ -173,9 +173,9 @@ async function generateStyleDna(script: string, visualDirection?: string): Promi
     console.log(
       `[images] Style DNA used Cloudflare fallback (zaiAttempts=${result.zaiAttempts}, cfAttempts=${result.cloudflareAttempts}).`
     )
-  } else if (result.fellBackToGroq) {
+  } else if (result.fellBackToBundled) {
     console.log(
-      `[images] Style DNA used Groq fallback (zaiAttempts=${result.zaiAttempts}, cfAttempts=${result.cloudflareAttempts}, groqAttempts=${result.groqAttempts}).`
+      `[images] Style DNA used the bundled provider — Groq tier failed (groqAttempts=${result.groqAttempts}, zaiAttempts=${result.zaiAttempts}).`
     )
   }
   if (result.usedRetryQueue) {
@@ -252,9 +252,9 @@ async function generateOneBatch(
     console.log(
       `[images] Batch prompts used Cloudflare fallback (zaiAttempts=${result.zaiAttempts}, cfAttempts=${result.cloudflareAttempts}).`
     )
-  } else if (result.fellBackToGroq) {
+  } else if (result.fellBackToBundled) {
     console.log(
-      `[images] Batch prompts used Groq fallback (zaiAttempts=${result.zaiAttempts}, cfAttempts=${result.cloudflareAttempts}, groqAttempts=${result.groqAttempts}).`
+      `[images] Batch prompts used the bundled provider — Groq tier failed (groqAttempts=${result.groqAttempts}, zaiAttempts=${result.zaiAttempts}).`
     )
   }
   if (result.usedRetryQueue) {

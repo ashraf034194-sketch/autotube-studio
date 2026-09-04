@@ -12,7 +12,7 @@ import { POST as videoPOST, GET as videoGET } from '@/app/api/video/route'
 import { bridgeControl } from '@/lib/flow-bridge'
 import { finalizeScheduledPublish } from './publish-finalize'
 import { persistRunNow, persistRunSoon } from './persist'
-import { estimateQuotaResetAt, getDeepSeekTerminal, getZaiQuotaState } from '@/lib/llm-wrapper'
+import { estimateQuotaResetAt, getGroqTerminal, getZaiQuotaState } from '@/lib/llm-wrapper'
 import {
   STAGE_LABELS,
   type AutopilotJob,
@@ -231,18 +231,18 @@ export function failJob(job: AutopilotJobInternal, key: AutopilotStageKey, messa
 const MAX_QUOTA_WAITS = 40
 
 /** Does a stage failure look like an exhausted AI capacity problem — the
- *  Z.ai daily quota (message OR shared state), or a DeepSeek balance/
- *  auth terminal verdict observed within the last 10 minutes)? */
+ *  Z.ai daily quota (message OR shared state), or a Groq auth terminal
+ *  verdict observed within the last 10 minutes)? */
 export function isQuotaFailure(message: string): boolean {
   if (
-    /quota|insufficient balance|account balance is used up|DeepSeek rejected the API key/i.test(
+    /quota|insufficient balance|account balance is used up|Groq rejected the API key/i.test(
       message
     )
   ) {
     return true
   }
-  const ds = getDeepSeekTerminal()
-  if (ds && Date.now() - ds.at < 10 * 60_000) return true
+  const grq = getGroqTerminal()
+  if (grq && Date.now() - grq.at < 10 * 60_000) return true
   const st = getZaiQuotaState()
   return !!st && Date.now() - st.exhaustedAt < 10 * 60_000
 }
@@ -264,12 +264,13 @@ export function enterQuotaWait(job: AutopilotJobInternal, stageKey: AutopilotSta
     failJob(job, stageKey, 'The AI quota never recovered after many automatic retries — please start the run again.')
     return
   }
-  // DeepSeek credit problems (402 balance) can be fixed by a top-up within
+  // Groq key problems (401/403 auth terminal) can be fixed by the user in
   // minutes — re-check every 30 minutes instead of waiting for the daily
   // reset. The bundled Z.ai daily quota only resets at the quota window.
-  const isBalance = /balance is used up/i.test(message)
+  const isEngineFix =
+    /Groq rejected the API key|Groq refused this key|Groq HTTP 40[13]/i.test(message)
   const resumeAt = Math.max(
-    isBalance ? Date.now() + 30 * 60_000 : estimateQuotaResetAt(),
+    isEngineFix ? Date.now() + 30 * 60_000 : estimateQuotaResetAt(),
     Date.now() + 5 * 60_000
   )
   job.status = 'waiting_quota'
@@ -281,8 +282,8 @@ export function enterQuotaWait(job: AutopilotJobInternal, stageKey: AutopilotSta
 
   const s = findStage(job, stageKey)
   s.status = 'active'
-  s.detail = isBalance
-    ? `DeepSeek credits are used up — the studio re-checks at ${formatWhen(resumeAt)} (server time). Top up at platform.deepseek.com and the run picks it up by itself; you can close the laptop.`
+  s.detail = isEngineFix
+    ? `The Groq engine key was rejected — the studio re-checks at ${formatWhen(resumeAt)} (server time). Fix the key on the Dashboard → AI Engine card (console.groq.com/keys) and the run picks it up by itself; you can close the laptop.`
     : `AI quota used up for today — auto-resume at ${formatWhen(resumeAt)} (server time). The run continues by itself; you can close the laptop.`
   s.progress = null
 
@@ -290,8 +291,8 @@ export function enterQuotaWait(job: AutopilotJobInternal, stageKey: AutopilotSta
     job,
     'system',
     'info',
-    isBalance
-      ? `The private AI engine is out of credits (${message.slice(0, 90)}) — the studio re-checks every 30 minutes and continues automatically once the balance is topped up. The video will still be made and published.`
+    isEngineFix
+      ? `The private AI engine's key was rejected (${message.slice(0, 90)}) — the studio re-checks every 30 minutes and continues automatically once a valid Groq key is connected. The video will still be made and published.`
       : `AI capacity for today is used up (${message.slice(0, 90)}) — the studio sleeps until ${formatWhen(resumeAt)} and then re-runs everything automatically. The video will still be made and published.`
   )
   console.log(
@@ -561,3 +562,4 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
     failJob(job, 'video', message)
   }
 }
+

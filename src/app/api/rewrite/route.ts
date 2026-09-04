@@ -301,9 +301,9 @@ async function callRewriteLLM(
     console.log(
       `[rewrite] Section used Cloudflare fallback (model=${result.model}, zaiAttempts=${result.zaiAttempts}, cfAttempts=${result.cloudflareAttempts}).`
     )
-  } else if (result.fellBackToGroq) {
+  } else if (result.fellBackToBundled) {
     console.log(
-      `[rewrite] Section used Groq fallback (model=${result.model}, zaiAttempts=${result.zaiAttempts}, cfAttempts=${result.cloudflareAttempts}, groqAttempts=${result.groqAttempts}).`
+      `[rewrite] Section used the bundled provider — Groq tier failed (model=${result.model}, groqAttempts=${result.groqAttempts}, zaiAttempts=${result.zaiAttempts}).`
     )
   }
   if (result.usedRetryQueue) {

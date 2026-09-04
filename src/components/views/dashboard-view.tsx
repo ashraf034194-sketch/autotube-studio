@@ -52,7 +52,7 @@ interface YtStatus {
   avatar?: string
 }
 
-/** /api/llm/deepseek GET payload — the AI engine (DeepSeek R1) status. */
+/** /api/llm/groq GET payload — the AI engine (Groq) status. */
 interface EngineStatus {
   configured: boolean
   source: 'runtime' | 'env' | 'file' | null
@@ -60,13 +60,13 @@ interface EngineStatus {
   keyHint: string | null
   live: boolean
   reason: string | null
-  terminal: { code: string; message: string } | null
+  terminal: { code: 'auth'; message: string } | null
   zaiQuota: { exhaustedAt: number; resetAt: number | null } | null
 }
 
 async function fetchEngineStatus(): Promise<EngineStatus | null> {
   try {
-    const res = await fetch('/api/llm/deepseek', { cache: 'no-store' })
+    const res = await fetch('/api/llm/groq', { cache: 'no-store' })
     if (!res.ok) return null
     const data = (await res.json()) as { success?: boolean; data?: EngineStatus }
     return data?.success && data.data ? data.data : null
@@ -83,13 +83,13 @@ function quotaWhen(epoch: number): string {
 }
 
 /**
- * AI Engine card — the DeepSeek R1 control panel.
+ * AI Engine card — the Groq control panel.
  *
  * The overnight promise once died on the bundled Z.ai 300/day quota. This
- * card connects the user's own DeepSeek key (validated server-side with a
- * tiny ping call, stored server-side in .deepseek-config.json): the studio
- * gains a private reasoning engine with no daily call cap, and overnight
- * autopilot runs stop sleeping on a shared quota.
+ * card connects the user's own Groq key (validated server-side with a
+ * tiny ping call, stored server-side in .groq-config.json): the studio
+ * gains a private fast LPU engine with a generous free allowance, and
+ * overnight autopilot runs stop sleeping on a shared quota.
  */
 function AiEngineCard({
   status,
@@ -108,13 +108,13 @@ function AiEngineCard({
   async function connect(): Promise<void> {
     const key = apiKey.trim()
     if (!key) {
-      setFeedback({ kind: 'err', text: 'Paste your DeepSeek API key first.' })
+      setFeedback({ kind: 'err', text: 'Paste your Groq API key first.' })
       return
     }
     setConnecting(true)
     setFeedback(null)
     try {
-      const res = await fetch('/api/llm/deepseek', {
+      const res = await fetch('/api/llm/groq', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ apiKey: key })
@@ -134,7 +134,7 @@ function AiEngineCard({
             ? { kind: 'warn', text: data.warning }
             : {
                 kind: 'ok',
-                text: 'DeepSeek R1 connected — it is now the primary engine. Overnight runs no longer depend on the bundled 300/day quota.'
+                text: 'Groq connected — it is now the primary engine. Overnight runs no longer depend on the bundled 300/day quota.'
               }
         )
       } else {
@@ -151,7 +151,7 @@ function AiEngineCard({
     setDisconnecting(true)
     setFeedback(null)
     try {
-      const res = await fetch('/api/llm/deepseek', { method: 'DELETE' })
+      const res = await fetch('/api/llm/groq', { method: 'DELETE' })
       const data = (await res.json()) as {
         success?: boolean
         message?: string
@@ -167,7 +167,7 @@ function AiEngineCard({
   }
 
   const connected = !!status?.configured
-  const outOfCredits = status?.terminal?.code === 'balance'
+  const keyProblem = status?.terminal?.code === 'auth'
 
   return (
     <motion.section
@@ -183,7 +183,7 @@ function AiEngineCard({
             AI Engine
             {connected ? (
               <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                {outOfCredits ? 'DeepSeek R1 · out of credits' : 'DeepSeek R1 · connected'}
+                {keyProblem ? 'Groq · key problem' : 'Groq · connected'}
               </Badge>
             ) : (
               <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400">
@@ -193,8 +193,8 @@ function AiEngineCard({
           </CardTitle>
           <CardDescription>
             {connected
-              ? 'Your private reasoning engine is the primary brain. The bundled provider (and Cloudflare + Groq behind it) stays as automatic backup.'
-              : 'The bundled provider stops at 300 AI calls a day — the thing that once froze an overnight run. Connect your own DeepSeek R1 key and the studio runs on your private engine with no daily cap.'}
+              ? 'Your private Groq engine is the primary brain. The bundled provider (and Cloudflare behind it) stays as automatic backup.'
+              : 'The bundled provider stops at 300 AI calls a day — the thing that once froze an overnight run. Connect your own Groq key (free at console.groq.com) and the studio runs on your private engine.'}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -219,15 +219,15 @@ function AiEngineCard({
                 </div>
               </div>
               <p className="text-xs text-muted-foreground">
-                Fallback chain: DeepSeek R1 (your key) → bundled provider (300/day) → Cloudflare →
-                Groq. If DeepSeek ever fails, the next tier takes over automatically — runs never die.
+                Fallback chain: Groq (your key) → bundled provider (300/day) → Cloudflare.
+                If Groq ever fails, the next tier takes over automatically — runs never die.
               </p>
-              {outOfCredits && status.terminal && (
+              {keyProblem && status.terminal && (
                 <div className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-600 dark:text-amber-400">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
-                    DeepSeek credits are used up — top up at platform.deepseek.com. Until then
-                    the studio automatically falls back to the bundled provider.
+                    Groq rejected this key — double-check it at console.groq.com/keys. Until
+                    then the studio automatically falls back to the bundled provider.
                   </span>
                 </div>
               )}
@@ -255,9 +255,9 @@ function AiEngineCard({
                 <li className="flex gap-2">
                   <span className="font-semibold text-foreground">1.</span>
                   <span>
-                    Create a key at{' '}
-                    <span className="font-medium text-foreground">platform.deepseek.com → API Keys</span>{' '}
-                    (top up a few dollars — a full autopilot run costs cents).
+                    Create a free key at{' '}
+                    <span className="font-medium text-foreground">console.groq.com/keys</span>{' '}
+                    (no card needed — free tier includes 14,400 requests/day).
                   </span>
                 </li>
                 <li className="flex gap-2">
@@ -279,10 +279,10 @@ function AiEngineCard({
                     type="password"
                     value={apiKey}
                     onChange={(e) => setApiKey(e.target.value)}
-                    placeholder="sk-… paste your DeepSeek API key"
+                    placeholder="gsk_… paste your Groq API key"
                     className="h-11 pl-9"
                     autoComplete="off"
-                    aria-label="DeepSeek API key"
+                    aria-label="Groq API key"
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') void connect()
                     }}
@@ -794,7 +794,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
     }
   }, [])
 
-  // AI engine (DeepSeek R1) status — one-shot, same subscription pattern.
+  // AI engine (Groq) status — one-shot, same subscription pattern.
   useEffect(() => {
     let cancelled = false
     fetchEngineStatus().then((s) => {
@@ -828,7 +828,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
         >
           <ShieldCheck className="mr-1 h-3 w-3" aria-hidden="true" />
           {engine?.configured
-            ? 'DeepSeek R1 engine · fully automated'
+            ? 'Groq engine · fully automated'
             : 'Zero API keys · fully automated'}
         </Badge>
         <h2 id="dash-heading" className="text-2xl font-bold tracking-tight sm:text-3xl">
@@ -859,7 +859,7 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
         </div>
       </motion.section>
 
-      {/* ── AI Engine (DeepSeek R1) card ── */}
+      {/* ── AI Engine (Groq) card ── */}
       <AiEngineCard status={engine} onStatus={setEngine} />
 
       {/* ── Live run card ── */}

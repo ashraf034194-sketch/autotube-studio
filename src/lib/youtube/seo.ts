@@ -17,8 +17,8 @@
 // fails entirely a LOCAL heuristic pack is produced instead — the button
 // always yields a usable result (zero-dead-end policy).
 //
-// The LLM call goes through the shared 4-tier wrapper (src/lib/llm-wrapper) —
-// DeepSeek R1 primary → Z.ai → Cloudflare → Groq + retry-queue — so the SEO
+// The LLM call goes through the shared 3-tier wrapper (src/lib/llm-wrapper) —
+// Groq (user's key) primary → Z.ai → Cloudflare + retry-queue — so the SEO
 // pack generation survives the bundled daily quota (server-side only, never
 // client code).
 
@@ -185,11 +185,11 @@ ${script}
 
 async function callLlmOnce(prompt: string): Promise<string | null> {
   try {
-    // Routed through the shared wrapper: DeepSeek R1 (user's key, no daily
-    // cap) → Z.ai → Cloudflare → Groq, with the smart retry-queue behind it.
-    // Tight retry budget (2 rounds ≈ 45s of waiting) because the SEO pack has
-    // a local heuristic fallback — better to hand back a usable pack than
-    // stall the publish flow for minutes on a dead provider.
+    // Routed through the shared wrapper: Groq (user's key, no daily cap) →
+    // Z.ai → Cloudflare, with the smart retry-queue behind it. Tight retry
+    // budget (2 rounds ≈ 45s of waiting) because the SEO pack has a local
+    // heuristic fallback — better to hand back a usable pack than stall the
+    // publish flow for minutes on a dead provider.
     const result = await callLLM(
       {
         systemPrompt:
@@ -199,7 +199,7 @@ async function callLlmOnce(prompt: string): Promise<string | null> {
       {
         tag: 'youtube-seo',
         retryQueueMaxRounds: 2,
-        deepseekAbortMs: 180_000
+        groqAbortMs: 120_000
       }
     )
     return result.text

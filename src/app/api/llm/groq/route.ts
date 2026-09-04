@@ -1,58 +1,57 @@
 import { NextRequest, NextResponse } from 'next/server'
 import {
-  DEEPSEEK_DEFAULT_MODEL,
-  clearDeepSeekConfigFile,
-  deepSeekKeyHint,
-  getDeepSeekTerminal,
+  GROQ_DEFAULT_MODEL,
+  clearGroqConfigFile,
+  groqKeyHint,
+  getGroqTerminal,
   getZaiQuotaState,
   llmProviderStatus,
-  pingDeepSeek,
-  resolveDeepSeekConfig,
-  saveDeepSeekConfigFile,
-  setDeepSeekRuntime
+  pingGroq,
+  resolveGroqConfig,
+  saveGroqConfigFile,
+  setGroqRuntime
 } from '@/lib/llm-wrapper'
 
-// ─── /api/llm/deepseek — the DeepSeek R1 engine control endpoint ────────────
+// ─── /api/llm/groq — the Groq engine control endpoint ──────────────────────
 //
 // The user-facing surface of the "private brain" integration. The overnight
 // promise ("Start the video, close the laptop") died once on the bundled
-// Z.ai 300/day quota — DeepSeek R1 on the user's OWN key has no daily cap,
-// so overnight runs never sleep on a shared quota.
+// Z.ai 300/day quota — Groq on the user's OWN key has a generous free
+// allowance, so overnight runs never sleep on a shared quota.
 //
-//   GET    /api/llm/deepseek
+//   GET    /api/llm/groq
 //          → engine status: configured?, source (runtime/env/file), model,
-//            key hint, terminal verdict (auth/balance), Z.ai quota snapshot,
-//            full 4-tier chain health.
+//            key hint, terminal verdict (auth), Z.ai quota snapshot,
+//            full 3-tier chain health.
 //
-//   POST   /api/llm/deepseek   body: { apiKey: "sk-..." }
+//   POST   /api/llm/groq   body: { apiKey: "gsk-..." }
 //          → validates the key with a tiny ping call BEFORE accepting it
-//            (401 → rejected; 200 → connected; 402 → connected with an
-//            "empty balance" warning), then:
-//              1. saves .deepseek-config.json  (survives restarts)
+//            (401/403 → rejected; 200 → connected), then:
+//              1. saves .groq-config.json  (survives restarts)
 //              2. sets the in-memory runtime override (works instantly —
 //                 no dev-server restart needed)
 //
-//   DELETE /api/llm/deepseek
-//          → removes the saved file + runtime override (DEEPSEEK_API_KEY in
+//   DELETE /api/llm/groq
+//          → removes the saved file + runtime override (GROQ_API_KEY in
 //            .env, if set, still applies).
 //
-// The key NEVER reaches the browser beyond the hint ("sk-a1b2…f9d2") and is
+// The key NEVER reaches the browser beyond the hint ("gsk_AbC1…x9Zz") and is
 // stored server-side only.
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 async function engineStatus() {
-  const [cfg, status] = await Promise.all([resolveDeepSeekConfig(), llmProviderStatus()])
-  const terminal = getDeepSeekTerminal()
+  const [cfg, status] = await Promise.all([resolveGroqConfig(), llmProviderStatus()])
+  const terminal = getGroqTerminal()
   const zaiQuota = getZaiQuotaState()
   return {
     configured: !!cfg,
     source: cfg?.source ?? null,
-    model: cfg?.model ?? DEEPSEEK_DEFAULT_MODEL,
-    keyHint: cfg ? deepSeekKeyHint(cfg.apiKey) : null,
-    live: status.deepseek.live,
-    reason: status.deepseek.reason ?? null,
+    model: cfg?.model ?? GROQ_DEFAULT_MODEL,
+    keyHint: cfg ? groqKeyHint(cfg.apiKey) : null,
+    live: status.groq.live,
+    reason: status.groq.reason ?? null,
     terminal: terminal
       ? { code: terminal.code, message: terminal.message, at: terminal.at }
       : null,
@@ -64,10 +63,9 @@ async function engineStatus() {
         }
       : null,
     chain: {
-      deepseek: status.deepseek,
+      groq: status.groq,
       zai: status.zai,
-      cloudflare: status.cloudflare,
-      groq: status.groq
+      cloudflare: status.cloudflare
     }
   }
 }
@@ -98,7 +96,7 @@ export async function POST(req: NextRequest) {
       {
         success: false,
         error:
-          'That does not look like a DeepSeek API key — paste the full key from platform.deepseek.com → API Keys (starts with "sk-").'
+          'That does not look like a Groq API key — paste the full key from console.groq.com/keys (starts with "gsk_").'
       },
       { status: 400 }
     )
@@ -106,12 +104,12 @@ export async function POST(req: NextRequest) {
 
   // Validate BEFORE accepting: a bad key would otherwise poison every LLM
   // call with a wasted tier-1 round trip.
-  const ping = await pingDeepSeek(key)
+  const ping = await pingGroq(key)
   if (!ping.ok) {
     return NextResponse.json(
       {
         success: false,
-        error: ping.error ?? 'DeepSeek rejected this key.',
+        error: ping.error ?? 'Groq rejected this key.',
         data: await engineStatus()
       },
       { status: ping.status === 429 ? 429 : 400 }
@@ -119,22 +117,22 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    await saveDeepSeekConfigFile(key)
+    await saveGroqConfigFile(key)
   } catch (err) {
     return NextResponse.json(
       {
         success: false,
         error: `The key works, but saving it to disk failed: ${
           err instanceof Error ? err.message : String(err)
-        }. It is still active for this session — restart-safe storage needs a writable project folder.`
+        }. It is still active for this session — restart-safe storage needs a writable project folder.`,
       },
       { status: 500 }
     )
   }
-  setDeepSeekRuntime(key)
+  setGroqRuntime(key)
 
   console.log(
-    `[api/llm/deepseek] DeepSeek R1 engine CONNECTED (key ${deepSeekKeyHint(key)}) — now the primary brain; Z.ai demoted to fallback.`
+    `[api/llm/groq] Groq engine CONNECTED (key ${groqKeyHint(key)}, model ${GROQ_DEFAULT_MODEL}) — now the primary brain; Z.ai demoted to fallback.`
   )
 
   return NextResponse.json({
@@ -143,26 +141,28 @@ export async function POST(req: NextRequest) {
       ...(await engineStatus()),
       warning: ping.warning ?? null
     },
-    message: ping.warning ?? 'DeepSeek R1 connected — it is now the primary engine.'
+    message:
+      ping.warning ??
+      'Groq connected — it is now the primary engine. Overnight runs no longer depend on the bundled 300/day quota.'
   })
 }
 
 export async function DELETE() {
-  const cfg = await resolveDeepSeekConfig()
-  await clearDeepSeekConfigFile()
-  setDeepSeekRuntime(undefined)
+  const cfg = await resolveGroqConfig()
+  await clearGroqConfigFile()
+  setGroqRuntime(undefined)
   if (cfg?.source === 'env') {
     return NextResponse.json({
       success: true,
       data: await engineStatus(),
       message:
-        'Saved key removed. DEEPSEEK_API_KEY is still set in .env — remove that line to fully disconnect.'
+        'Saved key removed. GROQ_API_KEY is still set in .env — remove that line to fully disconnect.'
     })
   }
-  console.log('[api/llm/deepseek] DeepSeek engine disconnected — back to the bundled Z.ai brain.')
+  console.log('[api/llm/groq] Groq engine disconnected — back to the bundled Z.ai brain.')
   return NextResponse.json({
     success: true,
     data: await engineStatus(),
-    message: 'DeepSeek disconnected — the studio is back on the bundled provider.'
+    message: 'Groq disconnected — the studio is back on the bundled provider.'
   })
 }

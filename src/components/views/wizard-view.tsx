@@ -366,13 +366,13 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     }
   }, [step])
 
-  // ── AI engine (DeepSeek R1) readiness — re-fetched with the channel on
+  // ── AI engine (Groq) readiness — re-fetched with the channel on
   //    step 4 so the final review shows an honest overnight-capacity hint
   //    when only the bundled 300/day provider is available ──
   useEffect(() => {
     if (step !== 4) return
     let cancelled = false
-    fetch('/api/llm/deepseek', { cache: 'no-store' })
+    fetch('/api/llm/groq', { cache: 'no-store' })
       .then((res) => (res.ok ? (res.json() as Promise<{ success?: boolean; data?: { configured?: boolean } }>) : null))
       .then((data) => {
         if (!cancelled) setEngineReady(!!data?.data?.configured)
@@ -1413,8 +1413,8 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                   <CardContent className="flex flex-wrap items-center gap-3 p-4">
                     <Cpu className="h-5 w-5 shrink-0 text-amber-500" aria-hidden="true" />
                     <p className="min-w-0 flex-1 text-sm text-amber-500">
-                      AI engine: bundled provider only (300 calls/day). Connect your own DeepSeek
-                      R1 key first and overnight runs never touch that cap.
+                      AI engine: bundled provider only (300 calls/day). Connect your own free
+                      Groq key first and overnight runs never touch that cap.
                     </p>
                     <Button
                       type="button"
@@ -1422,7 +1422,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       className="h-11 border-amber-500/40 text-amber-500 hover:bg-amber-500/10"
                       onClick={() => onNavigate('dashboard')}
                     >
-                      Connect DeepSeek
+                      Connect Groq
                     </Button>
                   </CardContent>
                 </Card>

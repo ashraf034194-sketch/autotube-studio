@@ -65,9 +65,9 @@ async function callLLM(
     console.log(
       `[video-llm:${tag}] used Cloudflare fallback (zaiAttempts=${result.zaiAttempts}, cfAttempts=${result.cloudflareAttempts}).`
     )
-  } else if (result.fellBackToGroq) {
+  } else if (result.fellBackToBundled) {
     console.log(
-      `[video-llm:${tag}] used Groq fallback (zaiAttempts=${result.zaiAttempts}, cfAttempts=${result.cloudflareAttempts}, groqAttempts=${result.groqAttempts}).`
+      `[video-llm:${tag}] used the bundled provider — Groq tier failed (groqAttempts=${result.groqAttempts}, zaiAttempts=${result.zaiAttempts}).`
     )
   }
   if (result.usedRetryQueue) {
