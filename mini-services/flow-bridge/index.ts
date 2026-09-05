@@ -2202,17 +2202,30 @@ async function agentScrollPass(page: Page): Promise<void> {
 /** Wait until `want` new tiles land (ok+broken) and none are still pending.
  *  Returns the fresh tiles in DOM order (== generation order == prompt order).
  *  Touches the queue every 30s so the Task-35 stall watchdog (jobStallMs)
- *  never kills a legitimately slow batch (real Flow: ~20-40s per image). */
+ *  never kills a legitimately slow batch (real Flow: ~20-40s per image).
+ *
+ *  ZERO-PRODUCTIVITY GUARD (owner-observed bug: a 454-image job ground for
+ *  14+ minutes with ZERO images ever landing): a healthy session lands the
+ *  FIRST tile in well under a minute. Not a single fresh tile for
+ *  `agentFirstImageMs` (selectors.json, default 150s) is the dead-session /
+ *  quota signature — return `dead: true` so the caller fails the JOB
+ *  honestly instead of blind-waiting the whole batch budget. `job` is also
+ *  passed so the watchdog's stop flag interrupts the wait immediately. */
 async function agentWaitForTiles(
   page: Page,
+  job: BatchJob,
   known: Set<string>,
   want: number,
   deadline: number,
   jobId: string | null = null
-): Promise<{ ok: AgentTileSnapshot[]; broken: AgentTileSnapshot[]; all: AgentTileSnapshot[] }> {
+): Promise<{ ok: AgentTileSnapshot[]; broken: AgentTileSnapshot[]; all: AgentTileSnapshot[]; dead?: boolean }> {
   const pollMs = Math.max(300, selNum('batchPollMs', 700))
+  const firstImageMs = Math.max(20_000, selNum('agentFirstImageMs', 150_000))
+  const firstImageDeadline = Date.now() + firstImageMs
+  const waitStartedAt = Date.now()
   let lastTouch = 0
   for (;;) {
+    if (job.stopped) return { ok: [], broken: [], all: [], dead: false } // watchdog/external stop — exit NOW
     const tiles = await agentSnapshotTiles(page)
     const fresh = tiles.filter((t) => !known.has(t.tileId)).sort((a, b) => a.domIndex - b.domIndex)
     const ok = fresh.filter((t) => t.status === 'ok')
@@ -2220,6 +2233,12 @@ async function agentWaitForTiles(
     const pending = fresh.length - ok.length - broken.length
     if (fresh.length >= want && pending === 0) return { ok, broken, all: fresh }
     if (Date.now() > deadline) return { ok, broken, all: fresh } // capture what landed; retry the rest
+    if (fresh.length === 0 && Date.now() > firstImageDeadline) {
+      console.warn(
+        `[flow-bridge] agent: ZERO tiles after ${Math.round((Date.now() - waitStartedAt) / 1000)}s — dead-session signature, aborting the wait`
+      )
+      return { ok: [], broken: [], all: [], dead: true }
+    }
 
     // scroll to materialize lazy tiles (new generations appear at the bottom)
     if (pending > 0 || fresh.length < want) await agentScrollPass(page)
@@ -2287,6 +2306,35 @@ function setAgentProgress(jobId: string | null, p: AgentBatchProgress): void {
   q.touchJobProgress(jobId) // feed the stall watchdog
 }
 
+/** Honest whole-job abort for the dead-session signature: fail EVERY
+ *  non-terminal item with the reconnect message, mark the queue job
+ *  'stalled' (terminal — the app watcher's session-ended branch matches it
+ *  and its photo fallback finishes the video), and stop the engine loop.
+ *  Shared by the batch wait, the retry path, and the watchdog. */
+function abortAgentJobDead(job: BatchJob, jobId: string | null, where: string): void {
+  const msg =
+    'Google Flow generation stalled — the session likely ended or the account hit its quota. Reconnect Google Flow; this run can still finish with real photos.'
+  let failed = 0
+  for (const id of job.ids) {
+    const t = S.tasks.get(id)
+    if (t && t.status !== 'done' && t.status !== 'error') {
+      t.status = 'error'
+      t.error = msg
+      failed++
+    }
+  }
+  if (jobId) {
+    for (const it of q.pendingItems(jobId)) q.itemError(it.task_id, msg)
+    q.setJobPhase(jobId, 'stalled', msg)
+  }
+  job.stopped = true // every engine loop exits gracefully
+  job.phase = 'stalled'
+  S.lastError = msg
+  console.warn(
+    `[flow-bridge] agent: ${where} — dead-session signature; ${failed} pending item(s) failed HONESTLY, job marked 'stalled' (app autoFallback takes over)`
+  )
+}
+
 /** THE AGENT-BATCH ENGINE — owns the page until every batch lands. */
 async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, projectUrl: string): Promise<void> {
   const jobId = job.jobId
@@ -2344,6 +2392,19 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
     )
     await sleep(1200)
 
+    // HONEST POST-GOTO CHECK (owner-observed false-submit): a signed-out or
+    // expired session gets bounced OFF the project URL. The agent-box
+    // selectors match ANY textarea — including the marketing page's — so a
+    // paste "succeeds" while generation silently never starts. Fail the job
+    // HERE with the login-required message (the app's photo fallback takes
+    // over from this honest error).
+    const settledUrl = page.url() ?? ''
+    if (!isMock && /flow\.google\.com\/about|accounts\.google\.com/i.test(settledUrl)) {
+      throw new Error(
+        'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); this run can also finish with real photos.'
+      )
+    }
+
     // STEP 2: settings once per run (per spec: before the first generation).
     if (!settingsApplied) {
       await agentApplySettings(page, cfg)
@@ -2373,7 +2434,17 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
 
     // Wait for the whole block to render (scroll-wait; deadline per batch).
     const deadline = Date.now() + cfg.maxWaitPerBatchMs
-    const landed = await agentWaitForTiles(page, known, batchItems.length, deadline, jobId)
+    const landed = await agentWaitForTiles(page, job, known, batchItems.length, deadline, jobId)
+
+    // ZERO-PRODUCTIVITY ABORT: not ONE tile landed in agentFirstImageMs —
+    // the session is dead (or Flow broke / quota). Retrying every broken
+    // item and walking the remaining batches would grind for HOURS (the
+    // owner-observed 14-minute 0/454 run). Fail every pending item
+    // honestly NOW so the app's photo fallback takes over immediately.
+    if (landed.dead) {
+      abortAgentJobDead(job, jobId, `batch ${b + 1} produced ZERO tiles`)
+      return
+    }
 
     // The batch folder (spec: pre-made folder per batch, sequence mapping).
     const batchDir = path.join(ROOT, cfg.downloadRoot, `flow-batch-${b + 1}`)
@@ -2406,7 +2477,12 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
           const single = await agentSubmitBlock(page, [t.prompt])
           if (!single) continue
           const retryDeadline = Math.min(deadline + 120_000, Date.now() + 180_000)
-          const again = await agentWaitForTiles(page, knownNow, 1, retryDeadline, jobId)
+          const again = await agentWaitForTiles(page, job, knownNow, 1, retryDeadline, jobId)
+          if (again.dead) {
+            // the session died mid-retry — same honest whole-job abort
+            abortAgentJobDead(job, jobId, `a retry in batch ${b + 1} produced ZERO tiles`)
+            return
+          }
           if (again.ok.length === 0) continue
           const cap = await agentCaptureTile(page, again.ok[0])
           if (cap) {
@@ -2504,23 +2580,25 @@ function schedulerTick(): void {
       const stallMs = Math.max(60_000, selNum('jobStallMs', 150_000))
       const lastProgress = Math.max(row.last_progress_at ?? 0, live.startedAt)
       if (Date.now() - lastProgress > stallMs) {
-        const msg =
-          'Google Flow generation stalled — the session likely ended or the account hit its quota. Reconnect Google Flow; this run can still finish with real photos.'
-        const pending = q.pendingItems(live.jobId)
-        for (const it of pending) {
-          const t = S.tasks.get(it.task_id)
-          if (t && t.status !== 'done' && t.status !== 'error') {
-            t.status = 'error'
-            t.error = msg
-          }
-          q.itemError(it.task_id, msg)
+        abortAgentJobDead(live, live.jobId, `no touches for ${Math.round(stallMs / 1000)}s (engine silent)`)
+      } else {
+        // 1b) ZERO-IMAGE HARD RULE — PRODUCTIVITY, not liveness. The 30s
+        // keep-alive touches keep last_progress_at fresh even while NOTHING
+        // lands, masking rule 1 for a whole 10-minute batch budget (the
+        // owner-observed grind: 454-image job, 0 images, 14+ minutes). A
+        // job that has landed ZERO images this long after start is a dead
+        // session — fail it honestly regardless of how "alive" it looks.
+        const firstImageHardMs = Math.max(60_000, selNum('jobFirstImageHardMs', 300_000))
+        if (
+          q.doneCount(live.jobId) === 0 &&
+          Date.now() - Math.max(row.created_at ?? 0, live.startedAt) > firstImageHardMs
+        ) {
+          abortAgentJobDead(
+            live,
+            live.jobId,
+            `ZERO images landed in ${Math.round((Date.now() - Math.max(row.created_at ?? 0, live.startedAt)) / 1000)}s despite fresh progress touches`
+          )
         }
-        q.setJobPhase(live.jobId, 'stalled', msg)
-        live.stopped = true // the engine loop exits gracefully
-        S.lastError = msg
-        console.warn(
-          `[flow-bridge] WATCHDOG: job ${live.jobId.slice(0, 12)} stalled — ${pending.length} pending items failed honestly (app autoFallback takes over)`
-        )
       }
     }
   }
@@ -3550,15 +3628,19 @@ async function handleRequest(req: Request): Promise<Response> {
     return json({ ok: true, config: r.config })
   }
 
-  // GET /mock + /mock-list — the OFFLINE mock of the new Flow Agent UI. Same
-  // selectors the real page uses, so the whole agent engine can be E2E-tested
-  // without a logged-in Google session (engine regression tests).
-  if (req.method === 'GET' && (p === '/mock' || p === '/mock-list')) {
+  // GET /mock + /mock-list + /mock-dead — OFFLINE mocks of the new Flow Agent
+  // UI. Same selectors the real page uses, so the whole agent engine can be
+  // E2E-tested without a logged-in Google session (engine regression tests).
+  // /mock-dead is the DEAD-session fixture: the box exists, the paste
+  // "succeeds", but no tile EVER renders — the zero-productivity guard must
+  // fail such a job honestly instead of blind-waiting the batch budget.
+  if (req.method === 'GET' && (p === '/mock' || p === '/mock-list' || p === '/mock-dead')) {
     try {
-      const html = fs.readFileSync(path.join(ROOT, 'mock-flow.html'), 'utf-8')
+      const file = p === '/mock-dead' ? 'mock-dead.html' : 'mock-flow.html'
+      const html = fs.readFileSync(path.join(ROOT, file), 'utf-8')
       return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } })
     } catch {
-      return json({ error: 'mock-flow.html not found.' }, 404)
+      return json({ error: 'mock page not found.' }, 404)
     }
   }
 

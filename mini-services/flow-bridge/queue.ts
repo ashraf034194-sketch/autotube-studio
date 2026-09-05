@@ -206,6 +206,19 @@ export function itemCount(jobId: string): number {
   return (db.query<{ c: number }>('SELECT COUNT(*) AS c FROM items WHERE job_id = ?').get(jobId) ?? { c: 0 }).c
 }
 
+/** Landed-image count for a job — the watchdog's PRODUCTIVITY measure.
+ *  Immune to the keep-alive touches that keep last_progress_at fresh even
+ *  while NOTHING lands (the owner-observed dead-session grind: 454-image
+ *  job, 0 images, 14+ minutes of "progress"). */
+export function doneCount(jobId: string): number {
+  try {
+    const r = db.query<{ c: number }>("SELECT COUNT(*) AS c FROM items WHERE job_id = ? AND status = 'done'").get(jobId)
+    return r?.c ?? 0
+  } catch {
+    return 0
+  }
+}
+
 /** The job an executor currently runs for this user (null when idle). */
 export function executingJobFor(userId: string): QueueJobRow | null {
   return (

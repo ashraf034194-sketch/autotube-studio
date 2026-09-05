@@ -1,5 +1,5 @@
 {
-  "_comment": "Flow UI automation selectors. Google Flow (labs.google/fx/tools/flow) has NO public API and its DOM changes often — edit this file (no code changes needed) if the bridge stops finding the prompt box or submit button. Use the app's live view to inspect the current Flow page.",
+  "_comment": "Flow UI automation selectors. Google Flow (labs.google/fx/tools/flow) has NO public API and its DOM changes often \u2014 edit this file (no code changes needed) if the bridge stops finding the prompt box or submit button. Use the app's live view to inspect the current Flow page.",
   "flowLandingUrl": "https://labs.google/fx/tools/flow",
   "flowAppUrl": "https://flow.google.com/",
   "flowProjectUrl": "https://flow.google.com/project/ef576136-322b-4e5a-955b-1513555f672f",
@@ -18,23 +18,22 @@
   "ingredientToggleSelectors": [],
   "generateTimeoutMs": 150000,
   "settleMs": 900,
-
-  "_comment_batch": "Rapid-fire batch engine (Task 34) — mirrors the manual Flow-agent workflow: fire ALL prompts back-to-back, harvest images as they land.",
+  "_comment_batch": "Rapid-fire batch engine (Task 34) \u2014 mirrors the manual Flow-agent workflow: fire ALL prompts back-to-back, harvest images as they land.",
   "batchSettleMs": 350,
   "batchPollMs": 700,
   "batchItemCollectMs": 150000,
   "batchMaxMs": 900000,
   "batchSubmitRetries": 3,
   "batchGracePolls": 5,
-
-  "_comment_v2": "V2 scalable queue (Task 35) — persistent SQLite jobs, per-user fairness, stall watchdog, multi-account pool.",
+  "_comment_v2": "V2 scalable queue (Task 35) \u2014 persistent SQLite jobs, per-user fairness, stall watchdog, multi-account pool.",
   "_comment_v2_jobStallMs": "A live job with ZERO progress (no submissions, no images) for this long fails its pending items honestly -> the app's autoFallback finishes the video with real photos. Closes the 'bridge up but 0/22 for minutes' gap.",
   "jobStallMs": 150000,
+  "jobFirstImageHardMs": 300000,
+  "_comment_v2_jobFirstImageHardMs": "ZERO-IMAGE HARD RULE: a live job that has landed ZERO done items this long after start fails honestly as 'stalled', no matter how fresh its keep-alive touches are. The touches only prove the engine is ALIVE (scrolling, submitting); this rule measures PRODUCTIVITY (images actually landing) \u2014 it is the backstop that ends dead-session grinds even if the in-wait guard is bypassed (legacy rapid-fire engine, pool jobs).",
   "_comment_v2_pool": "maxPoolContexts = how many NON-default Google accounts run in parallel (each = its own Chromium, ~500MB RAM each). 0 disables the pool (default account only). Horizontal scale: raise with RAM. poolIdleCloseMs closes idle contexts.",
   "maxPoolContexts": 2,
   "poolIdleCloseMs": 600000,
-
-  "_comment_agent": "AGENT-BATCH ENGINE (Task 39) — the user's own manual workflow, automated: paste a WHOLE BLOCK of prompts (one per line) into the Flow Agent input, set the agent settings once (Confirm=Never, 16:9, Nano Banana 2 Lite), press the white Agent button ONCE, scroll-wait until every image renders, capture, press Back, next batch. All of these are DEFAULTS — the app's Settings card (POST /api/agent-config) persists user edits to agent-config.json which OVERRIDES these values. Serve the mock page at /mock for offline engine tests.",
+  "_comment_agent": "AGENT-BATCH ENGINE (Task 39) \u2014 the user's own manual workflow, automated: paste a WHOLE BLOCK of prompts (one per line) into the Flow Agent input, set the agent settings once (Confirm=Never, 16:9, Nano Banana 2 Lite), press the white Agent button ONCE, scroll-wait until every image renders, capture, press Back, next batch. All of these are DEFAULTS \u2014 the app's Settings card (POST /api/agent-config) persists user edits to agent-config.json which OVERRIDES these values. Serve the mock page at /mock for offline engine tests.",
   "agentEnabled": true,
   "agentBatchSize": 20,
   "agentModel": "Nano Banana 2 Lite",
@@ -42,11 +41,12 @@
   "agentConfirmMode": "Never",
   "agentDownloadRoot": "downloads",
   "agentMaxWaitPerBatchMs": 600000,
+  "agentFirstImageMs": 150000,
   "agentRetryBroken": true,
   "agentRetryMax": 2,
   "agentSettingsOncePerSession": true,
-
-  "_comment_agent_selectors": "New-Flow Agent UI selectors — edit HERE (no code change) when Google renames things. The engine ALSO falls back to text matching, so usually nothing needs editing.",
+  "_comment_agentFirstImageMs": "ZERO-PRODUCTIVITY GUARD: a healthy Flow session lands the FIRST image tile in well under a minute. Not a single fresh tile for this long = the dead-session/quota signature \u2014 the engine fails the whole JOB honestly ('stalled') so the app's real-photo fallback takes over in minutes instead of grinding a 10-minute batch budget per batch (owner-observed: 454-image job, 0 images, 14+ minutes).",
+  "_comment_agent_selectors": "New-Flow Agent UI selectors \u2014 edit HERE (no code change) when Google renames things. The engine ALSO falls back to text matching, so usually nothing needs editing.",
   "agentBoxSelectors": [
     "textarea[placeholder*='What do you want to create' i]",
     "textarea[placeholder*='create' i]",
@@ -60,14 +60,23 @@
     "button[aria-label*='Generate' i]",
     "button[aria-label*='Create' i]"
   ],
-  "agentSubmitTexts": ["agent", "generate", "create", "submit"],
+  "agentSubmitTexts": [
+    "agent",
+    "generate",
+    "create",
+    "submit"
+  ],
   "agentGearSelectors": [
     "button[aria-label*='settings' i]",
     "button[aria-label*='Settings' i]",
     "button[title*='settings' i]",
     "button[data-testid*='settings' i]"
   ],
-  "agentGearTexts": ["settings", "agent settings", "gear"],
+  "agentGearTexts": [
+    "settings",
+    "agent settings",
+    "gear"
+  ],
   "agentSettingsDialogSelectors": [
     "[role='dialog']",
     "[data-testid*='settings' i]",
@@ -77,15 +86,26 @@
     "button[aria-label*='Save' i]",
     "button[type='submit']"
   ],
-  "agentSaveTexts": ["save", "done", "apply"],
+  "agentSaveTexts": [
+    "save",
+    "done",
+    "apply"
+  ],
   "backButtonSelectors": [
     "button[aria-label*='Back' i]",
     "a[aria-label*='Back' i]",
     "button[aria-label*='Go back' i]"
   ],
-  "backButtonTexts": ["back"],
-  "agentTileSelectors": ["[data-tile-id]"],
-  "agentTileImageSelectors": ["img[alt='Generated image']", "img"],
+  "backButtonTexts": [
+    "back"
+  ],
+  "agentTileSelectors": [
+    "[data-tile-id]"
+  ],
+  "agentTileImageSelectors": [
+    "img[alt='Generated image']",
+    "img"
+  ],
   "agentScrollStepPx": 600,
   "agentScrollSettleMs": 350
 }

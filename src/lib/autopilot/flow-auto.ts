@@ -30,6 +30,7 @@ import {
   getAutopilotJob,
   INTERNAL_BASE,
   jsonPOST,
+  logOfficeEvent,
   type AutopilotJobInternal
 } from '@/lib/autopilot/store'
 import {
@@ -362,6 +363,16 @@ async function startBatchEngine(
       ? Math.max(5 * 60_000, 10_000 * items.length)
       : Math.max(25 * 60_000, 25_000 * items.length + 5 * 60_000))
   let pollFails = 0
+  // ZERO-PRODUCTIVITY BACKSTOP (owner-observed: a dead Flow session ground a
+  // 454-image run for 14+ minutes with zero images made or downloaded). The
+  // bridge now fails such jobs in ~2.5-5 min (agentFirstImageMs +
+  // jobFirstImageHardMs); this app-side guard is the defense-in-depth for
+  // OLDER bridges and the legacy in-memory batch path, whose keep-alive
+  // touches can otherwise mask the stall for the whole watcher budget.
+  // The clock only runs while THIS job is actively executing (a QUEUED job
+  // legitimately waits behind another run's job under per-user fairness).
+  const ZERO_PRODUCT_MS = 7 * 60_000
+  let activeSince: number | null = null
 
   for (;;) {
     if (run.stopRequested) break
@@ -409,6 +420,33 @@ async function startBatchEngine(
       }
     } else {
       pollFails = 0
+      // ZERO-PRODUCTIVITY BACKSTOP: the bridge reports the batch executing
+      // but ZERO images have landed since execution started. Older bridges
+      // keep touching progress while scrolling forever; without this guard
+      // the watcher sits through its whole (hours-long, scaled) budget for
+      // a dead session. Cut it short → the session-ended error → the
+      // hands-off photo fallback finishes the video.
+      const phase = bst.phase ?? ''
+      if (phase === 'starting' || phase === 'submitting' || phase === 'collecting') {
+        if (activeSince === null) activeSince = Date.now()
+      } else {
+        activeSince = null // queued/idle — not executing this job yet
+      }
+      if (
+        activeSince !== null &&
+        (bst.done ?? 0) === 0 &&
+        run.doneCount === 0 &&
+        Date.now() - activeSince > ZERO_PRODUCT_MS
+      ) {
+        run.status = 'error'
+        run.lastError =
+          'The Flow session ended or generation stalled — reconnect Google Flow (this run can finish with real photos).'
+        log(
+          run,
+          `ZERO images after ${Math.round(ZERO_PRODUCT_MS / 60_000)} minutes of execution — the Flow session is dead; the photo engine will finish this run.`
+        )
+        break
+      }
       const statusMap = new Map((bst.items ?? []).map((i) => [i.id, i]))
       for (const it of items) {
         if (resolved.has(it.id)) continue
@@ -693,6 +731,20 @@ async function worker(run: FlowAutoRun): Promise<void> {
         run,
         'AI studio could not finish every image — completing the rest with real photos so the video still uploads on time.'
       )
+      // Rex narrates the switch on the office floor (the owner watched a
+      // dead Flow session grind silently for 10+ minutes with zero
+      // feedback — the office feed must tell this story honestly).
+      const jobForOffice = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+      if (jobForOffice) {
+        logOfficeEvent(
+          jobForOffice,
+          'images',
+          'info',
+          run.doneCount > 0
+            ? `AI studio stopped making progress after ${run.doneCount} image(s) — switching the remaining slots to real Google photos so the video still finishes.`
+            : 'AI studio made no progress (the Flow session ended or hit its quota) — switching to real Google photos so the video still finishes.'
+        )
+      }
       try {
         const imageJob2 = getFlowImageJob(run.imageJobId)
         if (imageJob2) {
@@ -712,6 +764,15 @@ async function worker(run: FlowAutoRun): Promise<void> {
           run.status = 'stopped'
           run.lastError = null
           log(run, 'Photo engine took over — the remaining slots are being filled with real photos.')
+          const jobForOffice2 = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+          if (jobForOffice2) {
+            logOfficeEvent(
+              jobForOffice2,
+              'images',
+              'info',
+              'Photo engine took over — real Google photos are downloading for the remaining slots.'
+            )
+          }
           // The SEARCH run is now the live engine — drop this flow-run shell
           // from the registry so GET /api/flow-bridge/auto reports the search
           // run (with the honest "finishing with real photos" badge) instead.

@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mock Flow Project — DEAD session (no tiles ever)</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #111827; color: #f3f4f6; display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #1e293b; border-bottom: 1px solid #334155; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .btn { background: #334155; color: #f8fafc; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; font: inherit; font-weight: 600; }
+  .agent-btn { background: #ffffff; color: #111827; }
+  #status { margin-left: auto; font-size: 11px; color: #94a3b8; }
+  main { flex: 1; overflow-y: auto; padding: 16px; }
+  .empty { max-width: 720px; margin: 60px auto; text-align: center; color: #64748b; }
+  .empty .dot { width: 26px; height: 26px; border: 3px solid #334155; border-top-color: #38bdf8; border-radius: 50%; animation: spin 0.8s linear infinite; margin: 0 auto 14px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  footer { background: #1e293b; border-top: 1px solid #334155; padding: 10px 16px 14px; }
+  .composer { max-width: 720px; margin: 0 auto; display: flex; gap: 10px; align-items: flex-end; }
+  #agentBox { flex: 1; min-height: 64px; max-height: 200px; resize: vertical; background: #0b1220; color: #f8fafc; border: 1px solid #334155; border-radius: 10px; padding: 10px; font: inherit; }
+  .hint { max-width: 720px; margin: 6px auto 0; font-size: 11px; color: #64748b; }
+</style>
+</head>
+<body>
+<header>
+  <button id="backBtn" class="btn" aria-label="Back">← Back</button>
+  <h1 id="title">Mock Flow Project (dead session)</h1>
+  <span id="status">submitted: 0</span>
+</header>
+<main id="main">
+  <div class="empty">
+    <div class="dot"></div>
+    <p>This mock simulates a DEAD Flow session: the agent box exists and the
+    button accepts the paste, but NO image tile ever renders. The engine's
+    zero-productivity guard must fail the job honestly ('stalled') instead
+    of blind-waiting the batch budget.</p>
+  </div>
+</main>
+<footer>
+  <div class="composer">
+    <textarea id="agentBox" placeholder="What do you want to create?" aria-label="Agent input"></textarea>
+    <button id="gearBtn" class="btn" aria-label="Agent settings" title="Agent settings">⚙</button>
+    <button id="agentBtn" class="btn agent-btn" aria-label="Agent" type="submit">Agent</button>
+  </div>
+  <div class="hint">Offline engine-fixture — mirrors a signed-out/quota-blocked session.</div>
+</footer>
+<script>
+  // Accept every submission (the paste "succeeds") — but never render a
+  // single [data-tile-id] node. This is the exact owner-observed signature.
+  let count = 0
+  document.getElementById('agentBtn').addEventListener('click', () => {
+    count++
+    document.getElementById('status').textContent = 'submitted: ' + count
+  })
+  document.getElementById('agentBox').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      count++
+      document.getElementById('status').textContent = 'submitted: ' + count
+    }
+  })
+  // Settings gear opens nothing (mirrors "settings dialog did not open").
+</script>
+</body>
+</html>
