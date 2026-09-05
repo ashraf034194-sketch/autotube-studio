@@ -746,9 +746,14 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   // Self-heal legacy keywords: any that came from the old LLM writer (or the
   // fallback) are still fine to search with — but if a keyword is empty-ish,
   // rebuild it locally from the chunk text (character-aware when the job
-  // detected script characters).
+  // detected script characters; chunks naming no character carry the
+  // script's MAIN character — owner rule "just onhi ki images").
   if (primary.trim().length < 3) {
-    const rebuilt = extractKeywordPair(slot.chunkText ?? '', imageJob.characters)
+    const rebuilt = extractKeywordPair(
+      slot.chunkText ?? '',
+      imageJob.characters,
+      imageJob.characters?.[0]
+    )
     primary = rebuilt.primary
   }
   const alternate = imageJob.altPrompts?.[slotIndex] || `${primary.slice(0, 80)} wide shot`
@@ -769,18 +774,32 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
     log: (m: string) => log(run, m)
   }
 
-  // CHARACTER-FIRST LADDER (owner request — "hur hall ma"): when the script's
-  // detected characters include one mentioned in THIS chunk, its query is
-  // tried BEFORE the keyword ladder. The keyword writer already prefers
-  // character queries for those chunks — this guarantees the behavior even
-  // for legacy/self-healed prompts.
+  // CHARACTER-FIRST LADDER (owner request — "hur hall ma" + "just onhi ki
+  // images"): when the script's detected characters include one mentioned in
+  // THIS chunk, its query is tried BEFORE the keyword ladder. The keyword
+  // writer already prefers character queries for those chunks — this
+  // guarantees the behavior even for legacy/self-healed prompts. And when the
+  // script HAS characters but this chunk names none, the script's MAIN
+  // character is still tried before the generic broadened query — the image
+  // should show a script character, not a random stock photo.
   const charQueries: string[] = []
   for (const name of charactersInChunk(chunkText, imageJob.characters ?? [])) {
     const q = name.trim()
     if (q.length >= 3 && !charQueries.includes(q)) charQueries.push(q)
   }
+  const mainCharacter = (imageJob.characters ?? [])[0]?.trim() ?? ''
+  const mainCharacterFallback: string[] =
+    charQueries.length === 0 && mainCharacter.length >= 3 && imageJob.characters?.length
+      ? [mainCharacter]
+      : []
 
-  const queries = [...charQueries, primary, alternate, broadenQuery(primary, chunkText)]
+  const queries = [
+    ...charQueries,
+    primary,
+    alternate,
+    ...mainCharacterFallback,
+    broadenQuery(primary, chunkText)
+  ]
   let lastReject: string | null = null
   const slotStart = Date.now()
   // URLs this slot already tried and lost (download/QA/duplicate/save) —

@@ -4,7 +4,7 @@ import path from 'path'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { callLLM as callLLMWrapper } from '@/lib/llm-wrapper'
-import { extractKeywordPairs } from '@/lib/keywords-local'
+import { extractKeywordPairs, extractCharacterNames } from '@/lib/keywords-local'
 import { resolveCallerUserId } from '@/lib/autopilot/internal'
 import { UNAUTHORIZED_JSON } from '@/lib/auth'
 
@@ -217,7 +217,8 @@ async function generateStyleDna(
 
 const BATCH_PROMPT_SYSTEM = `You are a cinematic storyboard artist. I will give you a Style DNA preamble and N sequential script chunks. For EACH chunk, write ONE image-generation prompt that DIRECTLY visualizes the LITERAL content of that specific chunk.
 
-CRITICAL RULES (in priority order — rule #1 overrides all others):
+CRITICAL RULES (in priority order — rule #0 overrides all others):
+0. CHARACTERS RULE (owner requirement): when a CHARACTERS list is provided, these are the people/figures the script is about. EVERY prompt must feature one of those characters as its subject. If the chunk names a character, that character leads the prompt (e.g. "Albert Einstein writing on a chalkboard..."). If the chunk names none, use the character the narration is currently about (the nearest named character before it) — still showing a character, never a generic empty scene or object.
 1. LITERAL ANCHORING IS #1 — Each prompt MUST START with the SPECIFIC, CONCRETE subject of the chunk. If the chunk says "do five pushups", the prompt MUST contain "a person doing pushups on the floor". If the chunk says "she opened the door", the prompt MUST contain "a woman opening a door". Do NOT paraphrase, abstract, or replace the literal subject with a metaphor.
 2. SUBJECT FIRST, STYLE SECOND — The concrete subject of the chunk MUST appear at the START of the prompt (within the first 40 chars). Style DNA wrapping (palette, lighting, camera) comes AFTER. This prevents the Style DNA from diluting the actual subject when sent to the image model.
 3. STYLE CONSISTENCY — The Style DNA I provide is the visual bible. Wrap your literal subject with the Style DNA's palette, lighting, camera style — do NOT contradict it. But the Style DNA should NOT replace or overshadow the literal subject.
@@ -231,19 +232,24 @@ OUTPUT FORMAT:
 - NO numbering, NO preamble, NO markdown, NO "Here are the prompts:".
 - Output EXACTLY N lines (one per chunk, in input order).
 
-EXAMPLE (Style DNA: "cinematic photorealistic 16:9, warm golden-hour palette, soft directional lighting, eye-level medium shots"):
-a person waking up in bed at dawn with sunlight streaming through a window, cinematic photorealistic 16:9, warm golden-hour palette, soft directional lighting, eye-level medium shots, no text overlay, no watermark
-a hand pouring water into a clear glass on a wooden nightstand, cinematic photorealistic 16:9, warm golden-hour palette, soft directional lighting, eye-level medium shots, no text overlay, no watermark`
+EXAMPLE (Style DNA: "cinematic photorealistic 16:9, warm golden-hour palette, soft directional lighting, eye-level medium shots"; CHARACTERS: Albert Einstein):
+Albert Einstein writing equations on a chalkboard in a lecture hall, cinematic photorealistic 16:9, warm golden-hour palette, soft directional lighting, eye-level medium shots, no text overlay, no watermark
+Albert Einstein riding a bicycle on a tree-lined street, cinematic photorealistic 16:9, warm golden-hour palette, soft directional lighting, eye-level medium shots, no text overlay, no watermark`
 
 async function generateOneBatch(
   batchChunks: ImageChunk[],
   styleDna: string,
-  ownerUserId?: string
+  ownerUserId?: string,
+  characters?: string[]
 ): Promise<string[]> {
   const chunkList = batchChunks
     .map((c, i) => `[Chunk ${i + 1}] ${c.text}`)
     .join('\n')
-  const userContent = `STYLE DNA:\n${styleDna}\n\nCHUNKS (write ONE prompt per chunk, EXACTLY ${batchChunks.length} prompts):\n${chunkList}\n\nOutput ${batchChunks.length} prompts, one per line, in input order:`
+  const charBlock =
+    characters && characters.length > 0
+      ? `\n\nCHARACTERS (the people this script is about — every prompt features one of them, owner rule): ${characters.join(', ')}\nIf a chunk names none, use the character the narration is currently about. `
+      : ''
+  const userContent = `STYLE DNA:\n${styleDna}${charBlock}\n\nCHUNKS (write ONE prompt per chunk, EXACTLY ${batchChunks.length} prompts):\n${chunkList}\n\nOutput ${batchChunks.length} prompts, one per line, in input order:`
 
   // 20 chunks × ~80 chars/prompt ≈ 1600 chars output. Cap at 2500 tokens to
   // be safe (Llama 3.3 70B has 24k context, so we have plenty of headroom).
@@ -300,7 +306,8 @@ async function generatePromptBatches(
   chunks: ImageChunk[],
   styleDna: string,
   ownerUserId?: string,
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void,
+  characters?: string[]
 ): Promise<string[]> {
   const batches: ImageChunk[][] = []
   for (let i = 0; i < chunks.length; i += PROMPT_BATCH_SIZE) {
@@ -315,7 +322,7 @@ async function generatePromptBatches(
     while (nextBatch < batches.length) {
       const b = nextBatch++
       try {
-        results[b] = await generateOneBatch(batches[b], styleDna, ownerUserId)
+        results[b] = await generateOneBatch(batches[b], styleDna, ownerUserId, characters)
       } catch (err) {
         // Fall back to chunk-text-anchored generic prompts (subject FIRST,
         // then style DNA wrapping) so the batch can still proceed with
@@ -658,6 +665,17 @@ async function processJob(
     try {
       job.currentLabel = 'Designing visual style for the video'
       const scriptForStyle = promptRequest.chunks.map((c) => c.text).join(' ')
+      // OWNER RULE ("just onhi ki images"): detect the script's characters
+      // ONCE up front — every flow-mode prompt below features one of them
+      // (chunk-mentioned, else the narration's current character).
+      job.characters = extractCharacterNames(scriptForStyle)
+      if (job.characters.length > 0) {
+        console.log(
+          `[images] Job ${job.id} CHARACTERS detected (${job.characters.length}): ${job.characters
+            .slice(0, 5)
+            .join(' | ')} — every image prompt will feature them`
+        )
+      }
       job.styleDna = await generateStyleDna(scriptForStyle, promptRequest.visualDirection, job.ownerUserId)
       const totalBatches = Math.ceil(promptRequest.chunks.length / PROMPT_BATCH_SIZE)
       job.promptBatchesTotal = totalBatches
@@ -678,6 +696,12 @@ async function processJob(
       job.styleDna = promptRequest.visualDirection?.trim()
         ? `${DEFAULT_STYLE_DNA}, ${promptRequest.visualDirection.trim()}`
         : DEFAULT_STYLE_DNA
+      // Character detection must survive the Style-DNA fail-soft path too.
+      if (!job.characters || job.characters.length === 0) {
+        job.characters = extractCharacterNames(
+          promptRequest.chunks.map((c) => c.text).join(' ')
+        )
+      }
       const totalBatches = Math.ceil(promptRequest.chunks.length / PROMPT_BATCH_SIZE)
       job.promptBatchesTotal = totalBatches
       job.promptBatchesDone = 0
@@ -697,7 +721,8 @@ async function processJob(
           job.promptBatchesDone = done
           job.promptBatchesTotal = total
           job.currentLabel = `Writing image prompts (batch ${done}/${total})`
-        }
+        },
+        job.characters
       )
       job.prompts = prompts
       job.total = prompts.length
@@ -707,7 +732,13 @@ async function processJob(
         chunkText: promptRequest.chunks[i]?.text ?? ''
       }))
       job.status = 'awaiting'
-      job.currentLabel = `${prompts.length} image prompts ready — the AI studio fills them automatically when connected; real photos finish the rest if not`
+      job.currentLabel =
+        (job.characters && job.characters.length > 0
+          ? `${job.characters.length} characters drive every image (${job.characters
+              .slice(0, 3)
+              .join(', ')}) — `
+          : '') +
+        `${prompts.length} image prompts ready — the AI studio fills them automatically when connected; real photos finish the rest if not`
       console.log(
         `[images] Job ${job.id} prompts ready: ${prompts.length} prompts — FLOW HANDOFF (no automatic generation; Pexels/Unsplash/Z.ai removed)`
       )

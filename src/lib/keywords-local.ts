@@ -209,29 +209,41 @@ export function extractCharacterNames(script: string): string[] {
 }
 
 /** Which of the detected characters are mentioned in this chunk? (All tokens
- *  of the name must appear — order-insensitive, case-insensitive.) */
+ *  of the name — order-insensitive, case-insensitive. A SURNAME-only mention
+ *  ("Einstein") also matches its full name ("Albert Einstein") — ranked after
+ *  full mentions so the specific form wins when both appear.) */
 export function charactersInChunk(chunkText: string, characters: string[]): string[] {
   const lower = ` ${chunkText
     .toLowerCase()
     .replace(/['’]s\b/g, ' ')
     .replace(/[^a-z0-9'\s]/g, ' ')
     .replace(/\s+/g, ' ')} `
-  const hits: string[] = []
+  const full: string[] = []
+  const bySurname: string[] = []
   for (const name of characters) {
     const toks = name.toLowerCase().split(/\s+/).filter((t) => t.length > 1)
     if (toks.length === 0) continue
-    if (toks.every((t) => lower.includes(` ${t} `))) hits.push(name)
+    if (toks.every((t) => lower.includes(` ${t} `))) {
+      full.push(name)
+    } else if (toks.length > 1 && lower.includes(` ${toks[toks.length - 1]} `)) {
+      bySurname.push(name)
+    }
   }
-  return hits
+  return [...full, ...bySurname]
 }
 
 /** Extract one (primary, alternate) query pair from a narration chunk.
  *  When `characters` are known and one is mentioned in this chunk, the
  *  CHARACTER query becomes the primary — in EVERY scenario (owner request:
- *  images follow character names, always). */
+ *  images follow character names, always). OWNER RULE "just onhi ki images":
+ *  when the script has characters but THIS chunk names none, the query still
+ *  follows a character — `fallbackCharacter` (the nearest mentioned character
+ *  in the narration, else the script's main character) — so EVERY image in
+ *  the video is of the script's characters, never generic stock photos. */
 export function extractKeywordPair(
   chunkText: string,
-  characters: string[] = []
+  characters: string[] = [],
+  fallbackCharacter?: string
 ): LocalKeywordPair {
   const raw = chunkText.replace(/\s+/g, ' ').trim()
   const words = raw
@@ -265,26 +277,59 @@ export function extractKeywordPair(
 
   // ── 0. CHARACTER-NAME PRIORITY (owner request — "hur hall ma") ──────────
   // If a detected character is mentioned in this chunk, its query leads.
+  // A chunk that names NO character still follows one — the carry character
+  // (nearest mention in the narration, else the script's main) — per the
+  // owner rule that only the script's characters' images are used.
   const charsHere = charactersInChunk(raw, characters)
-  const nameTokens = new Set(charsHere.flatMap((n) => n.toLowerCase().split(/\s+/)))
+  // Person-first ranking: multi-token names (people — "Albert Einstein")
+  // beat single-token places ("Bern") for the lead query.
+  const rankedHere = [...charsHere].sort(
+    (a, b) => b.split(/\s+/).length - a.split(/\s+/).length
+  )
+  const fallbackName = fallbackCharacter?.trim() ?? ''
+  // A lone place name loses to the narration's current PERSON (carry) — the
+  // owner's rule is about the script's characters, and people carry the story.
+  const placeOnly = rankedHere.length === 1 && !rankedHere[0].includes(' ')
+  let leadChars: string[]
+  if (rankedHere.length === 0) {
+    leadChars = fallbackName.length >= 3 ? [fallbackName] : []
+  } else if (placeOnly && fallbackName.includes(' ')) {
+    leadChars = [fallbackName]
+  } else {
+    leadChars = rankedHere
+  }
+  const nameTokens = new Set(leadChars.flatMap((n) => n.toLowerCase().split(/\s+/)))
   // Context words: the chunk's own salient content that is NOT part of the
   // name — grounds the photo in the scene ("albert einstein lecture hall").
   const ctxWords = literal.filter((w) => !nameTokens.has(w)).slice(0, 4)
-  if (charsHere.length > 0) {
-    const main = charsHere[0]
+  if (leadChars.length > 0) {
+    const main = leadChars[0]
     const mainTokens = main.toLowerCase().split(/\s+/).length
     const ctxBudget = mainTokens >= 2 ? 1 : 2
-    const primary = clipWords(`${main} ${ctxWords.slice(0, ctxBudget).join(' ')}`.trim(), 5)
+    // STRONG context only: imagery nouns or long meaningful words. Weak
+    // glue verbs ("worked", "spent", "later") drag in scene/object photos —
+    // a name-only query gets "portrait" appended instead so the engine ranks
+    // FACE photos of the character (owner rule: the image shows the person).
+    const strongCtx = ctxWords.filter((w) => IMAGERY_WORDS.has(w) || w.length >= 7)
+    const ctxPick = (from: number, to: number): string =>
+      strongCtx.slice(from, to).join(' ').trim()
+    const primaryCtx = ctxPick(0, ctxBudget)
+    const primary = primaryCtx
+      ? clipWords(`${main} ${primaryCtx}`, 5)
+      : `${clipWords(main, 4)} portrait`
     let alternate: string
-    if (charsHere.length > 1) {
-      const second = charsHere[1]
+    if (leadChars.length > 1) {
+      const second = leadChars[1]
       const secondTokens = second.toLowerCase().split(/\s+/).length
-      alternate = clipWords(
-        `${second} ${ctxWords.slice(secondTokens >= 2 ? 0 : 1, secondTokens >= 2 ? 1 : 3).join(' ')}`.trim(),
-        5
-      )
+      const altCtx = ctxPick(secondTokens >= 2 ? 0 : 1, secondTokens >= 2 ? 1 : 3)
+      alternate = altCtx
+        ? clipWords(`${second} ${altCtx}`, 5)
+        : `${clipWords(second, 4)} portrait`
     } else {
-      alternate = clipWords(`${main} ${ctxWords.slice(1, 3).join(' ')}`.trim(), 5)
+      const altCtx = ctxPick(1, 3)
+      alternate = altCtx
+        ? clipWords(`${main} ${altCtx}`, 5)
+        : `${clipWords(main, 3)} portrait`
     }
     if (normalizeQuery(alternate) === normalizeQuery(primary)) {
       alternate = `${clipWords(main, 3)} portrait`
@@ -350,14 +395,37 @@ export function extractKeywordPair(
 
 /** Keyword pairs for every chunk — instant, no AI calls.
  *  `script` (optional, defaults to the joined chunks) drives character-name
- *  detection so queries follow the script's characters. */
+ *  detection so queries follow the script's characters. Chunks that name no
+ *  character CARRY the nearest mentioned one (backward, then forward; else
+ *  the script's main character) — the owner rule "just onhi ki images use hon
+ *  gy": when the script has characters, every image is of those characters. */
 export function extractKeywordPairs(
   chunks: { text: string }[],
   script?: string
 ): { primaries: string[]; alternates: string[]; characters: string[] } {
   const source = script && script.trim().length >= 40 ? script : chunks.map((c) => c.text ?? '').join(' ')
   const characters = extractCharacterNames(source)
-  const pairs = chunks.map((c) => extractKeywordPair(c.text ?? '', characters))
+  const mentions = chunks.map((c) => charactersInChunk(c.text ?? '', characters))
+  const mainCharacter = characters[0]
+  /** The character this chunk's image should show when the chunk names no
+   *  PERSON: the nearest PREVIOUS person mention (the narration's current
+   *  subject), then the nearest FORWARD one, else the script's main
+   *  character. Chunks naming a person (full or by surname) need no carry;
+   *  chunks naming only a PLACE still get the person carry (person-first
+   *  rule — the owner's characters carry the story, places are settings). */
+  const personAt = (j: number): string | undefined =>
+    mentions[j].find((m) => m.includes(' '))
+  const carryFor = (i: number): string | undefined => {
+    if (characters.length === 0) return undefined
+    if (personAt(i)) return undefined
+    for (let j = i - 1; j >= 0; j--) if (personAt(j)) return personAt(j)
+    for (let j = i + 1; j < chunks.length; j++) if (personAt(j)) return personAt(j)
+    if (mentions[i].length === 0) return mainCharacter
+    return undefined // place-only script chunk — keep its own place mention
+  }
+  const pairs = chunks.map((c, i) =>
+    extractKeywordPair(c.text ?? '', characters, carryFor(i))
+  )
   return {
     primaries: pairs.map((p) => p.primary),
     alternates: pairs.map((p) => p.alternate),
