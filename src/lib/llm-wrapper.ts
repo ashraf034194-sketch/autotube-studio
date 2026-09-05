@@ -141,6 +141,12 @@ export function isCloudflareConfigured(): boolean {
 // Error taxonomy:
 //   401 invalid key    → terminal ('auth')    → skip tier, fall to Z.ai
 //   403 suspended org / model access → terminal ('auth') — same handling
+//   403 BARE {"error":{"message":"Forbidden"}} → terminal ('edge-blocked'):
+//                        Groq's Cloudflare edge refused THIS SERVER's network
+//                        (IP/region) BEFORE the key was even checked — a
+//                        brand-new key gets the same 403. NOT a key problem;
+//                        the key is still accepted/saved and springs back to
+//                        tier-1 whenever the studio runs from a served network.
 //   429 rate-limited   → transient (limits are per-minute/day on the USER'S
 //                        own account — the retry-queue + Z.ai fallback absorb)
 //   5xx / network      → transient
@@ -171,7 +177,7 @@ export interface GroqResolvedConfig {
 }
 
 export interface GroqTerminalState {
-  code: 'auth'
+  code: 'auth' | 'edge-blocked'
   message: string
   at: number
 }
@@ -302,7 +308,11 @@ export function getGroqTerminal(userId?: string): GroqTerminalState | null {
   return t
 }
 
-function setGroqTerminal(code: 'auth', message: string, userId?: string): void {
+export function setGroqTerminal(
+  code: 'auth' | 'edge-blocked',
+  message: string,
+  userId?: string
+): void {
   const verdict: GroqTerminalState = { code, message, at: Date.now() }
   if (userId) groqTerminalByUser.set(userId, verdict)
   else gGroq.__groqTerminal = verdict
@@ -895,7 +905,41 @@ interface GroqFailure {
   status: number
   error: string
   transient: boolean
-  terminalCode?: 'auth'
+  terminalCode?: 'auth' | 'edge-blocked'
+}
+
+// ─── Groq edge-block detection ───────────────────────────────────────────────
+//
+// Groq sits behind Cloudflare. When the studio server's OWN network (IP /
+// region) is refused at the edge, Groq answers HTTP 403 with a BARE
+// Cloudflare-style {"error":{"message":"Forbidden"}} — BEFORE the API key
+// is ever checked. Proven from blocked networks: even a deliberately fake
+// key gets this same 403. Signature: a JSON body whose error has NO Groq API
+// shape (no "type"/"code" fields) and whose message is exactly "Forbidden".
+//
+// This is NOT a key problem — the user's key is typically fine (verifiable
+// in the Groq playground from their own browser). Tier-1 simply cannot run
+// from THIS network; the verdict is terminal ('edge-blocked') so the tier is
+// skipped and Z.ai stays primary. A saved key springs back to tier-1 the
+// moment the studio runs from a network Groq serves.
+export const GROQ_EDGE_BLOCK_MSG =
+  "Groq's firewall (Cloudflare) refuses every request from this studio server's network region — the refusal happens before the key is even checked (a brand-new key gets the same 403 \"Forbidden\"). This is a server-network block, not a key problem; the bundled provider stays the primary engine here."
+
+function isGroqEdgeBlock(status: number, bodyText: string): boolean {
+  if (status !== 403) return false
+  const t = (bodyText ?? '').trim()
+  if (!t) return false
+  try {
+    const j = JSON.parse(t) as { error?: { message?: string; type?: string; code?: string } }
+    return (
+      !!j?.error &&
+      !j.error.type &&
+      !j.error.code &&
+      /^forbidden$/i.test((j.error.message ?? '').trim())
+    )
+  } catch {
+    return t.length <= 40 && /^forbidden\.?$/i.test(t)
+  }
 }
 interface GroqSuccess {
   ok: true
@@ -964,12 +1008,15 @@ async function callGroqDirect(
     if (!res.ok) {
       const bodyText = await res.text().catch(() => '')
       if (res.status === 401 || res.status === 403) {
+        const edgeBlocked = isGroqEdgeBlock(res.status, bodyText)
         return {
           ok: false,
           status: res.status,
-          error: `Groq rejected the API key (HTTP ${res.status}): ${bodyText.slice(0, 160)}`,
+          error: edgeBlocked
+            ? GROQ_EDGE_BLOCK_MSG
+            : `Groq rejected the API key (HTTP ${res.status}): ${bodyText.slice(0, 160)}`,
           transient: false,
-          terminalCode: 'auth'
+          terminalCode: edgeBlocked ? 'edge-blocked' : 'auth'
         }
       }
       const transient =
@@ -1022,13 +1069,18 @@ async function callGroqDirect(
  * handful of tokens, effectively free.
  *
  *   200 → key OK.  401 → key rejected.  403 → suspended org / model access
- *   (rejected with the reason).  429 → rate-limited (asked to retry).
+ *   (rejected with the reason) — OR a bare edge firewall refusal
+ *   ({"error":{"message":"Forbidden"}}), which is a block on THIS server's
+ *   network, not the key: returned as edgeBlocked so the caller can still
+ *   save the (unverifiable from here) key with an honest warning.
+ *   429 → rate-limited (asked to retry).
  */
 export async function pingGroq(apiKey: string, model?: string): Promise<{
   ok: boolean
   status: number
   error?: string
   warning?: string
+  edgeBlocked?: boolean
 }> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 30_000)
@@ -1058,6 +1110,19 @@ export async function pingGroq(apiKey: string, model?: string): Promise<{
       }
     }
     if (res.status === 403) {
+      if (isGroqEdgeBlock(res.status, bodyText)) {
+        // Network-level refusal — NOT a key problem. The caller saves the key
+        // anyway (format-valid, owned by the user, works from served
+        // networks) and surfaces this warning.
+        return {
+          ok: false,
+          status: 403,
+          edgeBlocked: true,
+          error: GROQ_EDGE_BLOCK_MSG,
+          warning:
+            'Key saved — but Groq\u2019s firewall (Cloudflare) is currently refusing every request from this studio server\u2019s network region, so the key could not be verified from here. That is a server-network block, not a key problem — even brand-new keys get the same 403 \"Forbidden\" from this network. Your key is very likely fine (you can confirm it in the Groq playground at console.groq.com from your own browser). On this server Groq stays parked and the bundled provider remains the primary engine; your saved key automatically becomes tier-1 whenever the studio runs from a network Groq serves.'
+        }
+      }
       return {
         ok: false,
         status: 403,

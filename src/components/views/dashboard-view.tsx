@@ -52,16 +52,18 @@ interface YtStatus {
   avatar?: string
 }
 
-/** /api/llm/groq GET payload — the AI engine (Groq) status. */
+/** /api/llm/groq GET payload — the AI engine (Groq) status. (The POST
+ *  response also merges a transient `warning` field into this shape.) */
 interface EngineStatus {
   configured: boolean
-  source: 'runtime' | 'env' | 'file' | null
+  source: 'runtime' | 'user' | 'env' | 'file' | null
   model: string
   keyHint: string | null
   live: boolean
   reason: string | null
-  terminal: { code: 'auth'; message: string } | null
+  terminal: { code: 'auth' | 'edge-blocked'; message: string } | null
   zaiQuota: { exhaustedAt: number; resetAt: number | null } | null
+  warning?: string | null
 }
 
 async function fetchEngineStatus(): Promise<EngineStatus | null> {
@@ -130,8 +132,8 @@ function AiEngineCard({
         onStatus(data.data)
         setApiKey('')
         setFeedback(
-          data.warning
-            ? { kind: 'warn', text: data.warning }
+          data.data.warning
+            ? { kind: 'warn', text: data.data.warning }
             : {
                 kind: 'ok',
                 text: 'Groq connected — it is now the primary engine. Overnight runs no longer depend on the bundled 300/day quota.'
@@ -167,7 +169,10 @@ function AiEngineCard({
   }
 
   const connected = !!status?.configured
-  const keyProblem = status?.terminal?.code === 'auth'
+  const keyRejected = status?.terminal?.code === 'auth'
+  // Groq's edge firewall refuses THIS server's network (not the key) — the
+  // key is saved on the account but parked here; Z.ai stays primary.
+  const edgeBlocked = status?.terminal?.code === 'edge-blocked'
 
   return (
     <motion.section
@@ -183,7 +188,11 @@ function AiEngineCard({
             AI Engine
             {connected ? (
               <Badge variant="outline" className="border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
-                {keyProblem ? 'Groq · key problem' : 'Groq · connected'}
+                {keyRejected
+                  ? 'Groq · key problem'
+                  : edgeBlocked
+                    ? 'Groq · parked (server network)'
+                    : 'Groq · connected'}
               </Badge>
             ) : (
               <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400">
@@ -193,7 +202,9 @@ function AiEngineCard({
           </CardTitle>
           <CardDescription>
             {connected
-              ? 'Your private Groq engine is the primary brain. The bundled provider (and Cloudflare behind it) stays as automatic backup.'
+              ? edgeBlocked
+                ? "Your Groq key is saved on this account. This studio server's network is currently refused by Groq's edge firewall, so the bundled provider stays the primary engine here — the key becomes tier-1 automatically whenever the studio runs from a network Groq serves."
+                : 'Your private Groq engine is the primary brain. The bundled provider (and Cloudflare behind it) stays as automatic backup.'
               : 'The bundled provider stops at 300 AI calls a day — the thing that once froze an overnight run. Connect your own Groq key (free at console.groq.com) and the studio runs on your private engine.'}
           </CardDescription>
         </CardHeader>
@@ -219,15 +230,17 @@ function AiEngineCard({
                 </div>
               </div>
               <p className="text-xs text-muted-foreground">
-                Fallback chain: Groq (your key) → bundled provider (300/day) → Cloudflare.
-                If Groq ever fails, the next tier takes over automatically — runs never die.
+                {edgeBlocked
+                  ? 'Chain on this server: bundled provider → Cloudflare (Groq parked — its firewall refuses this network, not your key). Tiers switch automatically; runs never die.'
+                  : 'Fallback chain: Groq (your key) → bundled provider (300/day) → Cloudflare. If Groq ever fails, the next tier takes over automatically — runs never die.'}
               </p>
-              {keyProblem && status.terminal && (
+              {status.terminal && (keyRejected || edgeBlocked) && (
                 <div className="flex items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-600 dark:text-amber-400">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
-                    Groq rejected this key — double-check it at console.groq.com/keys. Until
-                    then the studio automatically falls back to the bundled provider.
+                    {keyRejected
+                      ? 'Groq rejected this key — double-check it at console.groq.com/keys. Until then the studio automatically falls back to the bundled provider.'
+                      : "Groq's firewall (Cloudflare) refuses every request from this studio server's network region — even a brand-new key gets the same 403 “Forbidden” before the key is checked. Your key is NOT the problem. It stays parked here while the bundled provider remains the primary engine, and it automatically becomes tier-1 whenever the studio runs from a network Groq serves (e.g. your own machine)."}
                   </span>
                 </div>
               )}

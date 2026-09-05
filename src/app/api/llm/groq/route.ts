@@ -3,13 +3,15 @@ import { db } from '@/lib/db'
 import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   GROQ_DEFAULT_MODEL,
+  GROQ_EDGE_BLOCK_MSG,
   groqKeyHint,
   getGroqTerminal,
   getZaiQuotaState,
   llmProviderStatus,
   pingGroq,
   resolveGroqConfig,
-  setGroqRuntime
+  setGroqRuntime,
+  setGroqTerminal
 } from '@/lib/llm-wrapper'
 
 // ─── /api/llm/groq — the Groq engine control endpoint (PER ACCOUNT) ─────────
@@ -105,9 +107,15 @@ export async function POST(req: NextRequest) {
   }
 
   // Validate BEFORE accepting: a bad key would otherwise poison every LLM
-  // call with a wasted tier-1 round trip.
+  // call with a wasted tier-1 round trip. EXCEPTION — edge-blocked network:
+  // when Groq's Cloudflare edge refuses THIS SERVER's network (bare 403
+  // "Forbidden", before the key is even checked), the ping cannot verify
+  // ANY key from here. The user's key is almost certainly fine (verifiable
+  // in the Groq playground from their own browser) — accept + save it with
+  // an honest warning. It stays parked on this server (Z.ai primary) and
+  // becomes tier-1 automatically from any network Groq serves.
   const ping = await pingGroq(key)
-  if (!ping.ok) {
+  if (!ping.ok && !ping.edgeBlocked) {
     return NextResponse.json(
       {
         success: false,
@@ -141,8 +149,21 @@ export async function POST(req: NextRequest) {
   }
   setGroqRuntime(userId, key)
 
+  // Edge-blocked network: tier-1 can never succeed from THIS server, so
+  // pre-mark the per-user terminal verdict — the status card shows the
+  // honest "parked (server network)" state immediately and the first LLM
+  // call skips the guaranteed-403 round trip (re-checked after the normal
+  // terminal cooldown, and automatically live from a served network).
+  if (ping.edgeBlocked) {
+    setGroqTerminal('edge-blocked', GROQ_EDGE_BLOCK_MSG, userId)
+  }
+
   console.log(
-    `[api/llm/groq] Groq engine CONNECTED for user ${userId} (key ${groqKeyHint(key)}, model ${GROQ_DEFAULT_MODEL}) — now the primary engine; Z.ai demoted to fallback.`
+    `[api/llm/groq] Groq key ${
+      ping.edgeBlocked
+        ? 'SAVED but PARKED (edge-blocked server network — Z.ai stays primary)'
+        : 'CONNECTED (primary engine)'
+    } for user ${userId} (key ${groqKeyHint(key)}, model ${GROQ_DEFAULT_MODEL}).`
   )
 
   return NextResponse.json({
