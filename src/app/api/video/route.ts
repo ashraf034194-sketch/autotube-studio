@@ -73,17 +73,22 @@ function enqueueAssembly(job: VideoJobT, params: AssembleParamsT): Promise<void>
 type VideoJobT = Parameters<typeof runVideoAssembly>[0]
 type AssembleParamsT = Parameters<typeof runVideoAssembly>[1]
 
-// ─── Music library (bundled, royalty-free) ──────────────────────────────────────
+// ─── Music library (the owner's 5 licensed tracks) ────────────────────────────
 //
-// Three 60-second MP3 tracks synthesised with FFmpeg's `aevalsrc` + LFO
-// effects. Stored in /public/music/ — accessible both from the browser
-// (via /music/<track>.mp3) and from the backend (via fs). Truly royalty-free
-// because we generated them ourselves (no third-party licensing).
+// Real MP3s the owner supplied, stored in /public/music/ — accessible both
+// from the browser (via /music/<track>.mp3) and from the backend (via fs).
+// The catalog ids live in lib/autopilot/types.ts (MUSIC_LIBRARY).
 
 const MUSIC_LIBRARY_DIR = path.join(process.cwd(), 'public', 'music')
 const MUSIC_UPLOAD_DIR = process.env.AUTOTUBE_MUSIC_DIR || '/tmp/autotube-music'
 
-const LIBRARY_TRACKS = new Set(['calm', 'ambient', 'upbeat'])
+const LIBRARY_TRACKS = new Set([
+  'ego-chall',
+  'vibe-check',
+  'wait-too-long',
+  'wildfire',
+  'would-it-matter'
+])
 
 /**
  * Resolve the music source from the request body to a concrete file path
@@ -98,7 +103,9 @@ function resolveMusicPath(body: PostBody): { path: string | null; label: string 
   if (body.musicSource === 'library') {
     const track = body.musicTrack
     if (!track || !LIBRARY_TRACKS.has(track)) {
-      throw new Error(`Unknown library track: "${track}". Available: calm, ambient, upbeat.`)
+      throw new Error(
+        `Unknown library track: "${track}". Available: ego-chall, vibe-check, wait-too-long, wildfire, would-it-matter.`
+      )
     }
     const p = path.join(MUSIC_LIBRARY_DIR, `${track}.mp3`)
     if (!fs.existsSync(p)) {

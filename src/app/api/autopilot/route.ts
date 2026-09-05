@@ -78,7 +78,7 @@ const ALLOWED_VOICES = new Set([
 ])
 
 const ALLOWED_SPEEDS = new Set([0.85, 1.0, 1.15, 1.3])
-const ALLOWED_MUSIC = new Set(['none', 'calm', 'ambient', 'upbeat'])
+const ALLOWED_MUSIC = new Set(['none', 'ego-chall', 'vibe-check', 'wait-too-long', 'wildfire', 'would-it-matter'])
 const ALLOWED_RESOLUTIONS = new Set(['1080p', '4k'])
 const ALLOWED_SOURCES = new Set(['flow', 'search'])
 const ALLOWED_SCRIPT_MODES = new Set(['rewrite', 'asis'])

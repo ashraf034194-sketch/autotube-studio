@@ -40,7 +40,26 @@ export interface AutopilotStage {
   doneAt?: number
 }
 
-export type MusicChoice = 'none' | 'calm' | 'ambient' | 'upbeat'
+/** The owner's licensed background-music library (5 real tracks they
+ *  supplied, stored as /public/music/<id>.mp3). Every creation mode
+ *  (wizard, Google→Video, Flow→Video) offers the SAME catalog. */
+export type MusicChoice =
+  | 'none'
+  | 'ego-chall'
+  | 'vibe-check'
+  | 'wait-too-long'
+  | 'wildfire'
+  | 'would-it-matter'
+
+/** Single source of truth for the music UI — every mode renders this. */
+export const MUSIC_LIBRARY: { id: MusicChoice; title: string; artist: string }[] = [
+  { id: 'ego-chall', title: 'Ego Chall', artist: 'Blue Deer Studio' },
+  { id: 'vibe-check', title: 'Vibe Check', artist: 'Blue Deer Studio' },
+  { id: 'wait-too-long', title: 'Wait Too Long', artist: 'Anno Domini Beats' },
+  { id: 'wildfire', title: 'Wildfire', artist: 'Jessie Villa' },
+  { id: 'would-it-matter', title: 'Would It Matter', artist: 'Rose Campbell' }
+]
+
 export type ResolutionChoice = '1080p' | '4k'
 
 /** Which source fills the image slots of a run. */

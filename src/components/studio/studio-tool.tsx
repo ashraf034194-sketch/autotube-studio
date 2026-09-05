@@ -70,6 +70,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { VideoDownloadButtons, formatMb } from '@/components/video-download-buttons'
 import { YoutubePublish } from '@/components/youtube-publish'
+import { AgentOffice } from '@/components/office/agent-office'
 import { useToast } from '@/hooks/use-toast'
 import { publishRun } from '@/lib/ui/run-store'
 import {
@@ -77,6 +78,7 @@ import {
   LIGHTING_OPTIONS,
   COMPOSITION_OPTIONS
 } from '@/lib/flow-studio/types'
+import { MUSIC_LIBRARY } from '@/lib/autopilot/types'
 import type {
   AutopilotSnapshot,
   AutopilotSettings,
@@ -105,11 +107,9 @@ const SPEED_OPTIONS = [
   { value: '1.3', label: '1.3× · fast' }
 ]
 
-const MUSIC_OPTIONS = [
+const MUSIC_OPTIONS: { value: string; label: string }[] = [
   { value: 'none', label: 'No music' },
-  { value: 'calm', label: 'Calm · slow ambient pad' },
-  { value: 'ambient', label: 'Ambient · airy pad' },
-  { value: 'upbeat', label: 'Upbeat · pulsing rhythm' }
+  ...MUSIC_LIBRARY.map((t) => ({ value: t.id, label: `${t.title} · ${t.artist}` }))
 ]
 
 const RESOLUTION_OPTIONS = [
@@ -656,6 +656,38 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
               </Button>
             </div>
           )}
+
+        {/* ── THE AGENT OFFICE — the same live 6-agent floor the Create wizard
+            shows (owner request: "1st waly ma 6 agents parallel kam karty nazar
+            aty han lakin 2nd or third ma nahi"). One desk per specialist; the
+            office feed (snap.office) already flows for EVERY run — it just
+            wasn't rendered on these pages. Shown while a run exists (live or
+            completed), full width above the two-column layout. */}
+        {runId && (
+          <motion.div
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.35 }}
+            className="mb-6"
+          >
+            <AgentOffice
+              snap={snap}
+              now={nowTick}
+              aiPaused={
+                variant === 'flow' &&
+                Boolean(snap?.stages.find((s) => s.key === 'images')?.status === 'active') &&
+                (snap?.status === 'running' || snap?.status === 'awaiting_images') &&
+                flowSessionReady === false
+              }
+              aiChecking={
+                variant === 'flow' &&
+                Boolean(snap?.stages.find((s) => s.key === 'images')?.status === 'active') &&
+                (snap?.status === 'running' || snap?.status === 'awaiting_images') &&
+                flowSessionReady === null
+              }
+            />
+          </motion.div>
+        )}
 
         <div className="grid gap-6 lg:grid-cols-2">
           {/* ══ LEFT: input + settings ══ */}

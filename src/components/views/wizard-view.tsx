@@ -10,7 +10,9 @@ import {
   Clock,
   Cpu,
   Download,
+  FolderOpen,
   Loader2,
+  Music,
   Play,
   ShieldCheck,
   WandSparkles,
@@ -29,8 +31,10 @@ import type {
   AutopilotSettings,
   AutopilotSnapshot,
   AutopilotStageKey,
-  ImageSource
+  ImageSource,
+  MusicChoice
 } from '@/lib/autopilot/types'
+import { MUSIC_LIBRARY } from '@/lib/autopilot/types'
 
 // ── The SIMPLE front door ────────────────────────────────────────────────────
 //
@@ -65,6 +69,25 @@ const SPEEDS: { value: number; label: string }[] = [
   { value: 1.0, label: 'Normal' },
   { value: 1.15, label: 'Brisk' },
   { value: 1.3, label: 'Fast' }
+]
+
+/** Script-preparation modes — same two options the studio pages offer
+ *  (owner request: the wizard needs a "use script as-is" choice too). */
+const SCRIPT_MODES: {
+  value: 'rewrite' | 'asis'
+  title: string
+  hint: string
+}[] = [
+  {
+    value: 'rewrite',
+    title: 'Polish it (AI rewrite)',
+    hint: 'The script doctor tightens hooks & pacing — same message, new wording.'
+  },
+  {
+    value: 'asis',
+    title: 'Use my script as-is',
+    hint: 'Verbatim narration — the voiceover starts instantly, zero AI rewrite.'
+  }
 ]
 
 const STEPS: { label: string; heading: string }[] = [
@@ -171,13 +194,18 @@ function toRunInfo(data: AutopilotSnapshot): RunInfo {
 interface WizardDraft {
   step: number
   transcript: string
+  scriptMode: 'rewrite' | 'asis'
   voice: string
   speed: number
+  music: MusicChoice
   look: ImageSource
   asap: boolean
   whenLocal: string
   privacy: Privacy
 }
+
+/** Valid music ids for draft restoring ('none' + the owner's 5 tracks). */
+const MUSIC_IDS = new Set<string>(['none', ...MUSIC_LIBRARY.map((t) => t.id)])
 
 /** Read + validate the stored draft; null when absent or corrupt. Invalid
  *  fields clamp to their defaults instead of rejecting the whole draft. */
@@ -193,9 +221,11 @@ function loadWizardDraft(): WizardDraft | null {
           ? Math.min(5, Math.max(1, Math.round(d.step)))
           : 1,
       transcript: typeof d.transcript === 'string' ? d.transcript : '',
+      scriptMode: d.scriptMode === 'asis' ? 'asis' : 'rewrite',
       voice: typeof d.voice === 'string' && d.voice.trim() !== '' ? d.voice : 'en-US-AriaNeural',
       speed:
         typeof d.speed === 'number' && Number.isFinite(d.speed) && d.speed > 0 ? d.speed : 1.0,
+      music: typeof d.music === 'string' && MUSIC_IDS.has(d.music) ? (d.music as MusicChoice) : 'none',
       look: d.look === 'search' ? 'search' : 'flow',
       asap: typeof d.asap === 'boolean' ? d.asap : true,
       whenLocal: typeof d.whenLocal === 'string' ? d.whenLocal : '',
@@ -219,8 +249,10 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   // Step state (1-5)
   const [step, setStep] = useState(1)
   const [transcript, setTranscript] = useState('')
+  const [scriptMode, setScriptMode] = useState<'rewrite' | 'asis'>('rewrite')
   const [voice, setVoice] = useState('en-US-AriaNeural')
   const [speed, setSpeed] = useState(1.0)
+  const [music, setMusic] = useState<MusicChoice>('none')
   const [look, setLook] = useState<ImageSource>('flow')
   const [asap, setAsap] = useState(true)
   const [whenLocal, setWhenLocal] = useState('')
@@ -283,8 +315,10 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   const applyDraft = useCallback((draft: WizardDraft) => {
     setStep(draft.step)
     setTranscript(draft.transcript)
+    setScriptMode(draft.scriptMode)
     setVoice(draft.voice)
     setSpeed(draft.speed)
+    setMusic(draft.music)
     setLook(draft.look)
     setAsap(draft.asap)
     setWhenLocal(draft.whenLocal)
@@ -320,14 +354,14 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
         if (window.localStorage.getItem(RUN_ID_KEY)) return
         window.localStorage.setItem(
           DRAFT_KEY,
-          JSON.stringify({ step, transcript, voice, speed, look, asap, whenLocal, privacy })
+          JSON.stringify({ step, transcript, scriptMode, voice, speed, music, look, asap, whenLocal, privacy })
         )
       } catch {
         /* storage unavailable — in-memory only */
       }
     }, 300)
     return () => clearTimeout(t)
-  }, [step, transcript, voice, speed, look, asap, whenLocal, privacy])
+  }, [step, transcript, scriptMode, voice, speed, music, look, asap, whenLocal, privacy])
 
   // When a run ends and hands the view back to the steps (404 expiry /
   // retry after failure), bring the draft back instead of a blank wizard.
@@ -491,6 +525,9 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
       case 3:
         return look === 'flow' || look === 'search'
       case 4:
+        // No channel → nothing to schedule (video is made & saved to
+        // Projects) — the step is always passable.
+        if (channel !== null && !channel.connected) return true
         if (asap) return true
         if (!whenLocal) return false
         const when = new Date(whenLocal)
@@ -498,7 +535,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
       default:
         return true
     }
-  }, [step, chars, voice, speed, look, asap, whenLocal])
+  }, [step, chars, voice, speed, look, asap, whenLocal, channel])
 
   const goNext = useCallback(() => {
     setStartError(null)
@@ -534,30 +571,39 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   // ── START AUTOPILOT ──
   async function startAutopilot(): Promise<void> {
     if (starting || runId) return
-    if (channel !== null && !channel.connected) {
-      setStartError('Connect your YouTube channel first — the autopilot uploads straight to it.')
-      return
-    }
     if (chars < MIN_CHARS) {
       setStartError(`The script needs at least ${MIN_CHARS} characters.`)
       setStep(1)
       return
     }
+
+    // CHANNEL-OPTIONAL (owner request: "jub tak channel connect na ho to wo
+    // 1st wala kam nahi karta" — the wizard must WORK without a channel).
+    // Connected channel → the pre-set publish plan behaves exactly as before
+    // (auto SEO pack, thumbnail, scheduled upload). No channel (or unknown)
+    // → the plan is simply skipped: the video is still MADE end-to-end and
+    // lands in Projects, ready to publish later from there.
+    const channelConnected = channel?.connected === true
+
     let scheduledAt: number
-    if (asap) {
-      scheduledAt = Date.now() + 5 * 60_000
-    } else {
-      const when = new Date(whenLocal)
-      if (!whenLocal || Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 60_000) {
-        setStartError('Pick a valid future date & time for the upload.')
-        return
+    if (channelConnected) {
+      if (asap) {
+        scheduledAt = Date.now() + 5 * 60_000
+      } else {
+        const when = new Date(whenLocal)
+        if (!whenLocal || Number.isNaN(when.getTime()) || when.getTime() < Date.now() - 60_000) {
+          setStartError('Pick a valid future date & time for the upload.')
+          return
+        }
+        scheduledAt = when.getTime()
       }
-      scheduledAt = when.getTime()
+    } else {
+      scheduledAt = Date.now() + 5 * 60_000 // placeholder — plan is skipped below
     }
 
     const settings: AutopilotSettings = {
       imageSource: look,
-      scriptMode: 'rewrite',
+      scriptMode,
       voice,
       speed,
       visualStyle: 'cinematic',
@@ -565,7 +611,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
       lighting: 'cinematic-light',
       composition: 'medium-shot',
       customComposition: '',
-      music: 'none',
+      music,
       resolution: '1080p',
       captions: true,
       transitions: true,
@@ -583,7 +629,11 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
         body: JSON.stringify({
           transcript,
           settings,
-          publishPlan: { scheduledAt: new Date(scheduledAt).toISOString(), privacy }
+          // The publish plan only rides along when the channel is connected —
+          // otherwise the run finishes into Projects (publish later).
+          ...(channelConnected
+            ? { publishPlan: { scheduledAt: new Date(scheduledAt).toISOString(), privacy } }
+            : {})
         })
       })
       const json = (await res.json()) as { autopilotId?: string; error?: string }
@@ -595,9 +645,11 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
       setRunId(json.autopilotId)
       toast({
         title: 'Autopilot engaged',
-        description: `Your video is being made — you can close this tab. It uploads ${
-          asap ? 'as soon as it is ready' : formatWhen(scheduledAt)
-        }.`
+        description: channelConnected
+          ? `Your video is being made — you can close this tab. It uploads ${
+              asap ? 'as soon as it is ready' : formatWhen(scheduledAt)
+            }.`
+          : 'Your video is being made — you can close this tab. It will be saved to your Projects (connect your channel anytime to auto-publish future runs).'
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Could not start the autopilot.'
@@ -620,8 +672,10 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   const resetAll = useCallback(() => {
     resetRun()
     setTranscript('')
+    setScriptMode('rewrite')
     setVoice('en-US-AriaNeural')
     setSpeed(1.0)
+    setMusic('none')
     setLook('flow')
     setAsap(true)
     setWhenLocal('')
@@ -642,6 +696,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     const scheduledAt = snap?.publishPlan?.scheduledAt ?? null
     const publishStatus = snap?.publish?.status ?? null
     const video = snap?.artifacts.video ?? null
+    const hasPublishPlan = snap?.publishPlan != null
     const aiPaused =
       snap !== null &&
       snap.settings.imageSource === 'flow' &&
@@ -706,9 +761,11 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
               </span>
               <div className="min-w-0">
                 <p className="text-sm font-semibold leading-relaxed">
-                  You can close this tab and shut your laptop. The video finishes by itself and
-                  uploads to your channel automatically
-                  {scheduledAt !== null ? ` at ${formatWhen(scheduledAt)}.` : '.'}
+                  {hasPublishPlan
+                    ? `You can close this tab and shut your laptop. The video finishes by itself and uploads to your channel automatically${
+                        scheduledAt !== null ? ` at ${formatWhen(scheduledAt)}.` : '.'
+                      }`
+                    : 'You can close this tab and shut your laptop. The video finishes by itself and is saved to your Projects — publish it any time.'}
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
                   Everything runs on the server — no need to keep this page open.
@@ -819,22 +876,26 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                 <span className="font-semibold">
                   {publishStatus === 'failed'
                     ? 'The upload could not be scheduled'
-                    : asap
-                      ? 'Going live: ASAP'
-                      : `Going live: ${scheduledAt !== null ? formatWhen(scheduledAt) : 'soon'}`}
+                    : !hasPublishPlan
+                      ? 'Saved to your Projects'
+                      : asap
+                        ? 'Going live: ASAP'
+                        : `Going live: ${scheduledAt !== null ? formatWhen(scheduledAt) : 'soon'}`}
                 </span>
                 <span className="text-muted-foreground">
                   ·{' '}
-                  {publishStatus === 'scheduled'
-                    ? 'upload scheduled — the server does the rest'
-                    : publishStatus === 'failed'
-                      ? snap.publish?.error ?? 'see the error below'
-                      : publishStatus === 'seo'
-                        ? 'writing title & description…'
-                        : publishStatus === 'thumbnail'
-                          ? 'creating the thumbnail…'
-                          : 'preparing the automatic upload…'}
-                  {privacy !== 'public' && ` · ${PRIVACY_LABELS[privacy]}`}
+                  {!hasPublishPlan
+                    ? 'connect your channel & publish it any time (YouTube Connect page)'
+                    : publishStatus === 'scheduled'
+                      ? 'upload scheduled — the server does the rest'
+                      : publishStatus === 'failed'
+                        ? snap.publish?.error ?? 'see the error below'
+                        : publishStatus === 'seo'
+                          ? 'writing title & description…'
+                          : publishStatus === 'thumbnail'
+                            ? 'creating the thumbnail…'
+                            : 'preparing the automatic upload…'}
+                  {hasPublishPlan && privacy !== 'public' && ` · ${PRIVACY_LABELS[privacy]}`}
                 </span>
               </p>
 
@@ -855,6 +916,17 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       <Download className="mr-1.5 h-4 w-4" aria-hidden="true" />
                       Download the video
                     </a>
+                  </Button>
+                )}
+                {!hasPublishPlan && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-11 border-neon/40 text-neon hover:bg-neon/10"
+                    onClick={() => onNavigate('projects')}
+                  >
+                    <FolderOpen className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                    Open Projects
                   </Button>
                 )}
                 <Button
@@ -985,14 +1057,14 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                 <div>
                   <h3 className="text-lg font-semibold">Paste your script</h3>
                   <p className="mt-1 text-sm text-muted-foreground">
-                    Any draft works — the autopilot polishes it, records the voiceover, creates the
-                    visuals and edits the video.
+                    Any draft works — the autopilot records the voiceover, creates the visuals and
+                    edits the video.
                   </p>
                 </div>
                 <Textarea
                   value={transcript}
                   onChange={(e) => setTranscript(e.target.value)}
-                  placeholder="Paste your YouTube script here — the autopilot polishes it, records the voiceover, creates the visuals and edits the video."
+                  placeholder="Paste your YouTube script here — the autopilot records the voiceover, creates the visuals and edits the video."
                   aria-label="Your script"
                   className="min-h-[200px] resize-y border-neon/20 bg-card text-sm leading-relaxed focus-visible:ring-neon/40"
                 />
@@ -1003,6 +1075,53 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                     min {MIN_CHARS} characters
                   </span>
                 </div>
+
+                {/* Script preparation — polish vs verbatim (owner request: the
+                    wizard needs the "use script as-is" choice too). */}
+                <fieldset className="space-y-2 border-t border-border/60 pt-4">
+                  <legend className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                    Script preparation
+                  </legend>
+                  <div
+                    className="grid gap-2.5 sm:grid-cols-2"
+                    role="radiogroup"
+                    aria-label="Script preparation"
+                  >
+                    {SCRIPT_MODES.map((opt) => {
+                      const selected = scriptMode === opt.value
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          onClick={() => setScriptMode(opt.value)}
+                          className={`flex min-h-[76px] flex-col items-start gap-1 rounded-lg border p-3 text-left transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                            selected ? 'border-neon bg-neon/10' : 'border-border/70 bg-card'
+                          }`}
+                        >
+                          <span className="flex w-full items-center gap-2 text-sm font-semibold">
+                            {opt.value === 'rewrite' ? (
+                              <WandSparkles
+                                className={`h-4 w-4 shrink-0 ${selected ? 'text-neon' : 'text-muted-foreground'}`}
+                                aria-hidden="true"
+                              />
+                            ) : (
+                              <Check
+                                className={`h-4 w-4 shrink-0 ${selected ? 'text-neon' : 'text-muted-foreground'}`}
+                                aria-hidden="true"
+                              />
+                            )}
+                            {opt.title}
+                          </span>
+                          <span className="text-xs leading-relaxed text-muted-foreground">
+                            {opt.hint}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </fieldset>
               </CardContent>
             </Card>
           )}
@@ -1061,6 +1180,56 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       )
                     })}
                   </div>
+                </div>
+
+                {/* Background music — the owner's 5 licensed tracks, the same
+                    catalog every creation mode offers. */}
+                <div className="border-t border-border/60 pt-4">
+                  <p className="mb-2 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                    <Music className="h-3.5 w-3.5" aria-hidden="true" />
+                    Background music
+                  </p>
+                  <div className="flex flex-wrap gap-2" role="group" aria-label="Background music">
+                    <button
+                      type="button"
+                      aria-pressed={music === 'none'}
+                      onClick={() => setMusic('none')}
+                      className={`h-9 rounded-full border px-3 py-1.5 text-xs font-medium transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                        music === 'none'
+                          ? 'bg-neon/10 border-neon text-neon'
+                          : 'border-border/70 text-muted-foreground'
+                      }`}
+                    >
+                      No music
+                    </button>
+                    {MUSIC_LIBRARY.map((t) => {
+                      const selected = music === t.id
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => setMusic(t.id)}
+                          className={`flex h-9 items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-all hover:border-neon/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-neon/40 ${
+                            selected
+                              ? 'bg-neon/10 border-neon text-neon'
+                              : 'border-border/70 text-muted-foreground'
+                          }`}
+                        >
+                          {t.title}
+                          <span
+                            className={selected ? 'text-neon/70' : 'text-muted-foreground/70'}
+                          >
+                            {t.artist}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+                    Mixed under the narration (voice on top) — pick the mood, the autopilot handles
+                    the fade.
+                  </p>
                 </div>
               </CardContent>
             </Card>
@@ -1202,25 +1371,40 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                           ? 'Checking your channel…'
                           : channel.connected
                             ? `Channel: ${channel.channelTitle ?? 'your channel'} — videos upload automatically`
-                            : 'Not connected yet — one-time, ~2 minutes'}
+                            : 'Not connected — the video still gets made & saved to Projects; publish later any time'}
                       </p>
                     </div>
                     {channel !== null && !channel.connected && (
                       <Button
                         type="button"
                         variant="outline"
-                        className="h-11 border-amber-500/40 text-amber-500 hover:bg-amber-500/10"
+                        className="h-11 border-neon/40 text-neon hover:bg-neon/10"
                         onClick={() => onNavigate('youtube')}
                       >
                         <Youtube className="mr-1.5 h-4 w-4" aria-hidden="true" />
-                        Connect channel
+                        Connect channel (optional)
                       </Button>
                     )}
                   </div>
                 </CardContent>
               </Card>
 
-              {/* Time + privacy */}
+              {/* Time + privacy — only when the channel is connected (or
+                  still loading). Without a channel there is nothing to
+                  schedule: the video is made & saved to Projects instead. */}
+              {channel?.connected === false ? (
+                <Card className="border-neon/25 bg-neon/[0.04]">
+                  <CardContent className="p-4 sm:p-6">
+                    <h3 className="text-lg font-semibold">When should it go live?</h3>
+                    <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                      No problem — this video will still be made end-to-end and saved to your{' '}
+                      <span className="font-medium text-foreground">Projects</span>. Connect your
+                      channel any time (one-time, ~2 minutes) and publish it from there, or come back
+                      here for the next video — connected runs upload automatically.
+                    </p>
+                  </CardContent>
+                </Card>
+              ) : (
               <Card>
                 <CardContent className="space-y-5 p-4 sm:p-6">
                   <div>
@@ -1315,6 +1499,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                   )}
                 </CardContent>
               </Card>
+              )}
             </div>
           )}
 
@@ -1338,7 +1523,8 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                           {transcript.trim().slice(0, 80) || '—'}
                         </span>
                         <span className="text-xs text-muted-foreground">
-                          {words.toLocaleString()} words · ~{minutes < 1 ? '<1' : Math.round(minutes)} min
+                          {words.toLocaleString()} words · ~{minutes < 1 ? '<1' : Math.round(minutes)} min ·{' '}
+                          {scriptMode === 'asis' ? 'as-is (verbatim)' : 'AI polish'}
                         </span>
                       </dd>
                     </div>
@@ -1348,6 +1534,19 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       </dt>
                       <dd className="text-right text-foreground">
                         {voiceName} · {SPEEDS.find((s) => s.value === speed)?.label.toLowerCase() ?? 'normal'}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-2.5">
+                      <dt className="shrink-0 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                        Music
+                      </dt>
+                      <dd className="text-right text-foreground">
+                        {music === 'none'
+                          ? 'None'
+                          : (() => {
+                              const t = MUSIC_LIBRARY.find((m) => m.id === music)
+                              return t ? `${t.title} · ${t.artist}` : music
+                            })()}
                       </dd>
                     </div>
                     <div className="flex items-center justify-between gap-4 border-b border-border/60 pb-2.5">
@@ -1368,7 +1567,9 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                             Connected · {channel.channelTitle ?? 'your channel'}
                           </span>
                         ) : (
-                          <span className="text-amber-500">Not connected</span>
+                          <span className="text-muted-foreground">
+                            Not connected — video saves to Projects
+                          </span>
                         )}
                       </dd>
                     </div>
@@ -1377,27 +1578,33 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                         Schedule
                       </dt>
                       <dd className="text-right text-foreground">
-                        {asap
-                          ? 'ASAP (when ready)'
-                          : `${formatWhen(new Date(whenLocal).getTime())} · ${PRIVACY_LABELS[privacy]}`}
+                        {channel?.connected !== true
+                          ? 'Made now · publish later from Projects'
+                          : asap
+                            ? 'ASAP (when ready)'
+                            : `${formatWhen(new Date(whenLocal).getTime())} · ${PRIVACY_LABELS[privacy]}`}
                       </dd>
                     </div>
                   </dl>
                 </CardContent>
               </Card>
 
-              {/* Channel-not-connected guard */}
+              {/* Channel-not-connected — informational only, NEVER blocks the
+                  run (owner request: the wizard must work without a channel;
+                  the video lands in Projects and can be published later). */}
               {channel !== null && !channel.connected && (
-                <Card className="border-amber-500/40 bg-amber-500/[0.06]">
+                <Card className="border-neon/25 bg-neon/[0.04]">
                   <CardContent className="flex flex-wrap items-center gap-3 p-4">
-                    <Youtube className="h-5 w-5 shrink-0 text-amber-500" aria-hidden="true" />
-                    <p className="min-w-0 flex-1 text-sm text-amber-500">
-                      Connect your YouTube channel first — the autopilot uploads straight to it.
+                    <Youtube className="h-5 w-5 shrink-0 text-neon" aria-hidden="true" />
+                    <p className="min-w-0 flex-1 text-sm leading-relaxed text-muted-foreground">
+                      No channel connected — this video will be made and saved to your{' '}
+                      <span className="font-medium text-foreground">Projects</span>. Connect your
+                      channel (one-time, ~2 minutes) and future runs upload automatically.
                     </p>
                     <Button
                       type="button"
                       variant="outline"
-                      className="h-11 border-amber-500/40 text-amber-500 hover:bg-amber-500/10"
+                      className="h-11 border-neon/40 text-neon hover:bg-neon/10"
                       onClick={() => onNavigate('youtube')}
                     >
                       Connect channel
@@ -1440,11 +1647,12 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                 </Card>
               )}
 
-              {/* START */}
+              {/* START — channel-independent: without a channel the video is
+                  still made & saved to Projects (publish later). */}
               <Button
                 type="button"
                 size="lg"
-                disabled={starting || (channel !== null && !channel.connected)}
+                disabled={starting}
                 onClick={() => void startAutopilot()}
                 className="neon-glow h-12 w-full text-base font-semibold sm:w-auto sm:min-w-[260px]"
               >
