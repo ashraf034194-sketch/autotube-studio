@@ -1294,7 +1294,9 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                     </div>
                   </button>
 
-                  {/* Real photos */}
+                  {/* Real photos — the merged "Google Images → Video.
+                      Fully automatic." pipeline (owner request: the separate
+                      page is hidden; the whole engine lives HERE now). */}
                   <button
                     type="button"
                     aria-pressed={look === 'search'}
@@ -1307,16 +1309,19 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-neon/30 bg-neon/10">
                         <Camera className="h-5 w-5 text-neon" aria-hidden="true" />
                       </span>
-                      <span className="min-w-0 flex-1 text-sm font-bold">Real photos · Google</span>
+                      <span className="min-w-0 flex-1 text-sm font-bold">Real photos · Google Images</span>
+                      <Badge variant="outline" className="shrink-0 border-emerald-500/30 bg-emerald-500/10 text-emerald-500">
+                        Fully automatic
+                      </Badge>
                     </div>
                     <ul className="space-y-1.5 text-xs leading-relaxed text-muted-foreground">
                       <li className="flex items-start gap-2">
                         <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
-                        Real web photos matched to every scene
+                        Real web photos matched to every scene — zero sign-in
                       </li>
                       <li className="flex items-start gap-2">
                         <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
-                        Zero setup — starts instantly
+                        Starts instantly and runs hands-off to the finished video
                       </li>
                     </ul>
                     <span className="mt-auto inline-flex items-center gap-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-500">

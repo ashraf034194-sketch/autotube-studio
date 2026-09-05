@@ -1047,14 +1047,18 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
         transition={{ duration: 0.4, delay: 0.1 }}
         aria-label="Quick actions"
       >
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          {/* NOTE (owner request): the "Google Images → Video. Fully
+              automatic." card is HIDDEN here — the pipeline is merged into
+              the Create wizard (step 3 → "Real photos · Google Images").
+              The card was removed, NOT the feature. */}
           {[
             {
-              key: 'google' as AppPage,
-              icon: ImageIcon,
-              title: 'Google Images → Video',
-              body: 'Real web photos matched to every scene. Zero sign-in, fastest route.',
-              cta: 'Open studio'
+              key: 'create' as AppPage,
+              icon: WandSparkles,
+              title: 'Create — Google Images or AI',
+              body: 'The 5-step wizard: script → voice → look (real Google photos or AI art) → schedule → start.',
+              cta: 'Open the wizard'
             },
             {
               key: 'flow' as AppPage,

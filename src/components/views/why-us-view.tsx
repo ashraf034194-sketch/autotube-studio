@@ -105,7 +105,7 @@ export function WhyUsView({ onNavigate }: { onNavigate: (page: AppPage) => void 
           runs the whole factory for free — and keeps every promise on this page.
         </p>
         <div className="mt-4 flex justify-center gap-2.5 sm:justify-start">
-          <Button type="button" onClick={() => onNavigate('google')} className="neon-glow h-10">
+          <Button type="button" onClick={() => onNavigate('create')} className="neon-glow h-10">
             <Zap className="mr-1.5 h-4 w-4" aria-hidden="true" />
             Make my first video
           </Button>
@@ -214,13 +214,13 @@ export function WhyUsView({ onNavigate }: { onNavigate: (page: AppPage) => void 
               Ready when you are
             </CardTitle>
             <CardDescription>
-              The fastest route: paste a script on the Google Images page — real photos, zero
-              sign-in, a finished video before you finish your coffee.
+              The fastest route: paste a script on the Create page and pick “Real photos ·
+              Google Images” — zero sign-in, a finished video before you finish your coffee.
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <Button type="button" onClick={() => onNavigate('google')} className="neon-glow">
-              Open the studio
+            <Button type="button" onClick={() => onNavigate('create')} className="neon-glow">
+              Open the wizard
             </Button>
           </CardContent>
         </Card>

@@ -267,8 +267,9 @@ export type StudioVariant = 'search' | 'flow'
 
 interface StudioToolProps {
   variant: StudioVariant
-  /** Navigate the app shell to another page (e.g. the other studio page). */
-  onNavigate?: (page: 'google' | 'flow') => void
+  /** Navigate the app shell to another page (the other studio page, or the
+   *  Create wizard where the Google-Images mode now lives). */
+  onNavigate?: (page: 'google' | 'flow' | 'create') => void
 }
 
 export function StudioTool({ variant, onNavigate }: StudioToolProps) {
@@ -878,10 +879,14 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                       {onNavigate && (
                         <button
                           type="button"
-                          onClick={() => onNavigate(isSearchVariant ? 'flow' : 'google')}
+                          onClick={() => onNavigate(isSearchVariant ? 'flow' : 'create')}
                           className="text-xs font-medium text-muted-foreground underline-offset-2 transition-colors hover:text-neon hover:underline"
                         >
-                          Switch to {isSearchVariant ? 'Flow Studio (AI images) →' : 'Google Images (real photos) →'}
+                          {/* The separate Google Images page is hidden from nav
+                              (owner request) — its pipeline lives in the Create
+                              wizard now, so the Flow page's switch link points
+                              there. */}
+                          Switch to {isSearchVariant ? 'Flow Studio (AI images) →' : 'Google Images (in the Create wizard) →'}
                         </button>
                       )}
                     </div>

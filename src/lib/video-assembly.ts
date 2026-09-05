@@ -1014,6 +1014,78 @@ async function probeDuration(filePath: string): Promise<number> {
   return Number.isFinite(dur) && dur > 0 ? dur : 0
 }
 
+/** Probe ONE image file's stream parameters (width,height,pix_fmt) — used by
+ * the strict timeline-uniformity guard below. Null when the probe fails. */
+async function probeImageParams(filePath: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height,pix_fmt',
+        '-of', 'csv=p=0',
+        filePath
+      ],
+      { timeout: 15000 }
+    )
+    const line = stdout.trim().split('\n')[0] ?? ''
+    return line || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * STRICT TIMELINE-UNIFORMITY GUARD (owner: "captions and video editing py
+ * sakht sy sakht kam karo").
+ *
+ * The concat-demuxer timeline requires EVERY input JPEG to share the exact
+ * same stream parameters (size + pixel format). A single mixed file — e.g. a
+ * yuvj444p JPEG among yuvj420p ones (exactly what the effect chains used to
+ * produce) — re-negotiates the fps filter's CFR clock mid-stream and the
+ * rendered video FREEZES the picture + karaoke captions for many seconds,
+ * then snaps forward: the "image stuck 10s→31s" bug. Stage A now forces
+ * `-pix_fmt yuvj420p` on every normalized image; this guard VERIFIES the
+ * actual files on disk (parallel probe pool) before the long encode, so any
+ * future regression fails the job loudly with the offending file named
+ * instead of silently shipping a frozen video.
+ */
+async function assertUniformInputs(
+  files: string[],
+  expected: string,
+  label: string
+): Promise<void> {
+  const unique = new Set(files)
+  const paths = [...unique]
+  if (paths.length === 0) return
+
+  const results = new Map<string, string | null>()
+  let next = 0
+  const workers = Math.min(4, Math.max(1, paths.length))
+  const runProbe = async (): Promise<void> => {
+    for (;;) {
+      const i = next++
+      if (i >= paths.length) return
+      results.set(paths[i], await probeImageParams(paths[i]))
+    }
+  }
+  await Promise.all(Array.from({ length: workers }, () => runProbe()))
+
+  const bad: string[] = []
+  for (const p of paths) {
+    const params = results.get(p)
+    if (params !== expected) bad.push(`${p} → ${params ?? 'unprobeable'}`)
+  }
+  if (bad.length > 0) {
+    throw new Error(
+      `Timeline uniformity check failed (${label}): ${bad.length}/${paths.length} input image(s) do not match ` +
+        `the expected ${expected} stream. Mixed input parameters break the concat timeline ` +
+        `(frozen image + stuck captions). First offender: ${bad[0]}`
+    )
+  }
+}
+
 /**
  * Phase 6 P4 — Probe the output video's geometry (width × height + codec).
  * Used to ffprobe-verify that a 4K job actually produced 3840×2160 (and a
@@ -2472,6 +2544,15 @@ function buildFastNormalizeArgs(
     '-i', src,
     '-vf', vf,
     '-frames:v', '1',
+    // TIMELINE FIX (2026-12): force ONE uniform pixel format on EVERY
+    // normalized JPEG. Without this, effect chains (vignette / colorbalance /
+    // hue / glow) made the JPEG encoder emit yuvj444p while plain images
+    // emitted yuvj420p — the concat demuxer then saw mid-stream parameter
+    // changes, the fps filter's CFR clock glitched on every re-negotiation,
+    // and the rendered video FROZE the image + caption for many seconds at
+    // each boundary (the "10s→31s stuck image" bug). Uniform 4:2:0 inputs =
+    // one stable stream = frame-exact image switches and karaoke captions.
+    '-pix_fmt', 'yuvj420p',
     '-q:v', '2',
     outPath
   ]
@@ -2903,8 +2984,14 @@ function buildFastVideoArgs(o: {
   // Video chain: fps-duplicate the per-image frames, gentle fade-in/out at
   // the very start/end, then burn the global ASS (karaoke + title + outro).
   // Plain `-vf` (no filter_complex) — exactly the shape measured stable.
+  //
+  // TIMELINE FIX (2026-12): `format=yuv420p` runs BEFORE `fps` — any residual
+  // pixel-format difference between input JPEGs is absorbed by the format
+  // converter, so the fps filter's CFR clock never re-negotiates mid-stream
+  // (mixed yuvj420p/yuvj444p inputs previously froze the picture + captions
+  // for seconds at each parameter boundary).
   const fadeOutStart = Math.max(0, o.totalDuration - 0.6).toFixed(3)
-  let vchain = `fps=${o.geo.fps},format=yuv420p`
+  let vchain = `format=yuv420p,fps=${o.geo.fps}`
   vchain += `,fade=t=in:st=0:d=${FADE_SECONDS}`
   vchain += `,fade=t=out:st=${fadeOutStart}:d=0.6`
   if (o.assPath) vchain += `,ass=${escapeFilterPath(o.assPath)}`
@@ -3194,6 +3281,16 @@ async function runFastVideoAssembly(
       `${workers} workers)`
   )
 
+  // ── STRICT GUARD: every normalized JPEG must share the SAME stream params
+  // (see assertUniformInputs). A single mismatched file breaks the concat
+  // timeline — frozen picture + stuck captions. Fail the job loudly instead
+  // of shipping a broken video. ──
+  await assertUniformInputs(
+    normTasks.map((t) => t.dst),
+    `${geo.w},${geo.h},yuvj420p`,
+    'Stage A normalized images'
+  )
+
   // ── Await the face anchors (started before Stage A; one cv2 batch) ──
   const faceAnchors = await facePromise
   const faceCount = useMotion
@@ -3331,11 +3428,28 @@ async function runFastVideoAssembly(
             '-y', '-v', 'error',
             '-t', take.toFixed(3), '-i', sp.clip.path,
             '-vf', `scale=${geo.w}:${geo.h}:force_original_aspect_ratio=increase,crop=${geo.w}:${geo.h},setsar=1,fps=${geo.fps}`,
+            // TIMELINE FIX: uniform 4:2:0 on every extracted B-roll frame —
+            // mixed JPEG chroma in the concat list glitches the fps filter's
+            // CFR clock (frozen image + stuck captions). See the big comment
+            // on buildFastNormalizeArgs.
+            '-pix_fmt', 'yuvj420p',
             '-q:v', '3',
             framePat
           ])
           const frameFiles = fs.readdirSync(framesDir).filter((f) => f.endsWith('.jpg')).sort()
-          if (frameFiles.length >= Math.floor(take * geo.fps * 0.9)) {
+          // STRICT GUARD: the extracted frames must share the normalized
+          // images' EXACT stream parameters — one ffmpeg process produces
+          // uniform JPEGs, so probing the first frame is representative. A
+          // mismatch would glitch the fps filter's CFR clock (frozen picture
+          // + stuck captions) → the splice is dropped, plain image instead.
+          const frameParams = frameFiles.length > 0
+            ? await probeImageParams(path.join(framesDir, frameFiles[0]))
+            : null
+          if (frameParams !== `${geo.w},${geo.h},yuvj420p`) {
+            console.warn(
+              `[video] Job ${job.id}: B-roll frames for window ${i} have mismatched parameters (${frameParams}) — plain image instead (timeline protection)`
+            )
+          } else if (frameFiles.length >= Math.floor(take * geo.fps * 0.9)) {
             const lead = Math.max(0.8, (winDur - take) / 2)
             entries.push({ path: imgPath, duration: lead })
             const frameDur = take / frameFiles.length

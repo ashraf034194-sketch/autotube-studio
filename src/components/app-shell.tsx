@@ -8,7 +8,6 @@ import {
   Clapperboard,
   Heart,
   FolderOpen,
-  ImageIcon,
   LayoutDashboard,
   Loader2,
   LogOut,
@@ -72,8 +71,12 @@ const NAV: {
   {
     group: 'Create a video',
     items: [
-      { key: 'create', label: 'Create — Script → Autopilot', short: 'Create', icon: WandSparkles, desc: 'The simple 5-step wizard' },
-      { key: 'google', label: 'Google Images → Video', short: 'Google → Video', icon: ImageIcon, desc: 'Real photos, zero sign-in' },
+      { key: 'create', label: 'Create — Script → Autopilot', short: 'Create', icon: WandSparkles, desc: '5-step wizard — AI or Google Images' },
+      // NOTE (owner request): the separate "Google Images → Video" page is
+      // HIDDEN from navigation — its fully-automatic real-photo pipeline is
+      // merged into the Create wizard (step 3 → "Real photos · Google
+      // Images"). The page itself still exists (deep links keep working);
+      // it is simply no longer a sidebar destination.
       { key: 'flow', label: 'Flow Studio → Video', short: 'Flow → Video', icon: WandSparkles, desc: 'AI images, one-time sign-in' }
     ]
   },

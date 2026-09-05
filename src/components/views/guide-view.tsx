@@ -36,7 +36,7 @@ const QUICK_START = [
   {
     icon: Zap,
     title: 'Pick an image engine',
-    body: 'Google Images (real photos, zero sign-in) from its page, or Flow Studio (AI images) from its page — the sidebar switches for you.'
+    body: 'In the Create wizard (step 3): “Real photos · Google Images” — real photos, zero sign-in — or Flow Studio (AI images) from its own page. Both run fully automatically.'
   },
   {
     icon: Rocket,
