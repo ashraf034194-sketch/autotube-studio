@@ -247,9 +247,7 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
   if (isFlowRun && st.kicks >= MAX_AUTO_KICKS) {
     const WAITING_PATTERNS =
       /login required|not connected|session ended|session likely ended|reconnect google flow|waiting for google flow|stalled with zero/i
-    let diedText = String(
-      job.live?.images?.error ?? job.live?.images?.currentLabel ?? job.lastError ?? ''
-    )
+    let diedText = String(job.live?.images?.error ?? job.live?.images?.currentLabel ?? '')
     if (!WAITING_PATTERNS.test(diedText)) {
       try {
         const flowAuto0 = await import('@/lib/autopilot/flow-auto')
@@ -300,7 +298,7 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
       // two checks).
       if (st.kicks >= MAX_AUTO_KICKS) {
         const diedText = String(
-          job.live?.images?.error ?? job.live?.images?.currentLabel ?? engineRun?.lastError ?? job.lastError ?? ''
+          job.live?.images?.error ?? job.live?.images?.currentLabel ?? engineRun?.lastError ?? ''
         )
         if (
           /login required|not connected|session ended|session likely ended|reconnect google flow|waiting for google flow|stalled with zero/i.test(

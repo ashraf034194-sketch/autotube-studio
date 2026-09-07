@@ -130,7 +130,7 @@ interface BatchJob {
   ids: string[]
   /** index of the next id that has not been submitted yet */
   submitIdx: number
-  phase: 'starting' | 'submitting' | 'collecting' | 'done' | 'error'
+  phase: 'starting' | 'submitting' | 'collecting' | 'done' | 'error' | 'stalled'
   startedAt: number
   /** soft deadline — extended by each submit; capped by batchMaxMs */
   deadline: number
@@ -2568,7 +2568,13 @@ async function agentScrollCollect(
               const text = vp?.textContent || ''
               for (const pat of failedPatterns) {
                 const i = text.toLowerCase().indexOf(pat.toLowerCase())
-                if (i >= 0) failedTexts.push(text.slice(Math.max(0, i - 60), i + 220).replace(/\s+/g, ' ').trim())
+                if (i < 0) continue
+                // Extract the SENTENCE around the pattern — Material icon
+                // ligature junk (refreshundodelete_foreverimage…) is dropped.
+                const window = text.slice(Math.max(0, i - 90), i + 260)
+                const m = /([A-Z][^.!?]{10,200}[.!?])/.exec(window)
+                const clean = (m ? m[1] : window).replace(/\s+/g, ' ').trim()
+                if (clean.length > 10) failedTexts.push(clean)
               }
             } catch {
               /* best effort */
@@ -2665,7 +2671,6 @@ async function agentWaitForTiles(
   const firstImageMs = Math.max(20_000, selNum('agentFirstImageMs', 150_000))
   const firstImageDeadline = Date.now() + firstImageMs
   const waitStartedAt = Date.now()
-  let lastTouch = 0
   for (;;) {
     if (job.stopped) return { ok: [], broken: [], all: [], dead: false } // watchdog/external stop — exit NOW
     const snap = await agentScrollCollect(page, { knownSrcs: known, wantFresh: want })
@@ -2673,6 +2678,13 @@ async function agentWaitForTiles(
     const ok = fresh.filter((t) => t.status === 'ok')
     const broken = fresh.filter((t) => t.status === 'broken')
     const pending = fresh.length - ok.length - broken.length
+    // FEED THE WATCHDOG ON EVERY WALK: each agentScrollCollect is REAL WORK
+    // (a full virtual-scroll walk of the live grid — up to 26s on a large
+    // project). The old 30s-gap touch rule starved during long walks and the
+    // scheduler's stall watchdog killed LIVE batches as "engine silent"
+    // (live-observed: batch 2 died at 150s mid-retry while 20 images were
+    // captured).
+    if (jobId) q.touchJobProgress(jobId)
     if (fresh.length >= want && pending === 0) return { ok, broken, all: fresh }
     if (Date.now() > deadline) return { ok, broken, all: fresh } // capture what landed; retry the rest
     if (fresh.length === 0) {
@@ -2692,11 +2704,6 @@ async function agentWaitForTiles(
       }
     }
 
-    const now = Date.now()
-    if (jobId && now - lastTouch > 30_000) {
-      lastTouch = now
-      q.touchJobProgress(jobId) // the batch is ALIVE — feed the watchdog
-    }
     await sleep(pollMs)
   }
 }
