@@ -46,6 +46,12 @@ export function mirrorToAutopilot(
   const imageJob = job.live.images.jobId ? getFlowImageJob(job.live.images.jobId) : undefined
   if (!imageJob) return
   job.live.images.status = imageJob.status
+  // ACTUAL source tracking (owner complaint 2026-09): a flow run that was
+  // explicitly converted to the photo engine (autoFallback ON) must be
+  // REPORTED as 'search' — the UI grids/labels then say "real photos", not
+  // the lie "images generated / received from Google Flow" over a grid of
+  // stock photos. Pure flow runs and search runs are unchanged.
+  job.live.images.source = imageJob.mode === 'search' ? 'search' : 'flow'
   job.live.images.total = imageJob.total
   job.live.images.completed = imageJob.completed
   job.live.images.failed = imageJob.failed

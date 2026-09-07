@@ -596,10 +596,12 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           //     (plain service call — no bridge, no Google login). This is the
           //     fully hands-off fast path.
           //   • flow mode → the Flow Bridge engine when the bridge is online +
-          //     logged in; otherwise (HANDS-OFF GUARANTEE) the run falls back
-          //     to the Google Images fetch engine so it STILL finishes and the
-          //     upload still fires at the exact scheduled time (best-effort,
-          //     silent — the pause UI / manual handoff remain as backups).
+          //     logged in. STRICT MODE (owner rule 2026-09): when the bridge
+          //     is not connected, the run STAYS PAUSED and waits for the
+          //     one-time Google Flow connection — it is NEVER silently
+          //     converted to real photos. The pause UI shows the connect
+          //     card; the browser-side auto-start + the recovery watchdog
+          //     resume the AI engine the moment the session is ready.
           try {
             if (isSearch) {
               const auto = await startSearchAuto(job.id)
@@ -611,12 +613,24 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
               if (auto.ok) {
                 console.log(`[autopilot ${job.id}] Flow-auto engine started server-side`)
               } else {
-                // The Flow engine refused (bridge offline / not logged in / …)
-                // → hands-off photo fallback (unless disabled in settings).
+                // The Flow engine refused (bridge offline / not logged in / …).
+                // STRICT default: photo fallback is OFF — the run waits for
+                // the Google Flow connection (honest label, no mode change).
                 const fb = await tryFlowFallback(job.id, auto.error ?? 'Flow engine unavailable')
-                console.log(
-                  `[autopilot ${job.id}] ${fb.ok ? 'FALLBACK engaged — Google Images fetch engine started (real photos finish this run)' : `Fallback unavailable: ${fb.error}`}`
-                )
+                if (fb.ok) {
+                  console.log(
+                    `[autopilot ${job.id}] FALLBACK engaged — Google Images fetch engine started (real photos finish this run — autoFallback is explicitly ON)`
+                  )
+                } else {
+                  console.log(
+                    `[autopilot ${job.id}] STRICT AI MODE — run stays paused for Google Flow: ${fb.error}`
+                  )
+                  job.live.images.currentLabel = `Waiting for Google Flow — connect once to resume (strict AI mode: this video uses only AI images). ${auto.error ?? ''}`.slice(0, 240)
+                  logOfficeEvent(job, 'images', 'info',
+                    'AI images are waiting — the Google Flow session is not connected. Connect Google Flow once (about 2 minutes) and this run continues by itself. Strict mode: no real photos are ever substituted.'
+                  )
+                  void persistRunNow(job)
+                }
               }
             }
           } catch {

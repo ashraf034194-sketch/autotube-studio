@@ -234,8 +234,9 @@ export async function bridgeBatchStatus(): Promise<BridgeBatchStatus> {
 // ── V2 scalable queue (Task 35 — the 10k-user surface) ─────────────────────
 // The bridge's persistent SQLite queue: enqueue is O(1) (never blocks on a
 // browser — the old 120s fetch + AbortSignal pattern is gone), jobs survive
-// bridge restarts, and a stall watchdog fails stuck batches honestly so
-// autoFallback can finish the video with real photos.
+// bridge restarts, and a stall watchdog fails stuck batches honestly so the
+// run surfaces the exact failure (strict AI mode default: the run waits for
+// reconnection; autoFallback only finishes it when explicitly enabled).
 
 export interface BridgeV2BatchResult {
   ok: boolean

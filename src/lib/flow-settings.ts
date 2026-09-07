@@ -1,10 +1,14 @@
 // ── Flow settings (db/flow-settings.json) ───────────────────────────────────
 //
-// ONE user-facing toggle today: autoFallback (default ON) — the hands-off
-// guarantee. When a FLOW-source run pauses for images and the Flow Bridge
-// is not logged in (or offline), the pipeline silently falls back to the
-// Google-photos search engine so the video STILL finishes and the upload
-// still fires at the exact scheduled time.
+// ONE user-facing toggle today: autoFallback (default OFF — STRICT AI MODE,
+// owner rule 2026-09: "agur flow ma images banany ka bola gia tha to strict
+// flow hi use hona chaye tha na k real photo"). When a FLOW-source run pauses
+// for images and the Flow Bridge is not logged in (or offline), the run
+// STAYS PAUSED and waits for the one-time Google Flow connection — it is
+// NEVER silently converted to the real-photos search engine. The user can
+// explicitly re-enable the old hands-off photo fallback here, but the
+// default is strict: the images in a Flow video are AI images or the run
+// honestly waits.
 //
 // Persisted as a tiny JSON file (the Prisma/SQLite layer is reserved for
 // the upload scheduler — a boolean toggle does not need a table). Read
@@ -14,12 +18,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 export interface FlowSettings {
-  /** When ON (default), a Flow run whose bridge session is unavailable
-   *  silently finishes with real Google photos. */
+  /** When ON, a Flow run whose bridge session is unavailable silently
+   *  finishes with real Google photos. DEFAULT OFF (strict AI mode) — a
+   *  Flow video uses AI images or waits for the Flow session. */
   autoFallback: boolean
 }
 
-const DEFAULTS: FlowSettings = { autoFallback: true }
+const DEFAULTS: FlowSettings = { autoFallback: false }
 
 const FILE = path.join(process.cwd(), 'db', 'flow-settings.json')
 

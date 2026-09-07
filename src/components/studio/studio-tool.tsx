@@ -314,7 +314,8 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
   // ── Flow session honesty poll (12s, flow variant only) ──
   // true ONLY when the bridge is up in real mode AND logged in. Anything
   // else (offline, needs-login, unknown) → the honest amber banner under the
-  // hero: runs still finish with real photos and still upload on time.
+  // hero: STRICT AI MODE — runs wait for the Google Flow connection (real
+  // photos are never substituted without an explicit opt-in).
   const [flowSessionReady, setFlowSessionReady] = useState<boolean | null>(null)
 
   const isRunning = snap === null ? false : snap.status === 'running'
@@ -724,9 +725,10 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
         </motion.section>
 
         {/* Honest amber banner — the AI session is unavailable right now
-            (Flow variant only). Runs still finish with real photos and still
-            upload at the exact scheduled time; the connect card below is the
-            one-time fix. Open to everyone — no admin gating. */}
+            (Flow variant only). STRICT AI MODE (owner rule 2026-09): runs
+            STAY PAUSED and wait for the one-time Google Flow connection —
+            real photos are never silently substituted. Open to everyone —
+            no admin gating. */}
         {variant === 'flow' && flowSessionReady === false && (
           <motion.div
             initial={{ opacity: 0, y: 8 }}
@@ -738,10 +740,11 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
             <p className="flex items-start gap-2">
               <ImageIcon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <span>
-                <strong className="font-semibold">AI images are paused right now.</strong>{' '}
-                The Google studio session ended — new videos finish with real photos
-                instead and still upload at the exact scheduled time. Reconnect below
-                (one-time, ~2 minutes).
+                <strong className="font-semibold">The Google Flow session is not connected.</strong>{' '}
+                Strict AI mode: a video started here uses <em>only AI images</em> — it waits
+                for the connection instead of switching to real photos. Connect below
+                (one-time, ~2 minutes); any paused run resumes by itself the moment it is
+                connected.
               </span>
             </p>
           </motion.div>
@@ -1741,7 +1744,7 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                                   slots={snap.live.images.slots}
                                   total={snap.live.images.total}
                                   completed={snap.live.images.completed}
-                                  source={snap.settings.imageSource}
+                                  source={snap.live.images.source ?? snap.settings.imageSource}
                                 />
                               )}
                           </div>
@@ -3209,14 +3212,26 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
   // excluded — test generation only starts from an explicit click. Note the
   // orchestrator ALSO tries to start the engine server-side the moment a run
   // pauses, so this is a browser-side safety net, not the only trigger.
+  // STRICT-MODE RESUME: an ERROR/STOPPED/PARTIAL engine shell (dead session,
+  // unfinished slots) also auto-restarts once the bridge is logged in again —
+  // the run resumes from its pending slots without a click. 'completed' shells
+  // are done (nothing pending) and are excluded.
   useEffect(() => {
     if (!autoStart || autoStartedRef.current) return
-    if (autoStatus !== 'none') return
+    if (
+      autoStatus !== 'none' &&
+      autoStatus !== 'error' &&
+      autoStatus !== 'stopped' &&
+      autoStatus !== 'partial'
+    ) {
+      return
+    }
+    if (auto?.fallback) return // a live photo-fallback run owns the run — leave it
     if (readyForAuto) {
       autoStartedRef.current = true
       void startAuto(true)
     }
-  }, [autoStart, autoStatus, readyForAuto, startAuto])
+  }, [autoStart, autoStatus, auto?.fallback, readyForAuto, startAuto])
 
   const onFrameClick = (e: React.MouseEvent<HTMLImageElement>) => {
     const rect = e.currentTarget.getBoundingClientRect()
@@ -3313,9 +3328,9 @@ function FlowBridgePanel({ snap }: { snap: AutopilotSnapshot }) {
               </div>
               <GoogleSigninMethods />
               {/* The open, simple connect path — cookie paste. During a paused
-                  run the fallback may already be fetching real photos; this
-                  is how the AI session comes back for the NEXT run (or the
-                  manual handoff below still works). */}
+                  run the run STAYS PAUSED in strict mode (no photo
+                  substitution); connecting here brings the AI session back
+                  and the CURRENT run resumes automatically. */}
               <ConnectFlowStudio />
               <Button
                 type="button"

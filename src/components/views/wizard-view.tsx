@@ -1304,7 +1304,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       </li>
                       <li className="flex items-start gap-2">
                         <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
-                        Finishes with real photos if the AI studio is busy — video always completes
+                        Strict AI mode — the video waits for the AI studio, never switches to real photos
                       </li>
                     </ul>
                     {/* Live AI-studio status pill */}
@@ -1322,7 +1322,7 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       ) : (
                         <span className="inline-flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-500">
                           <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
-                          AI studio paused — videos finish with real photos automatically
+                          AI studio not connected — connect once, runs wait for it
                         </span>
                       )}
                     </div>

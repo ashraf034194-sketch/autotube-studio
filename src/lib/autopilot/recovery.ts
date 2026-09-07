@@ -238,7 +238,52 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
   if (Date.now() - st.lastProgressAt < STALL_MS) return // not stalled long enough
   if (st.kicks >= MAX_AUTO_KICKS) return // kicked twice already — the mirrored error explains the pause
 
-  // Is an engine run actually alive? (search engine: searchAutoRuns)
+  // ── STRICT MODE (owner rule 2026-09): a FLOW-source run must NEVER be
+  // handed to the real-photo search engine by this watchdog — that was a
+  // 5th silent-fallback path that bypassed the autoFallback gate entirely
+  // (a Flow run stalled >3min woke up as random real photos). For flow
+  // runs the only valid re-kick is the FLOW engine itself, and ONLY when
+  // the bridge is actually connected + logged in (startFlowAuto validates
+  // that itself). When the bridge is not ready the run stays honestly
+  // paused — "connect Google Flow once" — and the browser-side auto-start
+  // resumes it the moment the session returns.
+  const isFlowRun = job.settings?.imageSource === 'flow'
+  try {
+    if (isFlowRun) {
+      const flowAuto = await import('@/lib/autopilot/flow-auto')
+      const engineRun = flowAuto.getFlowAutoRun(job.id)
+      if (engineRun && (engineRun.status === 'running' || engineRun.status === 'starting')) {
+        st.lastProgressAt = Date.now() // engine is alive — the batch ladder is just slow
+        watchState.set(job.id, st)
+        return
+      }
+      st.kicks++
+      st.lastProgressAt = Date.now() // give the re-kick a fresh stall window
+      watchState.set(job.id, st)
+      const imageJobId = job.live?.images?.jobId
+      const pending = (job.live?.images?.slots ?? []).filter((s) => s.status === 'pending').length
+      if (!imageJobId || pending === 0) return
+      const res = await flowAuto.startFlowAuto(job.id)
+      if (res.ok) {
+        log(
+          `watchdog re-kicked the FLOW engine for ${job.id} (${pending} slot(s) pending, kick #${st.kicks})${res.alreadyRunning ? ' — engine was already running' : ''} (strict mode: AI images only)`
+        )
+      } else {
+        // Honest pause — the bridge is not connected. No photo engine, ever.
+        log(
+          `watchdog: flow run ${job.id} stays paused (strict AI mode) — ${res.error ?? 'bridge not ready'}`
+        )
+      }
+      return
+    }
+  } catch (err) {
+    log(
+      `watchdog flow kick failed for ${job.id}: ${err instanceof Error ? err.message : String(err)}`
+    )
+    return
+  }
+
+  // search-source runs (and ONLY search runs) may re-kick the photo engine.
   try {
     const searchAuto = await import('@/lib/autopilot/search-auto')
     const engineRun = searchAuto.getSearchAutoRun(job.id)

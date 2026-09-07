@@ -711,20 +711,55 @@ export async function GET(req: NextRequest) {
  *  short black hair, red windbreaker…" → "young explorer short black hair
  *  red windbreaker". Empty input → empty string (lock off).
  *  EXPORTED — the flow→search fallback (flow-auto.ts) re-anchors its fresh
- *  queries with the SAME compaction so the lock behaves identically. */
+ *  queries with the SAME compaction so the lock behaves identically.
+ *
+ *  OWNER-COMPLAINT FIX (2026-09, "kon c images otha k add kar din"): the box
+ *  is also used for STYLE directives ("STYLE LOCK — apply to every image
+ *  without exception: 2D flat cartoon, midnight blue…"). The old blind
+ *  first-8-words take turned that into the garbage prefix "style lock apply
+ *  to every image without" — poisoning EVERY query into random photos
+ *  (flowers, statues, cars…). Two guards now: (1) instruction/meta words are
+ *  filtered like filler, and (2) when the text contains a colon, the
+ *  concrete descriptors AFTER the last meaningful colon win (that is where
+ *  style/character content lives after an instruction prefix). */
 export function characterSearchTerms(description: string): string {
   const FILLER = new Set([
     'a', 'an', 'the', 'with', 'and', 'of', 'in', 'on', 'wearing', 'wears',
     'always', 'same', 'who', 'that', 'very', 'his', 'her', 'their', 'has',
     'have', 'same-face', '—', '-', ',', '.', 'e.g', 'eg', 'is', 'are'
   ])
-  return description
-    .replace(/[,;.:—–-]+/g, ' ')
-    .split(/\s+/)
-    .map((w) => w.trim().toLowerCase())
-    .filter((w) => w.length > 1 && !FILLER.has(w))
-    .slice(0, 8)
-    .join(' ')
+  // Instruction/meta vocabulary — never part of a visual search query.
+  const META = new Set([
+    'style', 'styles', 'lock', 'locked', 'apply', 'applied', 'every',
+    'image', 'images', 'picture', 'pictures', 'photo', 'photos', 'without',
+    'exception', 'exceptions', 'must', 'never', 'use', 'used', 'using',
+    'character', 'characters', 'strictly', 'strict', 'mandatory',
+    'required', 'require', 'rule', 'rules', 'prompt', 'prompts',
+    'description', 'vibe', 'dna', 'all', 'each', 'please', 'make', 'makes',
+    'generate', 'generated', 'follow', 'following', 'ensure', 'exactly',
+    'consistently', 'consistent', 'describe', 'describes', 'described',
+    'theme', 'aesthetic', 'keep', 'kept', 'turn', 'into', 'render', 'draw',
+    'paint', 'wajib', 'zaroori', 'applyed'
+  ])
+  const extract = (text: string): string[] =>
+    text
+      .replace(/[,;.:—–-]+/g, ' ')
+      .split(/\s+/)
+      .map((w) => w.trim().toLowerCase())
+      .filter((w) => w.length > 1 && !FILLER.has(w) && !META.has(w))
+
+  // Instruction prefixes end at a colon — the concrete content follows. Try
+  // each colon-tail from the LAST colon backwards and keep the first tail
+  // that still yields a real term list; a plain character description has
+  // no colon and passes straight through.
+  const segments = description.split(':')
+  if (segments.length > 1) {
+    for (let i = segments.length - 1; i > 0; i--) {
+      const terms = extract(segments.slice(i).join(':'))
+      if (terms.length >= 3) return terms.slice(0, 8).join(' ')
+    }
+  }
+  return extract(description).slice(0, 8).join(' ')
 }
 
 async function processJob(

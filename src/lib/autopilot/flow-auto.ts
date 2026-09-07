@@ -24,6 +24,7 @@ import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
 import { getFlowSettings } from '@/lib/flow-settings'
 import { extractKeywordPairs } from '@/lib/keywords-local'
+import { STAGE_LABELS_SEARCH } from '@/lib/autopilot/types'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
 import {
   callRoute,
@@ -199,15 +200,15 @@ export async function startFlowAuto(
     }
   }
 
-  // LOGIN GATE (the hands-off guarantee): a bridge that is UP but not logged
-  // into Google Flow must NOT grind through per-slot failures — reject here so
-  // the callers (orchestrator autostart + /api/flow-bridge/auto POST) engage
-  // the real-photos fallback immediately. Simulation mode needs no login.
+  // LOGIN GATE (strict AI mode): a bridge that is UP but not logged
+  // into Google Flow must NOT grind through per-slot failures — reject
+  // here so the callers keep the run HONESTLY PAUSED for the one-time
+  // Google Flow connection. Simulation mode needs no login.
   if ((status.mode ?? 'real') !== 'simulation' && status.loginState !== 'ready') {
     return {
       ok: false,
       error:
-        'Google login required — the AI studio is not connected right now. Connect Google Flow (one-time), or this run can finish with real photos instead.'
+        'Google login required — the AI studio is not connected right now. Connect Google Flow once (about 2 minutes) and this run resumes automatically. Strict AI mode: real photos are never substituted.'
     }
   }
 
@@ -424,8 +425,9 @@ async function startBatchEngine(
       // but ZERO images have landed since execution started. Older bridges
       // keep touching progress while scrolling forever; without this guard
       // the watcher sits through its whole (hours-long, scaled) budget for
-      // a dead session. Cut it short → the session-ended error → the
-      // hands-off photo fallback finishes the video.
+      // a dead session. Cut it short → the session-ended error → strict
+      // mode keeps the run honestly paused for reconnection (or, when the
+      // user explicitly enabled autoFallback, the photo engine finishes).
       const phase = bst.phase ?? ''
       if (phase === 'starting' || phase === 'submitting' || phase === 'collecting') {
         if (activeSince === null) activeSince = Date.now()
@@ -440,10 +442,10 @@ async function startBatchEngine(
       ) {
         run.status = 'error'
         run.lastError =
-          'The Flow session ended or generation stalled — reconnect Google Flow (this run can finish with real photos).'
+          'The Flow session ended or generation stalled — reconnect Google Flow to resume (strict AI mode: this run waits for AI images).'
         log(
           run,
-          `ZERO images after ${Math.round(ZERO_PRODUCT_MS / 60_000)} minutes of execution — the Flow session is dead; the photo engine will finish this run.`
+          `ZERO images after ${Math.round(ZERO_PRODUCT_MS / 60_000)} minutes of execution — the Flow session is dead; the run stays paused for reconnection.`
         )
         break
       }
@@ -507,10 +509,11 @@ async function startBatchEngine(
             run.status = 'error'
             log(run, `Batch died — ${bst.error}`)
           } else if ((bst.stalled === true || bst.phase === 'stalled') && run.doneCount === 0) {
-            // Watchdog stall with ZERO images — phrase it so the hands-off
-            // photo fallback engages (the never-fail guarantee).
+            // Watchdog stall with ZERO images — honest strict-mode phrasing:
+            // reconnect to resume (autoFallback only engages when the user
+            // explicitly turned it back on).
             run.lastError =
-              'The Flow session ended or generation stalled — reconnect Google Flow (this run can finish with real photos).'
+              'The Flow session ended or generation stalled — reconnect Google Flow to resume (strict AI mode: this run waits for AI images).'
             run.status = 'error'
             log(run, `Batch stalled with zero images — ${bst.error}`)
           }
@@ -521,7 +524,7 @@ async function startBatchEngine(
 
     if (queued.length > 0 ? resolved.size >= queued.length : resolved.size >= items.length) break // every queued item accounted for
     if (Date.now() > deadline) {
-      log(run, 'Batch deadline reached — unresolved slots stay pending (real photos can cover them).')
+      log(run, 'Batch deadline reached — unresolved slots stay pending.')
       break
     }
     await sleep(1500)
@@ -659,7 +662,7 @@ async function worker(run: FlowAutoRun): Promise<void> {
           if ((stLogin.mode ?? 'real') !== 'simulation' && stLogin.loginState !== 'ready') {
             run.status = 'error'
             run.lastError =
-              'Google login required — the AI studio session ended mid-run. The remaining slots can finish with real photos.'
+              'Google login required — the AI studio session ended mid-run. Reconnect Google Flow once and this run resumes automatically (strict AI mode: real photos are never substituted).'
             break
           }
         }
@@ -704,20 +707,22 @@ async function worker(run: FlowAutoRun): Promise<void> {
         log(run, `Stopped — ${completed}/${total} images were generated. Press "Assemble video" or restart auto-generation.`)
       } else if (completed > 0) {
         run.status = 'partial'
-        log(run, `${completed}/${total} AI images generated — handing the remaining slots to the photo engine (automatic).`)
+        log(run, `${completed}/${total} AI images generated — the run waits for reconnection (strict AI mode) or manual handoff.`)
       } else {
         run.status = 'error'
         if (!run.lastError) run.lastError = 'No images were generated.'
       }
     }
 
-    // ── HANDS-OFF FALLBACK (login death OR unfinished slots) ───────────────
-    // Whatever went wrong (session died, Flow UI changed, generation keeps
-    // failing), the video must still finish and upload at the EXACT scheduled
-    // time: the remaining slots are handed to the Google-photos engine
-    // (flow-settings autoFallback, default ON). Slots the engine marked
-    // 'error' are reset to pending first — the photo engine walks pending
-    // slots only. Runs the user stopped deliberately are left alone.
+    // ── FALLBACK (login death OR unfinished slots) — EXPLICIT OPT-IN ONLY ──
+    // STRICT AI MODE (owner rule 2026-09, default): whatever went wrong
+    // (session died, Flow UI changed, generation keeps failing), the run
+    // STAYS PAUSED for the Google Flow connection — real photos are NEVER
+    // substituted silently. Only when the user EXPLICITLY re-enabled
+    // autoFallback (db/flow-settings.json) are the remaining slots handed
+    // to the Google-photos engine. Slots the engine marked 'error' are
+    // reset to pending first — the photo engine walks pending slots only.
+    // Runs the user stopped deliberately are left alone.
     if (
       !run.fallbackTried &&
       ((run.status === 'error' &&
@@ -727,50 +732,23 @@ async function worker(run: FlowAutoRun): Promise<void> {
         run.status === 'partial')
     ) {
       run.fallbackTried = true
-      log(
-        run,
-        'AI studio could not finish every image — completing the rest with real photos so the video still uploads on time.'
-      )
-      // Rex narrates the switch on the office floor (the owner watched a
-      // dead Flow session grind silently for 10+ minutes with zero
-      // feedback — the office feed must tell this story honestly).
       const jobForOffice = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
-      if (jobForOffice) {
-        logOfficeEvent(
-          jobForOffice,
-          'images',
-          'info',
-          run.doneCount > 0
-            ? `AI studio stopped making progress after ${run.doneCount} image(s) — switching the remaining slots to real Google photos so the video still finishes.`
-            : 'AI studio made no progress (the Flow session ended or hit its quota) — switching to real Google photos so the video still finishes.'
-        )
-      }
+      const reason =
+        run.status === 'partial'
+          ? 'some AI images could not be generated'
+          : (run.lastError ?? 'the AI studio stopped mid-run').slice(0, 90)
       try {
-        const imageJob2 = getFlowImageJob(run.imageJobId)
-        if (imageJob2) {
-          for (const slot of imageJob2.slots) {
-            if (slot.status === 'error') {
-              slot.status = 'pending'
-              slot.error = undefined
-            }
-          }
-        }
-        const reason =
-          run.status === 'partial'
-            ? 'some AI images could not be generated'
-            : (run.lastError ?? 'the AI studio stopped mid-run').slice(0, 90)
         const fb = await tryFlowFallback(run.autopilotId, reason)
         if (fb.ok) {
           run.status = 'stopped'
           run.lastError = null
-          log(run, 'Photo engine took over — the remaining slots are being filled with real photos.')
-          const jobForOffice2 = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
-          if (jobForOffice2) {
+          log(run, 'Photo engine took over (autoFallback explicitly ON) — the remaining slots are being filled with real photos.')
+          if (jobForOffice) {
             logOfficeEvent(
-              jobForOffice2,
+              jobForOffice,
               'images',
               'info',
-              'Photo engine took over — real Google photos are downloading for the remaining slots.'
+              'Photo engine took over (autoFallback is explicitly ON for this studio) — real Google photos are downloading for the remaining slots.'
             )
           }
           // The SEARCH run is now the live engine — drop this flow-run shell
@@ -778,10 +756,28 @@ async function worker(run: FlowAutoRun): Promise<void> {
           // run (with the honest "finishing with real photos" badge) instead.
           flowAutoRuns.delete(run.autopilotId)
         } else {
-          log(run, `Fallback unavailable: ${fb.error}`)
+          // STRICT MODE (the default): no photo substitution — the run waits
+          // for the Google Flow session. Honest narration everywhere; the
+          // browser-side auto-start + recovery watchdog resume the AI engine
+          // the moment the bridge is logged in again.
+          log(
+            run,
+            'Strict AI mode — the run stays paused for the Google Flow session. Connect Google Flow once and it resumes automatically (no real photos are substituted).'
+          )
+          if (jobForOffice) {
+            logOfficeEvent(
+              jobForOffice,
+              'images',
+              'info',
+              run.doneCount > 0
+                ? `The AI studio stopped after ${run.doneCount} image(s) — this run is waiting for the Google Flow session to come back (strict AI mode: only AI images). Connect once and it resumes by itself.`
+                : 'The AI studio session is not connected — this run is waiting for Google Flow (strict AI mode: only AI images). Connect once and it resumes by itself.'
+            )
+            jobForOffice.live.images.currentLabel = `Waiting for Google Flow — ${reason} (strict AI mode: only AI images; reconnect to resume)`.slice(0, 240)
+          }
         }
       } catch (err) {
-        log(run, `Fallback failed: ${err instanceof Error ? err.message : String(err)}`)
+        log(run, `Fallback check failed: ${err instanceof Error ? err.message : String(err)}`)
       }
     }
   } catch (err) {
@@ -801,23 +797,32 @@ async function worker(run: FlowAutoRun): Promise<void> {
   }
 }
 
-// ── Hands-off fallback: Flow run → real-photo search engine ────────────────
+// ── Opt-in fallback: Flow run → real-photo search engine ────────────────────
 //
-// The user's guarantee: a FLOW-source run whose bridge is not logged in (or
-// offline) must STILL finish on its own. tryFlowFallback converts the run's
-// image job IN PLACE to search mode — keywords are extracted LOCALLY from the
-// SAME script chunks, slots stay untouched (pending slots get real photos;
-// already-done AI slots stay) — then starts the Google-photos fetch engine
-// (src/lib/autopilot/search-auto.ts). The video still assembles and the
-// upload still fires at the exact scheduled time. Gated by the autoFallback
-// setting (db/flow-settings.json, default ON).
+// STRICT AI MODE (owner rule 2026-09, default OFF): a FLOW-source run whose
+// bridge is not logged in (or offline) STAYS PAUSED and waits for the
+// Google Flow connection — it is NEVER silently converted. tryFlowFallback
+// only runs when the user EXPLICITLY re-enabled autoFallback
+// (db/flow-settings.json). It converts the run's image job IN PLACE to
+// search mode. CRITICAL (owner complaint "kon c images otha k add kar
+// din"): the per-slot queries are derived from the ALREADY-WRITTEN,
+// script-relevant AI PROMPTS (each prompt describes its exact scene —
+// "a minimalist stickman figure observing the most exciting bet…"), NOT
+// from a fresh generic keyword re-extraction that loses the script's
+// meaning and fetches random stock photos. Slots stay untouched (pending
+// slots get real photos; already-done AI slots stay). The character lock
+// is re-anchored onto every query. Then the Google-photos fetch engine
+// (src/lib/autopilot/search-auto.ts) starts.
 export async function tryFlowFallback(
   autopilotId: string,
   reason: string
 ): Promise<{ ok: boolean; error?: string; fallback?: boolean }> {
   const settings = getFlowSettings()
   if (!settings.autoFallback) {
-    return { ok: false, error: `${reason} (photo fallback disabled in settings)` }
+    return {
+      ok: false,
+      error: `${reason} — strict AI mode is ON (default): this run waits for the Google Flow connection instead of using real photos. Connect Google Flow once and it resumes automatically.`
+    }
   }
 
   const job = getAutopilotJob(autopilotId)
@@ -829,47 +834,88 @@ export async function tryFlowFallback(
   const imageJob = getFlowImageJob(job.live.images.jobId)
   if (!imageJob) return { ok: false, error: 'The image job expired — nothing to fall back on.' }
 
-  // CONVERT the flow image job to search mode IN PLACE. Slots stay untouched
-  // — pending slots will be filled by the search engine, already-done AI
-  // slots stay. Keywords come from the same chunks (script-anchored); when a
-  // legacy job has no chunks, the existing prompts are used as the source so
-  // every slot still gets a keyword.
-  const is4k = job.settings.resolution === '4k'
-  const chunkSource = (imageJob.chunks?.length
-    ? imageJob.chunks
-    : imageJob.prompts.map((p) => ({ text: p }))
-  ).map((c) => ({ text: c.text }))
-  const kw = extractKeywordPairs(chunkSource)
+  // Slots the engine marked 'error' are reset to pending first — the photo
+  // engine walks pending slots only (moved here from the worker caller so
+  // strict mode never even touches the slots).
+  for (const slot of imageJob.slots) {
+    if (slot.status === 'error') {
+      slot.status = 'pending'
+      slot.error = undefined
+    }
+  }
 
-  // CHARACTER LOCK survives the fallback (owner rule): the run stays bound
-  // to the user's described character — the fresh search queries are
-  // re-anchored to it exactly like a search-mode job from the start.
+  // ── SCRIPT-RELEVANT QUERIES (owner complaint fix) ──────────────────────
+  // The flow job already carries one full image prompt per slot, each
+  // anchored to its exact narration chunk and written with the run's style
+  // DNA + character lock. Compacting THOSE into short search queries keeps
+  // the photos on-topic. The generic chunk-keyword extraction is only a
+  // fallback for legacy jobs with no prompts.
+  const is4k = job.settings.resolution === '4k'
   const lockTerms = imageJob.characterPrompt
     ? characterSearchTerms(imageJob.characterPrompt)
     : ''
+
+  let primaries: string[]
+  let alternates: string[]
+  let characters: string[]
+  let querySource: 'ai-prompts' | 'chunk-keywords'
+  if (imageJob.prompts.length > 0 && imageJob.prompts.every((p) => p.trim().length > 0)) {
+    querySource = 'ai-prompts'
+    // Each AI prompt → a compact photo query: cut the style suffix (the part
+    // after the first comma is usually the style/lighting tail), keep the
+    // concrete subject words. The engine call compacts further per query.
+    primaries = imageJob.prompts.map((p) => promptToSearchQuery(p))
+    alternates = imageJob.prompts.map((p) => {
+      const second = p.split(/,|;/)[1]?.trim()
+      return second ? promptToSearchQuery(second) : `${promptToSearchQuery(p)} photo`
+    })
+    // Characters are still re-derived from the chunks (person-first, B2/B11)
+    // so the character-first ladder keeps working.
+    const chunkSource = (imageJob.chunks?.length
+      ? imageJob.chunks
+      : imageJob.prompts.map((p) => ({ text: p }))
+    ).map((c) => ({ text: c.text }))
+    characters = extractKeywordPairs(chunkSource).characters
+  } else {
+    querySource = 'chunk-keywords'
+    const chunkSource = (imageJob.chunks?.length
+      ? imageJob.chunks
+      : imageJob.prompts.map((p) => ({ text: p }))
+    ).map((c) => ({ text: c.text }))
+    const kw = extractKeywordPairs(chunkSource)
+    primaries = kw.primaries
+    alternates = kw.alternates
+    characters = kw.characters
+  }
 
   imageJob.mode = 'search'
   imageJob.targetWidth = is4k ? 3840 : 1920
   imageJob.targetHeight = is4k ? 2160 : 1080
   imageJob.prompts = lockTerms
-    ? kw.primaries.map((q) => `${lockTerms} ${q}`.slice(0, 200))
-    : kw.primaries
+    ? primaries.map((q) => `${lockTerms} ${q}`.slice(0, 200))
+    : primaries
   imageJob.altPrompts = lockTerms
-    ? kw.alternates.map((q) => `${lockTerms} ${q}`.slice(0, 200))
-    : kw.alternates
-  // AUDIT fix (B11): re-derive characters from the fresh extraction — the
-  // old flow-stage list (script-title phrases like "Hidden Electricity"
-  // detected as "characters") previously survived the conversion and kept
-  // poisoning the fallback ladder. The fresh list is person-first (B2).
-  imageJob.characters = kw.characters
+    ? alternates.map((q) => `${lockTerms} ${q}`.slice(0, 200))
+    : alternates
+  imageJob.characters = characters
   imageJob.currentLabel = lockTerms
-    ? `AI studio unavailable (${reason}) — finishing with real photos, every search still anchored to your described character`
+    ? `AI studio unavailable (${reason}) — finishing with real photos, every search anchored to your described character`
     : `AI studio unavailable (${reason}) — finishing with real Google photos`
   imageJob.status = 'awaiting'
 
+  // TRUTHFUL STAGE LABEL + LIVE SOURCE: the run's images stage must stop
+  // saying "Google Flow · image handoff" the moment the photo engine takes
+  // over — the UI stage rail, the desk cards and the snapshot grids then all
+  // report the real source ('search' → real photos).
+  const imagesStage = job.stages.find((s) => s.key === 'images')
+  if (imagesStage) {
+    imagesStage.label = STAGE_LABELS_SEARCH.images
+  }
+  job.live.images.source = 'search'
+
   console.log(
-    `[flow-auto ${autopilotId.slice(0, 8)}] FALLBACK — ${reason}: image job converted to search mode ` +
-      `(${kw.primaries.length} keyword pairs, target ${imageJob.targetWidth}×${imageJob.targetHeight}, ` +
+    `[flow-auto ${autopilotId.slice(0, 8)}] FALLBACK (autoFallback explicitly ON) — ${reason}: image job converted to search mode ` +
+      `(${querySource === 'ai-prompts' ? 'queries derived from the script-anchored AI prompts' : 'chunk keyword pairs'}, ${primaries.length} queries, target ${imageJob.targetWidth}×${imageJob.targetHeight}, ` +
       `${imageJob.completed}/${imageJob.total} AI images kept${lockTerms ? `, CHARACTER LOCK preserved ("${lockTerms}")` : ''}) — starting the real-photo engine.`
   )
 
@@ -884,4 +930,34 @@ export async function tryFlowFallback(
     return { ok: true, fallback: true }
   }
   return { ok: false, error: `${reason} — photo fallback also unavailable: ${res.error}` }
+}
+
+/** One AI image prompt → a short photo-search query (owner complaint fix:
+ *  random unrelated photos). Keeps the prompt's CONCRETE SUBJECT — the
+ *  words before the style tail (first comma / semicolon) — drops prompt
+ *  boilerplate ("cinematic", "photorealistic", "no text overlay", "no
+ *  watermark", color palettes…) and glue, and clips to 6 words. */
+const PROMPT_BOILERPLATE = new Set([
+  'a', 'an', 'the', 'of', 'with', 'and', 'in', 'on', 'at', 'into', 'by',
+  'cinematic', 'photorealistic', 'photoreal', 'realistic', 'style', 'styled',
+  'light', 'lighting', 'lit', 'mood', 'mood', 'composition', 'framing',
+  'shot', 'medium', 'wide', 'closeup', 'close', 'angle', 'palette',
+  'color', 'colors', 'colour', 'colours', 'tone', 'tones', 'deep', 'stark',
+  'soft', 'dramatic', 'text', 'overlay', 'watermark', 'no', 'noext', 'none',
+  'without', 'text', 'vector', 'art', 'illustration', 'drawing', 'flat',
+  '2d', '3d', 'render', 'rendering', 'scene', 'view', 'portrait', 'photo',
+  'photograph', 'image', 'picture', 'high', 'quality', 'detail', 'detailed',
+  'resolution', 'hd', '4k', '8k', 'background', 'front', 'side', 'full'
+])
+export function promptToSearchQuery(prompt: string): string {
+  // The subject lives before the first comma/semicolon; the tail is style.
+  const subject = prompt.split(/,|;/)[0] ?? prompt
+  const words = subject
+    .toLowerCase()
+    .replace(/[^a-z0-9\s']/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+  const kept = words.filter((w) => w.length > 2 && !PROMPT_BOILERPLATE.has(w))
+  const query = (kept.length >= 2 ? kept : words.filter((w) => w.length > 2)).slice(0, 6).join(' ')
+  return query.trim().length >= 3 ? query.trim() : prompt.slice(0, 60).trim()
 }

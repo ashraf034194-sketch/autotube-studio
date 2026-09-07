@@ -1148,7 +1148,9 @@ export function AgentOffice({ snap, now, aiPaused, aiChecking, demo }: AgentOffi
         {aiPaused && (
           <p className="mt-4 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] p-3 text-xs leading-relaxed text-amber-500">
             <Camera className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            The AI studio is paused — Rex finishes with real photos automatically, so nothing to do here.
+            The AI studio is not connected — this run is waiting for the Google Flow
+            session (strict AI mode: only AI images, no real-photo substitution).
+            Connect Google Flow once on the Flow page and it resumes by itself.
           </p>
         )}
         {aiChecking && (

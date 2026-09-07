@@ -69,6 +69,7 @@ export async function POST(req: NextRequest) {
   const imageJob = getFlowImageJob(job.live.images.jobId)
   if (imageJob) {
     job.live.images.status = imageJob.status
+    job.live.images.source = imageJob.mode === 'search' ? 'search' : 'flow'
     job.live.images.total = imageJob.total
     job.live.images.completed = imageJob.completed
     job.live.images.failed = imageJob.failed
@@ -86,11 +87,18 @@ export async function POST(req: NextRequest) {
   const filledFromNeighbor = imageJob?.slots.filter(
     (s) => (s as { reusedFrom?: number }).reusedFrom !== undefined
   ).length
+  // TRUTHFUL LABEL (owner complaint 2026-09): the label must reflect the
+  // ACTUAL image source — the imageJob's live mode, not the run's original
+  // setting. A flow-mode run that fell back to the photo engine (explicit
+  // autoFallback) used to report "210/210 images received from Google Flow"
+  // over a grid of random real photos — a lie. mode 'search' → real photos;
+  // mode 'flow' (manual upload or bridge) → Google Flow handoff.
+  const actualMode = imageJob?.mode ?? job.settings.imageSource
   finishStage(
     job,
     'images',
-    job.settings.imageSource === 'search'
-      ? `${total} images ready${filledFromNeighbor ? ` — ${filledFromNeighbor} reused a neighbor photo to stay narration-aligned` : ''} (every slot filled).`
+    actualMode === 'search'
+      ? `${total} real photos ready${filledFromNeighbor ? ` — ${filledFromNeighbor} reused a neighbor photo to stay narration-aligned` : ''} (every slot filled).`
       : `${total}/${total} images received from Google Flow — handoff complete.`
   )
 

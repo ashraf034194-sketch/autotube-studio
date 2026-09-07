@@ -29,11 +29,13 @@ export const dynamic = 'force-dynamic'
  * finished image into its slot, and — when every slot is filled — calls
  * flow-finish internally so video assembly resumes with zero clicks.
  *
- * HANDS-OFF GUARANTEE (Task 32): when the bridge is offline / not logged
- * in, starting instead falls back to the Google-photos search engine
- * (tryFlowFallback converts the paused image job in place), so the video
- * still finishes and the upload still fires at the exact scheduled time.
- * The GET then reports the fallback run with { fallback: true }.
+ * STRICT AI MODE (owner rule 2026-09, default): when the bridge is offline
+ * / not logged in, starting REFUSES with an honest error — the run stays
+ * paused for the one-time Google Flow connection and is NEVER silently
+ * converted to real photos. Only when the user explicitly re-enabled
+ * autoFallback does POST fall back to the Google-photos search engine
+ * (tryFlowFallback converts the paused image job in place); the GET then
+ * reports that run with { fallback: true }.
  */
 export async function GET(req: NextRequest) {
   // Session-gated: the studio bridge is for signed-in accounts only.
@@ -116,14 +118,15 @@ export async function POST(req: NextRequest) {
   if (bridgeReady) {
     const res = await startFlowAuto(autopilotId)
     if (res.ok) return NextResponse.json(res)
-    // The engine refused (bad state, prompts missing, …) — try the photo
-    // fallback before giving up.
+    // The engine refused (bad state, prompts missing, …) — strict default:
+    // honest 409 (the run waits). Photo fallback only when explicitly ON.
     const fb = await tryFlowFallback(autopilotId, res.error ?? 'The Flow engine failed to start')
     if (fb.ok) return NextResponse.json({ ...fb, fallback: true })
-    return NextResponse.json(fb, { status: 409 })
+    return NextResponse.json({ ok: false, error: fb.error }, { status: 409 })
   }
 
-  // Bridge offline or not logged in → hands-off photo fallback.
+  // Bridge offline or not logged in → STRICT: honest refusal (the run waits
+  // for the Google Flow connection). Photo fallback only when explicitly ON.
   const reason = !bs.ok || bs.offline ? 'Flow Bridge is offline' : 'Google login required'
   const fb = await tryFlowFallback(autopilotId, reason)
   if (fb.ok) return NextResponse.json({ ok: true, fallback: true })
