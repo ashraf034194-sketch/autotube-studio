@@ -218,6 +218,9 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
   const settings = safeJson<AutopilotSettings>(row.settings, {
     imageSource: 'search',
     scriptMode: 'asis',
+    // Character lock: older rows never stored this — revive with it OFF
+    // (empty = the run behaves exactly as it did before the field existed).
+    characterPrompt: '',
     voice: 'en-US-ChristopherNeural',
     speed: 1,
     visualStyle: 'cinematic',

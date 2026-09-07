@@ -83,6 +83,13 @@ export interface AutopilotSettings {
    *  'asis' = "Skip rewrite" — use the pasted script verbatim (no LLM calls,
    *  instant voiceover start). */
   scriptMode: ScriptMode
+  /** OPTIONAL CHARACTER PROMPT ("character lock", owner request). Empty = the
+   *  pipeline behaves as before (auto-detected script characters). When the
+   *  user fills it, it becomes BINDING: EVERY image of the run must feature
+   *  the SAME character/subject exactly as described — flow mode injects the
+   *  description verbatim into every image prompt (appearance may never
+   *  drift between prompts), search mode anchors every photo query to it. */
+  characterPrompt: string
   /** Edge-TTS neural voice id (validated by /api/voiceover). */
   voice: string
   /** Narration speed multiplier. */

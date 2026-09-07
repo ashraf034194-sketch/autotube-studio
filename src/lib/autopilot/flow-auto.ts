@@ -19,7 +19,7 @@
 // offline or not logged in, the run simply stays in 'awaiting_images' and
 // the manual handoff (copy prompts → generate in Flow → upload) still works.
 
-import { getFlowImageJob, saveFlowImage } from '@/app/api/images/route'
+import { characterSearchTerms, getFlowImageJob, saveFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
 import { getFlowSettings } from '@/lib/flow-settings'
@@ -841,23 +841,36 @@ export async function tryFlowFallback(
   ).map((c) => ({ text: c.text }))
   const kw = extractKeywordPairs(chunkSource)
 
+  // CHARACTER LOCK survives the fallback (owner rule): the run stays bound
+  // to the user's described character — the fresh search queries are
+  // re-anchored to it exactly like a search-mode job from the start.
+  const lockTerms = imageJob.characterPrompt
+    ? characterSearchTerms(imageJob.characterPrompt)
+    : ''
+
   imageJob.mode = 'search'
   imageJob.targetWidth = is4k ? 3840 : 1920
   imageJob.targetHeight = is4k ? 2160 : 1080
-  imageJob.prompts = kw.primaries
-  imageJob.altPrompts = kw.alternates
+  imageJob.prompts = lockTerms
+    ? kw.primaries.map((q) => `${lockTerms} ${q}`.slice(0, 200))
+    : kw.primaries
+  imageJob.altPrompts = lockTerms
+    ? kw.alternates.map((q) => `${lockTerms} ${q}`.slice(0, 200))
+    : kw.alternates
   // AUDIT fix (B11): re-derive characters from the fresh extraction — the
   // old flow-stage list (script-title phrases like "Hidden Electricity"
   // detected as "characters") previously survived the conversion and kept
   // poisoning the fallback ladder. The fresh list is person-first (B2).
   imageJob.characters = kw.characters
-  imageJob.currentLabel = `AI studio unavailable (${reason}) — finishing with real Google photos`
+  imageJob.currentLabel = lockTerms
+    ? `AI studio unavailable (${reason}) — finishing with real photos, every search still anchored to your described character`
+    : `AI studio unavailable (${reason}) — finishing with real Google photos`
   imageJob.status = 'awaiting'
 
   console.log(
     `[flow-auto ${autopilotId.slice(0, 8)}] FALLBACK — ${reason}: image job converted to search mode ` +
       `(${kw.primaries.length} keyword pairs, target ${imageJob.targetWidth}×${imageJob.targetHeight}, ` +
-      `${imageJob.completed}/${imageJob.total} AI images kept) — starting the real-photo engine.`
+      `${imageJob.completed}/${imageJob.total} AI images kept${lockTerms ? `, CHARACTER LOCK preserved ("${lockTerms}")` : ''}) — starting the real-photo engine.`
   )
 
   const res = await startSearchAuto(autopilotId)

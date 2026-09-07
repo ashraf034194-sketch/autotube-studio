@@ -635,6 +635,9 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     const settings: AutopilotSettings = {
       imageSource: look,
       scriptMode,
+      // Character lock lives in Flow Studio's dedicated box — the Create
+      // wizard keeps it off (empty = unlocked, default behavior).
+      characterPrompt: '',
       voice,
       speed,
       visualStyle: 'cinematic',

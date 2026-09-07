@@ -1406,6 +1406,8 @@ function mockSnapAt(tick: number): AutopilotSnapshot {
     settings: {
       imageSource: 'flow',
       scriptMode: 'rewrite',
+      // Mock demo run — character lock off.
+      characterPrompt: '',
       voice: 'en-US-AriaNeural',
       speed: 1,
       visualStyle: 'cinematic',

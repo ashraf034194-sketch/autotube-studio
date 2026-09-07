@@ -42,7 +42,8 @@ import {
   Key,
   ChevronRight,
   CalendarClock,
-  BadgeCheck
+  BadgeCheck,
+  UserRound
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
@@ -174,6 +175,8 @@ const IMAGE_SOURCE_OPTIONS: {
 const DEFAULT_SETTINGS: AutopilotSettings = {
   imageSource: 'flow',
   scriptMode: 'rewrite',
+  // Character lock: OFF by default — the dedicated box below turns it on.
+  characterPrompt: '',
   voice: 'en-US-ChristopherNeural',
   speed: 1.0,
   visualStyle: 'cinematic',
@@ -613,6 +616,9 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
   const estVoSeconds = Math.round((inputWords / 150) * 60)
   const estImages = Math.max(1, Math.round(estVoSeconds / 4))
   const tooShort = inputChars > 0 && inputChars < MIN_CHARS
+  /** Character lock is ARMED the moment the box has any non-blank text —
+   *  from that point the run treats it as binding (owner rule). */
+  const characterLockOn = settings.characterPrompt.trim().length > 0
 
   // ── Start the autopilot ──
   const startAutopilot = useCallback(async () => {
@@ -1086,6 +1092,80 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                     )}
                   </fieldset>
 
+                  {/* CHARACTER PROMPT (owner request) — its own dedicated box.
+                      OPTIONAL: empty = normal behavior. Filled = BINDING
+                      ("wajib"): every image of the run features this exact
+                      same character/subject, appearance never drifting. */}
+                  <fieldset className="space-y-3" disabled={busy}>
+                    <legend className="mb-1 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      <UserRound className="h-3.5 w-3.5" aria-hidden="true" />
+                      Character prompt
+                      <span className="ml-1 rounded-full border bg-background/60 px-1.5 py-0.5 text-[10px] font-medium normal-case tracking-normal text-muted-foreground">
+                        Optional
+                      </span>
+                    </legend>
+                    <div
+                      className={`rounded-lg border transition-colors ${
+                        characterLockOn
+                          ? 'border-neon/40 bg-neon/[0.06]'
+                          : 'bg-background/60'
+                      }`}
+                    >
+                      <Textarea
+                        id="character-prompt"
+                        value={settings.characterPrompt}
+                        onChange={(e) => update('characterPrompt', e.target.value.slice(0, 600))}
+                        placeholder={
+                          isSearchVariant
+                            ? 'e.g. Albert Einstein — wild white hair, mustache, tweed jacket… (every photo search anchors to this)'
+                            : 'e.g. a young explorer with short black hair, red windbreaker, leather journal — same face and outfit in every scene…'
+                        }
+                        aria-label="Character prompt — optional description of the character every image must feature"
+                        className="min-h-[84px] resize-y border-0 bg-transparent text-sm leading-relaxed caret-neon focus-visible:ring-0 sm:min-h-[96px]"
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t px-3 py-2 text-xs text-muted-foreground">
+                        <span className="min-w-0">
+                          {isSearchVariant
+                            ? 'What kind of person / subject should every photo show?'
+                            : 'What kind of character should every image use?'}
+                        </span>
+                        <span className="inline-flex items-center gap-2">
+                          {(settings.characterPrompt.length > 0) && (
+                            <button
+                              type="button"
+                              onClick={() => update('characterPrompt', '')}
+                              className="inline-flex items-center gap-1 underline-offset-2 transition-colors hover:text-foreground hover:underline"
+                            >
+                              <Eraser className="h-3 w-3" aria-hidden="true" />
+                              Clear
+                            </button>
+                          )}
+                          <span aria-hidden="true">{settings.characterPrompt.length}/600</span>
+                        </span>
+                      </div>
+                    </div>
+                    {characterLockOn ? (
+                      <div
+                        role="status"
+                        className="flex items-start gap-2 rounded-lg border border-neon/30 bg-neon/[0.07] px-3 py-2.5 text-xs leading-relaxed"
+                      >
+                        <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
+                        <p>
+                          <span className="font-semibold text-neon">Character lock ON.</span>{' '}
+                          {isSearchVariant
+                            ? 'Every photo search in this run is anchored to your description — the same subject appears in every image. Best with real, named people or subjects.'
+                            : 'Every generated image will feature this exact character — the same appearance, outfit and details in every scene. The description is injected into each prompt verbatim.'}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="px-1 text-xs leading-relaxed text-muted-foreground">
+                        Leave empty and the studio picks subjects from your script automatically
+                        (auto-detected characters). Fill it to force{' '}
+                        <span className="font-medium text-foreground">one same character in every image</span>.
+                      </p>
+                    )}
+                  </fieldset>
+
                   {/* Narration */}
                   <fieldset className="space-y-3" disabled={busy}>
                     <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
@@ -1408,6 +1488,19 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                       <AlertDescription>{startError}</AlertDescription>
                     </Alert>
                   )}
+                  {/* Honest pre-start summary when the character lock is armed */}
+                  {characterLockOn && !busy && (
+                    <p className="flex items-center justify-center gap-1.5 rounded-lg border border-neon/30 bg-neon/[0.06] px-3 py-2 text-center text-xs text-muted-foreground" aria-live="polite">
+                      <Lock className="h-3 w-3 shrink-0 text-neon" aria-hidden="true" />
+                      <span>
+                        Same character in every image:{' '}
+                        <span className="font-medium text-foreground">
+                          {settings.characterPrompt.trim().slice(0, 90)}
+                          {settings.characterPrompt.trim().length > 90 ? '…' : ''}
+                        </span>
+                      </span>
+                    </p>
+                  )}
                   {busy ? (
                     <div className="flex min-h-12 items-center gap-3 rounded-lg border bg-muted/50 px-4 py-3" aria-live="polite">
                       {/* FIX 8a: waiting_quota keeps this busy block up (inputs
@@ -1474,6 +1567,16 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                     </CardTitle>
                     {snap && (
                       <div className="flex items-center gap-2">
+                        {snap.settings.characterPrompt?.trim() && (
+                          <Badge
+                            variant="outline"
+                            className="border-neon/40 bg-neon/10 text-neon"
+                            title={`Every image features your described character: ${snap.settings.characterPrompt.trim().slice(0, 120)}${snap.settings.characterPrompt.trim().length > 120 ? '…' : ''}`}
+                          >
+                            <Lock className="mr-1 h-3 w-3" aria-hidden="true" />
+                            CHARACTER LOCK
+                          </Badge>
+                        )}
                         <Badge
                           variant="outline"
                           className={

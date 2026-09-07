@@ -72,6 +72,12 @@ interface ImageJob {
    *  ley ga hur hall ma"). Chunks that mention one of these get the character
    *  query FIRST in the fetch ladder. Also powers the YouTube B-roll search. */
   characters?: string[]
+  /** CHARACTER LOCK (owner request): the user-supplied character description
+   *  from the Flow Studio box. Non-empty = BINDING: flow mode injects it into
+   *  EVERY image prompt (same character, same appearance — the batch prompt
+   *  rules + the fallback prompts both enforce it); search mode anchors every
+   *  photo query to it. Empty = normal behavior. */
+  characterPrompt?: string
   /** Visual style preamble prepended to every prompt — keeps the whole batch
    *  looking like one movie instead of unrelated frames. (Flow mode only.) */
   styleDna?: string
@@ -217,8 +223,9 @@ async function generateStyleDna(
 
 const BATCH_PROMPT_SYSTEM = `You are a cinematic storyboard artist. I will give you a Style DNA preamble and N sequential script chunks. For EACH chunk, write ONE image-generation prompt that DIRECTLY visualizes the LITERAL content of that specific chunk.
 
-CRITICAL RULES (in priority order — rule #0 overrides all others):
-0. CHARACTERS RULE (owner requirement): when a CHARACTERS list is provided, these are the people/figures the script is about. EVERY prompt must feature one of those characters as its subject. If the chunk names a character, that character leads the prompt (e.g. "Albert Einstein writing on a chalkboard..."). If the chunk names none, use the character the narration is currently about (the nearest named character before it) — still showing a character, never a generic empty scene or object.
+CRITICAL RULES (in priority order — rule L overrides all others):
+L. CHARACTER LOCK (when a CHARACTER LOCK block is provided): the described character is THE subject of EVERY prompt — no exceptions. The SAME character with the EXACT appearance described (same face, hair, outfit, colors, accessories — identical in every prompt). The chunk's literal content becomes that character's ACTION or SETTING (chunk "the workshop at night" → "<the locked character> working in the workshop at night"). NEVER omit the character, NEVER substitute a different person, NEVER alter the described appearance. Repeat the character's key visual identifiers (as given in the lock description) inside every prompt so the image model renders the same character every time. Script-named people may appear as secondary figures only when the chunk explicitly needs them.
+0. CHARACTERS RULE (owner requirement — applies when NO character lock is given): when a CHARACTERS list is provided, these are the people/figures the script is about. EVERY prompt must feature one of those characters as its subject. If the chunk names a character, that character leads the prompt (e.g. "Albert Einstein writing on a chalkboard..."). If the chunk names none, use the character the narration is currently about (the nearest named character before it) — still showing a character, never a generic empty scene or object.
 1. LITERAL ANCHORING IS #1 — Each prompt MUST START with the SPECIFIC, CONCRETE subject of the chunk. If the chunk says "do five pushups", the prompt MUST contain "a person doing pushups on the floor". If the chunk says "she opened the door", the prompt MUST contain "a woman opening a door". Do NOT paraphrase, abstract, or replace the literal subject with a metaphor.
 2. SUBJECT FIRST, STYLE SECOND — The concrete subject of the chunk MUST appear at the START of the prompt (within the first 40 chars). Style DNA wrapping (palette, lighting, camera) comes AFTER. This prevents the Style DNA from diluting the actual subject when sent to the image model.
 3. STYLE CONSISTENCY — The Style DNA I provide is the visual bible. Wrap your literal subject with the Style DNA's palette, lighting, camera style — do NOT contradict it. But the Style DNA should NOT replace or overshadow the literal subject.
@@ -240,16 +247,26 @@ async function generateOneBatch(
   batchChunks: ImageChunk[],
   styleDna: string,
   ownerUserId?: string,
-  characters?: string[]
+  characters?: string[],
+  characterPrompt?: string
 ): Promise<string[]> {
   const chunkList = batchChunks
     .map((c, i) => `[Chunk ${i + 1}] ${c.text}`)
     .join('\n')
-  const charBlock =
-    characters && characters.length > 0
-      ? `\n\nCHARACTERS (the people this script is about — every prompt features one of them, owner rule): ${characters.join(', ')}\nIf a chunk names none, use the character the narration is currently about. `
+  // CHARACTER LOCK block (binding, owner request — rule L in the system
+  // prompt). When present it REPLACES the auto-characters mandate: the
+  // locked character leads every prompt; script-named people become
+  // secondary figures at most.
+  const lockBlock =
+    characterPrompt && characterPrompt.trim().length > 0
+      ? `\n\nCHARACTER LOCK (BINDING — the SAME character in EVERY prompt, appearance never changes): "${characterPrompt.trim()}"\nEvery prompt MUST start with and feature this exact character (same face, hair, outfit, colors, accessories as described), performing the chunk's literal action or in the chunk's setting.\n`
       : ''
-  const userContent = `STYLE DNA:\n${styleDna}${charBlock}\n\nCHUNKS (write ONE prompt per chunk, EXACTLY ${batchChunks.length} prompts):\n${chunkList}\n\nOutput ${batchChunks.length} prompts, one per line, in input order:`
+  const charBlock =
+    lockBlock ||
+    (characters && characters.length > 0
+      ? `\n\nCHARACTERS (the people this script is about — every prompt features one of them, owner rule): ${characters.join(', ')}\nIf a chunk names none, use the character the narration is currently about. `
+      : '')
+  const userContent = `STYLE DNA:\n${styleDna}${lockBlock}${charBlock}\n\nCHUNKS (write ONE prompt per chunk, EXACTLY ${batchChunks.length} prompts):\n${chunkList}\n\nOutput ${batchChunks.length} prompts, one per line, in input order:`
 
   // 20 chunks × ~80 chars/prompt ≈ 1600 chars output. Cap at 2500 tokens to
   // be safe (Llama 3.3 70B has 24k context, so we have plenty of headroom).
@@ -292,11 +309,14 @@ async function generateOneBatch(
 
   // Pad missing prompts with chunk-text-anchored fallback (subject FIRST,
   // then style DNA wrapping — so the literal chunk subject dominates the
-  // prompt even in the fallback path).
+  // prompt even in the fallback path). CHARACTER LOCK: the fallback keeps
+  // the locked character too (character FIRST — rule L survives fail-soft).
   while (lines.length < batchChunks.length) {
     const missingChunk = batchChunks[lines.length]
     lines.push(
-      `${missingChunk.text.slice(0, 150)}, ${styleDna}, photorealistic, no text overlay, no watermark`
+      characterPrompt && characterPrompt.trim().length > 0
+        ? `${characterPrompt.trim().slice(0, 200)} ${missingChunk.text.slice(0, 100)}, ${styleDna}, no text overlay, no watermark`
+        : `${missingChunk.text.slice(0, 150)}, ${styleDna}, photorealistic, no text overlay, no watermark`
     )
   }
   return lines.slice(0, batchChunks.length)
@@ -307,7 +327,8 @@ async function generatePromptBatches(
   styleDna: string,
   ownerUserId?: string,
   onProgress?: (done: number, total: number) => void,
-  characters?: string[]
+  characters?: string[],
+  characterPrompt?: string
 ): Promise<string[]> {
   const batches: ImageChunk[][] = []
   for (let i = 0; i < chunks.length; i += PROMPT_BATCH_SIZE) {
@@ -322,18 +343,21 @@ async function generatePromptBatches(
     while (nextBatch < batches.length) {
       const b = nextBatch++
       try {
-        results[b] = await generateOneBatch(batches[b], styleDna, ownerUserId, characters)
+        results[b] = await generateOneBatch(batches[b], styleDna, ownerUserId, characters, characterPrompt)
       } catch (err) {
         // Fall back to chunk-text-anchored generic prompts (subject FIRST,
         // then style DNA wrapping) so the batch can still proceed with
-        // literal-anchored prompts even if the LLM call failed.
+        // literal-anchored prompts even if the LLM call failed. The character
+        // lock stays honored on this path (character FIRST).
         console.error(
           `[images] Prompt batch ${b + 1}/${batches.length} failed:`,
           err instanceof Error ? err.message : String(err)
         )
         results[b] = batches[b].map(
           (c) =>
-            `${c.text.slice(0, 150)}, ${styleDna}, photorealistic, no text overlay, no watermark`
+            characterPrompt && characterPrompt.trim().length > 0
+              ? `${characterPrompt.trim().slice(0, 200)} ${c.text.slice(0, 100)}, ${styleDna}, no text overlay, no watermark`
+              : `${c.text.slice(0, 150)}, ${styleDna}, photorealistic, no text overlay, no watermark`
         )
       }
       completed++
@@ -454,6 +478,10 @@ export async function POST(req: NextRequest) {
     /** Flow Prompt Studio visual direction (style / lighting / composition)
      *  steering the Style DNA + every image prompt of the batch. */
     visualDirection?: string
+    /** CHARACTER LOCK (owner request, Flow Studio box): non-empty = the
+     *  user's character description becomes BINDING — every image prompt
+     *  (flow) / search query (search) features this same character. */
+    characterPrompt?: string
     /** 'search' = real Google photos by keyword (no Style DNA, no image
      *  prompts — keywords instead); 'flow' (default) = Google Flow AI images. */
     mode?: 'flow' | 'search'
@@ -483,6 +511,10 @@ export async function POST(req: NextRequest) {
       failed: 0,
       slots: prompts.map((_, i) => ({ index: i, status: 'pending' as const })),
       prompts,
+      // Preserve the character lock for the UI / downstream consumers even
+      // on the pre-supplied-prompts path (prompts already carry it).
+      characterPrompt:
+        typeof body.characterPrompt === 'string' ? body.characterPrompt.trim().slice(0, 600) : undefined,
       chunks: [],
       createdAt: Date.now(),
       currentLabel: 'Prompts ready — waiting for Google Flow images'
@@ -530,6 +562,10 @@ export async function POST(req: NextRequest) {
       failed: 0,
       slots: [],
       prompts: [],
+      characterPrompt:
+        typeof body.characterPrompt === 'string' && body.characterPrompt.trim()
+          ? body.characterPrompt.trim().slice(0, 600)
+          : undefined,
       chunks,
       createdAt: Date.now(),
       currentLabel:
@@ -538,7 +574,11 @@ export async function POST(req: NextRequest) {
           : 'Designing visual style for the video'
     }
     jobs.set(jobId, job)
-    processJob(job, { chunks, visualDirection }).catch((err) => {
+    processJob(job, {
+      chunks,
+      visualDirection,
+      characterPrompt: job.characterPrompt
+    }).catch((err) => {
       job.status = 'error'
       job.error = err instanceof Error ? err.message : String(err)
       console.error(`[images] Job ${jobId} crashed:`, job.error)
@@ -546,7 +586,7 @@ export async function POST(req: NextRequest) {
     console.log(
       `[images] Job ${jobId} started (chunk-based, mode=${mode}): ${targetCount} visual windows${
         rawChunks.length !== targetCount ? ` (merged from ${rawChunks.length} TTS chunks, ~7s each)` : ''
-      }${mode === 'search' ? `, exact target ${targetWidth}×${targetHeight}` : ', prompt-gen runs in background'}${visualDirection && mode === 'flow' ? `, visualDirection="${visualDirection.slice(0, 80)}"` : ''}`
+      }${mode === 'search' ? `, exact target ${targetWidth}×${targetHeight}` : ', prompt-gen runs in background'}${visualDirection && mode === 'flow' ? `, visualDirection="${visualDirection.slice(0, 80)}"` : ''}${job.characterPrompt ? `, CHARACTER LOCK ON ("${job.characterPrompt.slice(0, 80)}")` : ''}`
     )
     return NextResponse.json({ jobId, total: targetCount, mode, prompts: [], chunks })
   }
@@ -568,6 +608,10 @@ export async function POST(req: NextRequest) {
   const targetCount = Math.min(MAX_IMAGES, legacyChunks.length)
   const mode: 'flow' | 'search' = body.mode === 'search' ? 'search' : 'flow'
   const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const legacyCharacterPrompt =
+    typeof body.characterPrompt === 'string' && body.characterPrompt.trim()
+      ? body.characterPrompt.trim().slice(0, 600)
+      : undefined
   const job: ImageJob = {
     id: jobId,
     ownerUserId,
@@ -581,6 +625,7 @@ export async function POST(req: NextRequest) {
     failed: 0,
     slots: [],
     prompts: [],
+    characterPrompt: legacyCharacterPrompt,
     chunks: legacyChunks.slice(0, targetCount),
     createdAt: Date.now(),
     currentLabel: 'Designing visual style for the video'
@@ -589,14 +634,15 @@ export async function POST(req: NextRequest) {
   processJob(job, {
     chunks: job.chunks,
     visualDirection:
-      typeof body.visualDirection === 'string' ? body.visualDirection.slice(0, 500) : undefined
+      typeof body.visualDirection === 'string' ? body.visualDirection.slice(0, 500) : undefined,
+    characterPrompt: legacyCharacterPrompt
   }).catch((err) => {
     job.status = 'error'
     job.error = err instanceof Error ? err.message : String(err)
     console.error(`[images] Job ${jobId} crashed:`, job.error)
   })
   console.log(
-    `[images] Job ${jobId} started (legacy text-based): ${targetCount} chunks, prompt-gen runs in background`
+    `[images] Job ${jobId} started (legacy text-based): ${targetCount} chunks, prompt-gen runs in background${legacyCharacterPrompt ? ', CHARACTER LOCK ON' : ''}`
   )
   return NextResponse.json({ jobId, total: targetCount, prompts: [], chunks: job.chunks })
 }
@@ -643,6 +689,9 @@ export async function GET(req: NextRequest) {
     prompts: job.prompts,
     altPrompts: job.altPrompts ?? [],
     characters: job.characters ?? [],
+    // CHARACTER LOCK — surfaced so the UI / autopilot mirror can prove the
+    // lock is armed on this run.
+    characterPrompt: job.characterPrompt ?? null,
     chunks: job.chunks,
     styleDna: job.styleDna ?? null,
     promptBatchesTotal: job.promptBatchesTotal ?? null,
@@ -655,9 +704,32 @@ export async function GET(req: NextRequest) {
 
 // ─── Background job processor ────────────────────────────────────────────────
 
+/** Compact the user's character-lock description into SEARCH terms (owner
+ *  request): search engines reward short keyword-style queries, so we keep
+ *  the first ~8 significant words of the description (dropping filler words
+ *  like "a", "with", "always", dashes and commas). "a young explorer with
+ *  short black hair, red windbreaker…" → "young explorer short black hair
+ *  red windbreaker". Empty input → empty string (lock off).
+ *  EXPORTED — the flow→search fallback (flow-auto.ts) re-anchors its fresh
+ *  queries with the SAME compaction so the lock behaves identically. */
+export function characterSearchTerms(description: string): string {
+  const FILLER = new Set([
+    'a', 'an', 'the', 'with', 'and', 'of', 'in', 'on', 'wearing', 'wears',
+    'always', 'same', 'who', 'that', 'very', 'his', 'her', 'their', 'has',
+    'have', 'same-face', '—', '-', ',', '.', 'e.g', 'eg', 'is', 'are'
+  ])
+  return description
+    .replace(/[,;.:—–-]+/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim().toLowerCase())
+    .filter((w) => w.length > 1 && !FILLER.has(w))
+    .slice(0, 8)
+    .join(' ')
+}
+
 async function processJob(
   job: ImageJob,
-  promptRequest?: { chunks: ImageChunk[]; visualDirection?: string }
+  promptRequest?: { chunks: ImageChunk[]; visualDirection?: string; characterPrompt?: string }
 ): Promise<void> {
   fs.mkdirSync(path.join(IMAGE_DIR_ROOT, job.id), { recursive: true })
 
@@ -670,10 +742,15 @@ async function processJob(
   // clean · sharp · exact dimensions) and normalized to the EXACT target
   // size (1920×1080 / 3840×2160). The manual upload fallback still works.
   if (job.mode === 'search' && job.status === 'styling' && promptRequest) {
+    // CHARACTER LOCK: adopted from the request (or preserved on the job
+    // from creation) BEFORE keyword anchoring below.
+    if (promptRequest.characterPrompt?.trim()) {
+      job.characterPrompt = promptRequest.characterPrompt.trim().slice(0, 600)
+    }
     job.status = 'prompting'
     job.currentLabel = 'Building search keywords locally (no AI calls)'
     console.log(
-      `[images] Job ${job.id} (search mode) — building keywords LOCALLY (zero LLM/Z.ai), target ${job.targetWidth}×${job.targetHeight}`
+      `[images] Job ${job.id} (search mode) — building keywords LOCALLY (zero LLM/Z.ai), target ${job.targetWidth}×${job.targetHeight}${job.characterPrompt ? ', CHARACTER LOCK ON — every query anchored to the described subject' : ''}`
     )
   }
 
@@ -684,28 +761,44 @@ async function processJob(
       // are detected once; every chunk mentioning one leads with that
       // character's query — in EVERY scenario.
       const keywords = extractKeywordPairs(promptRequest.chunks)
-      job.prompts = keywords.primaries
-      job.altPrompts = keywords.alternates
+      // CHARACTER LOCK (owner request, Flow Studio box): when the user
+      // described a character/subject, EVERY query is anchored to it — the
+      // same subject shows in every photo. Compact search terms (first ~8
+      // significant words) keep queries effective for real-photo engines.
+      const lockTerms = job.characterPrompt
+        ? characterSearchTerms(job.characterPrompt)
+        : ''
+      const locked = lockTerms.length > 0
+      job.prompts = locked
+        ? keywords.primaries.map((q) => `${lockTerms} ${q}`.slice(0, 200))
+        : keywords.primaries
+      job.altPrompts = locked
+        ? keywords.alternates.map((q) => `${lockTerms} ${q}`.slice(0, 200))
+        : keywords.alternates
       job.characters = keywords.characters
-      job.total = keywords.primaries.length
-      job.slots = keywords.primaries.map((_, i) => ({
+      job.total = job.prompts.length
+      job.slots = job.prompts.map((_, i) => ({
         index: i,
         status: 'pending' as const,
         chunkText: promptRequest.chunks[i]?.text ?? ''
       }))
       job.status = 'awaiting'
       job.currentLabel =
-        (keywords.characters.length > 0
-          ? `${keywords.characters.length} characters detected (${keywords.characters
-              .slice(0, 3)
-              .join(', ')}) — `
-          : '') +
+        (locked
+          ? `Character lock active ("${job.characterPrompt?.slice(0, 60)}") — every photo search is anchored to it — `
+          : keywords.characters.length > 0
+            ? `${keywords.characters.length} characters detected (${keywords.characters
+                .slice(0, 3)
+                .join(', ')}) — `
+            : '') +
         `${job.total} search keyword pairs ready (primary + visual alternate) — the fetch engine downloads real photos (${job.targetWidth}×${job.targetHeight})`
       console.log(
         `[images] Job ${job.id} keyword pairs ready LOCALLY: ${job.total} queries (primary+alternate)` +
-          (keywords.characters.length > 0
-            ? `, CHARACTERS: ${keywords.characters.slice(0, 5).join(' | ')}`
-            : '') +
+          (locked
+            ? `, CHARACTER LOCK: every query anchored to "${lockTerms}"`
+            : keywords.characters.length > 0
+              ? `, CHARACTERS: ${keywords.characters.slice(0, 5).join(' | ')}`
+              : '') +
           ' — REAL-PHOTO FETCH (no Z.ai anywhere in this path)'
       )
     } catch (err) {
@@ -723,12 +816,22 @@ async function processJob(
   if (job.status === 'styling' && promptRequest) {
     try {
       job.currentLabel = 'Designing visual style for the video'
+      // CHARACTER LOCK: adopt from the request (job.characterPrompt is set
+      // at creation; the request copy keeps re-entry paths honest).
+      if (promptRequest.characterPrompt?.trim()) {
+        job.characterPrompt = promptRequest.characterPrompt.trim().slice(0, 600)
+        console.log(
+          `[images] Job ${job.id} CHARACTER LOCK ON ("${job.characterPrompt.slice(0, 80)}") — every image prompt will feature this exact character`
+        )
+      }
       const scriptForStyle = promptRequest.chunks.map((c) => c.text).join(' ')
       // OWNER RULE ("just onhi ki images"): detect the script's characters
       // ONCE up front — every flow-mode prompt below features one of them
-      // (chunk-mentioned, else the narration's current character).
+      // (chunk-mentioned, else the narration's current character). When the
+      // CHARACTER LOCK is armed these become secondary figures (rule L
+      // above overrides rule 0).
       job.characters = extractCharacterNames(scriptForStyle)
-      if (job.characters.length > 0) {
+      if (job.characters.length > 0 && !job.characterPrompt) {
         console.log(
           `[images] Job ${job.id} CHARACTERS detected (${job.characters.length}): ${job.characters
             .slice(0, 5)
@@ -740,7 +843,9 @@ async function processJob(
       job.promptBatchesTotal = totalBatches
       job.promptBatchesDone = 0
       job.status = 'prompting'
-      job.currentLabel = `Writing image prompts (batch 0/${totalBatches})`
+      job.currentLabel = job.characterPrompt
+        ? `Character lock active — writing image prompts for "${job.characterPrompt.slice(0, 50)}…" (batch 0/${totalBatches})`
+        : `Writing image prompts (batch 0/${totalBatches})`
       console.log(
         `[images] Job ${job.id} Style DNA ready (${job.styleDna.length} chars), entering prompt-gen phase`
       )
@@ -779,9 +884,13 @@ async function processJob(
         (done, total) => {
           job.promptBatchesDone = done
           job.promptBatchesTotal = total
-          job.currentLabel = `Writing image prompts (batch ${done}/${total})`
+          job.currentLabel = job.characterPrompt
+            ? `Character lock active — writing image prompts (batch ${done}/${total})`
+            : `Writing image prompts (batch ${done}/${total})`
         },
-        job.characters
+        job.characters,
+        // CHARACTER LOCK rides into every batch (rule L — binding).
+        job.characterPrompt
       )
       job.prompts = prompts
       job.total = prompts.length
@@ -792,14 +901,16 @@ async function processJob(
       }))
       job.status = 'awaiting'
       job.currentLabel =
-        (job.characters && job.characters.length > 0
-          ? `${job.characters.length} characters drive every image (${job.characters
-              .slice(0, 3)
-              .join(', ')}) — `
-          : '') +
+        (job.characterPrompt
+          ? `Character lock active — every image features your described character — `
+          : job.characters && job.characters.length > 0
+            ? `${job.characters.length} characters drive every image (${job.characters
+                .slice(0, 3)
+                .join(', ')}) — `
+            : '') +
         `${prompts.length} image prompts ready — the AI studio fills them automatically when connected; real photos finish the rest if not`
       console.log(
-        `[images] Job ${job.id} prompts ready: ${prompts.length} prompts — FLOW HANDOFF (no automatic generation; Pexels/Unsplash/Z.ai removed)`
+        `[images] Job ${job.id} prompts ready: ${prompts.length} prompts${job.characterPrompt ? ' (CHARACTER LOCK: every prompt features the described character)' : ''} — FLOW HANDOFF (no automatic generation; Pexels/Unsplash/Z.ai removed)`
       )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)

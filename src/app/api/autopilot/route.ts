@@ -407,12 +407,17 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
     //              generation; it auto-starts the moment the run pauses.
     // Video assembly then resumes via POST /api/autopilot/flow-finish.
     const isSearch = job.settings.imageSource === 'search'
+    const characterLock = job.settings.characterPrompt.trim()
     beginStage(
       job,
       'prompts',
-      isSearch
-        ? 'Building search keywords locally — instant, no AI calls…'
-        : 'Flow Studio is designing the visual direction (Style DNA)…'
+      characterLock
+        ? isSearch
+          ? 'Anchoring every photo search to your described character…'
+          : 'Locking your described character into every image prompt…'
+        : isSearch
+          ? 'Building search keywords locally — instant, no AI calls…'
+          : 'Flow Studio is designing the visual direction (Style DNA)…'
     )
     const visualDirection = isSearch ? undefined : buildVisualDirection(job.settings)
     const imgStart = await callRoute(
@@ -422,6 +427,9 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
         {
           chunks: voiceover.chunks,
           visualDirection,
+          // The character lock rides along — the images route enforces it on
+          // every prompt (flow) / every search query (search).
+          ...(characterLock ? { characterPrompt: characterLock } : {}),
           mode: isSearch ? 'search' : 'flow',
           targetResolution: job.settings.resolution,
           // AUDIT fix (D8): real narration duration drives the visual-window
@@ -806,6 +814,11 @@ export async function POST(req: NextRequest) {
   const settings: AutopilotSettings = {
     imageSource,
     scriptMode,
+    // CHARACTER LOCK (owner request): optional in the Flow Studio box —
+    // empty = normal behavior; non-empty = BINDING for the image pipeline
+    // (same character in every image). Clamped to keep prompt budgets sane.
+    characterPrompt:
+      typeof raw.characterPrompt === 'string' ? raw.characterPrompt.slice(0, 600) : '',
     voice,
     speed,
     visualStyle,
@@ -1013,7 +1026,7 @@ export async function POST(req: NextRequest) {
   void runAutopilot(job, transcript)
 
   console.log(
-    `[autopilot ${job.id}] STARTED (${imageSource === 'search' ? 'Google Images mode — real photos, no sign-in' : 'Flow mode'}${scriptMode === 'asis' ? ', script as-is (rewrite skipped)' : ''}) — ${transcript.length} chars, voice=${settings.voice}${imageSource === 'search' ? `, resolution=${settings.resolution}` : `, style=${settings.visualStyle}/${settings.lighting}/${settings.composition}`}, music=${settings.music}`
+    `[autopilot ${job.id}] STARTED (${imageSource === 'search' ? 'Google Images mode — real photos, no sign-in' : 'Flow mode'}${scriptMode === 'asis' ? ', script as-is (rewrite skipped)' : ''}${settings.characterPrompt.trim() ? ', CHARACTER LOCK ON' : ''}) — ${transcript.length} chars, voice=${settings.voice}${imageSource === 'search' ? `, resolution=${settings.resolution}` : `, style=${settings.visualStyle}/${settings.lighting}/${settings.composition}`}, music=${settings.music}`
   )
 
   return NextResponse.json({ autopilotId: job.id })
