@@ -236,7 +236,43 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
   }
   watchState.set(job.id, st)
   if (Date.now() - st.lastProgressAt < STALL_MS) return // not stalled long enough
-  if (st.kicks >= MAX_AUTO_KICKS) return // kicked twice already — the mirrored error explains the pause
+
+  // ── RECONNECT RESET (flow runs, before the budget gate): the engine died
+  // waiting for the Google Flow session and the budget is spent → if the
+  // session is BACK, this is a new episode (the user reconnected with
+  // Cookie-Editor). Without this the run burned its kicks on REFUSED kicks
+  // (bridge down) and the re-kick that finally COULD run was blocked
+  // forever — the owner's exact live-observed deadlock.
+  const isFlowRun = job.settings?.imageSource === 'flow'
+  if (isFlowRun && st.kicks >= MAX_AUTO_KICKS) {
+    const WAITING_PATTERNS =
+      /login required|not connected|session ended|session likely ended|reconnect google flow|waiting for google flow|stalled with zero/i
+    let diedText = String(
+      job.live?.images?.error ?? job.live?.images?.currentLabel ?? job.lastError ?? ''
+    )
+    if (!WAITING_PATTERNS.test(diedText)) {
+      try {
+        const flowAuto0 = await import('@/lib/autopilot/flow-auto')
+        diedText = String(flowAuto0.getFlowAutoRun(job.id)?.lastError ?? '')
+      } catch {
+        /* best effort */
+      }
+    }
+    if (WAITING_PATTERNS.test(diedText)) {
+      try {
+        const { getBridgeStatus } = await import('@/lib/flow-bridge')
+        const bs = await getBridgeStatus()
+        if (bs.ok && !bs.offline && (bs.mode === 'simulation' || bs.loginState === 'ready')) {
+          st.kicks = 0
+          watchState.set(job.id, st)
+          log(`watchdog: the Google Flow session is BACK for ${job.id} — kick budget reset (new episode)`)
+        }
+      } catch {
+        /* best effort — the gate below stays honest */
+      }
+    }
+  }
+  if (st.kicks >= MAX_AUTO_KICKS) return // budget truly spent (real engine starts)
 
   // ── STRICT MODE (owner rule 2026-09): a FLOW-source run must NEVER be
   // handed to the real-photo search engine by this watchdog — that was a
@@ -247,7 +283,9 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
   // that itself). When the bridge is not ready the run stays honestly
   // paused — "connect Google Flow once" — and the browser-side auto-start
   // resumes it the moment the session returns.
-  const isFlowRun = job.settings?.imageSource === 'flow'
+  // KICK-BUDGET FAIRNESS (live-observed): a REFUSED kick (bridge not
+  // connected) must NOT consume the budget — only a SUCCESSFUL engine
+  // start consumes a kick (see the success branch below).
   try {
     if (isFlowRun) {
       const flowAuto = await import('@/lib/autopilot/flow-auto')
@@ -257,7 +295,26 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
         watchState.set(job.id, st)
         return
       }
-      st.kicks++
+      // RECONNECT RESET (fast path — already done above before the gate; kept
+      // here as a second chance in case the bridge became ready between the
+      // two checks).
+      if (st.kicks >= MAX_AUTO_KICKS) {
+        const diedText = String(
+          job.live?.images?.error ?? job.live?.images?.currentLabel ?? engineRun?.lastError ?? job.lastError ?? ''
+        )
+        if (
+          /login required|not connected|session ended|session likely ended|reconnect google flow|waiting for google flow|stalled with zero/i.test(
+            diedText
+          )
+        ) {
+          const { getBridgeStatus } = await import('@/lib/flow-bridge')
+          const bs = await getBridgeStatus()
+          if (bs.ok && !bs.offline && (bs.mode === 'simulation' || bs.loginState === 'ready')) {
+            st.kicks = 0
+            log(`watchdog: the Google Flow session is BACK for ${job.id} — kick budget reset (new episode)`)
+          }
+        }
+      }
       st.lastProgressAt = Date.now() // give the re-kick a fresh stall window
       watchState.set(job.id, st)
       const imageJobId = job.live?.images?.jobId
@@ -265,11 +322,14 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
       if (!imageJobId || pending === 0) return
       const res = await flowAuto.startFlowAuto(job.id)
       if (res.ok) {
+        st.kicks++ // ONLY a successful start consumes the budget
+        watchState.set(job.id, st)
         log(
           `watchdog re-kicked the FLOW engine for ${job.id} (${pending} slot(s) pending, kick #${st.kicks})${res.alreadyRunning ? ' — engine was already running' : ''} (strict mode: AI images only)`
         )
       } else {
-        // Honest pause — the bridge is not connected. No photo engine, ever.
+        // Honest pause — the bridge is not connected. No photo engine,
+        // ever. And NO budget consumption (a refused kick never ran).
         log(
           `watchdog: flow run ${job.id} stays paused (strict AI mode) — ${res.error ?? 'bridge not ready'}`
         )

@@ -766,7 +766,32 @@ async function healBlockedProfile(force = false): Promise<void> {
 }
 
 async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
-  if (!S.page) return 'unknown'
+  if (!S.page) {
+    // NO BROWSER + SAVED SESSION = ready. The persistent profile (and the
+    // session-cookies.json the cookie-transfer wrote) keeps the Google
+    // login across browser close/relaunch — every real action (batch,
+    // probe) re-navigates and the post-goto check re-validates honestly
+    // (a dead session bounces to /about → honest login-required error).
+    // Before this rule a closed browser reported 'unknown' forever, which
+    // made the app claim "AI studio session is not connected" minutes
+    // after a SUCCESSFUL connect (the owner's exact complaint) — nothing
+    // ever relaunched the browser to find out. A session PROVEN dead in
+    // the last hour wins over the file (the file may be that same export).
+    const provenDeadRecently =
+      S.loginCache.value === 'needs-login' && Date.now() - S.loginCache.at < 60 * 60_000
+    if (provenDeadRecently) return 'needs-login'
+    let saved = false
+    try {
+      saved =
+        fs.existsSync(SESSION_COOKIES_PATH) &&
+        Array.isArray((JSON.parse(fs.readFileSync(SESSION_COOKIES_PATH, 'utf-8')) as { cookies?: unknown[] }).cookies)
+    } catch {
+      saved = false
+    }
+    if (saved) return 'ready'
+    // no saved session at all — the pre-connect truth
+    return S.loginCache.value === 'needs-login' ? 'needs-login' : 'unknown'
+  }
   if (Date.now() - S.loginCache.at < 5000) return S.loginCache.value
   let value: 'unknown' | 'needs-login' | 'ready' = 'unknown'
   try {
@@ -937,7 +962,9 @@ async function statusPayload(): Promise<Record<string, unknown>> {
     chromiumFound: !!findChromium(),
     pageUrl: S.page?.url() ?? null,
     loginState: ls,
-    sessionValid: ls === 'ready' && !!S.sessionEmail,
+    // NOTE: sessionEmail is OPTIONAL (a cookie-transfer can verify via the
+    // account chip without a readable email) — loginState alone decides.
+    sessionValid: ls === 'ready',
     sessionEmail: S.sessionEmail ?? null,
     fingerprint,
     queue: { pending: S.queue.length, activeId: S.activeId, done, failed },
@@ -1525,13 +1552,17 @@ async function runReal(t: Task): Promise<void> {
 // media grid as they land. Total time ≈ submission time (~1-2s per prompt) +
 // the LAST image's generation time — instead of N × full generation.
 
-/** In-page byte fetch of an <img> src → base64 (same-origin blob/https). */
+/** In-page byte fetch of an <img> src → base64 (same-origin blob/https).
+ *  The in-page fetch carries a HARD TIMEOUT (AbortSignal) — a stalled CDN
+ *  connection used to hang the whole engine coroutine forever (live-
+ *  observed: S.batch stuck 'submitting' on a canceled job, the scheduler
+ *  claim leaked, every later job deadlocked). */
 async function fetchImageB64(page: Page | null, url: string): Promise<string | null> {
   if (!page) return null
   try {
     const b64 = (await page.evaluate(async (u: string) => {
       try {
-        const res = await fetch(u, { credentials: 'include' })
+        const res = await fetch(u, { credentials: 'include', signal: AbortSignal.timeout(20_000) })
         if (!res.ok) return null
         const blob = await res.blob()
         return await new Promise<string | null>((resolve) => {
@@ -1931,43 +1962,105 @@ interface AgentTileSnapshot {
   status: 'ok' | 'broken' | 'pending'
   src: string
   domIndex: number
+  /** The tile's own description text (2026-09 UI renders the agent-reworded
+   *  prompt next to each image — the KEY to prompt↔image matching, because
+   *  tiles land in COMPLETION order, NOT prompt order). */
+  desc?: string
 }
 
-/** Snapshot every image tile on the page with its render status. */
-async function agentSnapshotTiles(page: Page): Promise<AgentTileSnapshot[]> {
-  try {
-    const raw = (await page.evaluate(() => {
-      const tiles = Array.from(document.querySelectorAll('[data-tile-id]'))
-      return tiles.map((tile, domIndex) => {
-        const tileId = tile.getAttribute('data-tile-id') || ''
-        const img = (tile as HTMLElement).querySelector('img')
-        const brokenAttr = tile.hasAttribute('data-broken')
-        if (!img) {
-          return {
-            tileId,
-            domIndex,
-            status: brokenAttr ? 'broken' : 'pending',
-            src: ''
-          }
-        }
-        const im = img as HTMLImageElement
-        const src = im.currentSrc || im.getAttribute('src') || ''
-        if (im.complete && im.naturalWidth > 100) return { tileId, domIndex, status: 'ok', src }
-        if (im.complete && (im.naturalWidth === 0 || src === '')) {
-          return { tileId, domIndex, status: 'broken', src }
-        }
-        return { tileId, domIndex, status: 'pending', src }
-      })
-    })) as Array<{ tileId: string; domIndex: number; status: string; src: string }>
-    return raw.map((r) => ({
-      tileId: String(r.tileId),
-      domIndex: Number(r.domIndex) || 0,
-      status: r.status === 'ok' || r.status === 'broken' ? (r.status as 'ok' | 'broken') : 'pending',
-      src: String(r.src || '')
-    }))
-  } catch {
-    return [] // transient evaluate failure — the next poll retries
+
+// ── PROMPT↔TILE MATCHING (the "kon c images otha k add kar din" fix) ────────
+// Live-observed 2026-09: fresh tiles land in COMPLETION order, NOT prompt
+// order (E2E: prompts [balloon, sailboat, pancakes] landed [pancakes,
+// balloon, sailboat] — every image matched SOME prompt but slot N held the
+// WRONG one). The UI renders the agent-reworded prompt as each tile's
+// description text — token overlap between the tile description and the
+// batch's prompts identifies the right pairing deterministically.
+const MATCH_STOPWORDS = new Set([
+  'the', 'and', 'with', 'over', 'from', 'this', 'that', 'image', 'photo',
+  'style', 'a', 'an', 'of', 'on', 'in', 'at', 'for', 'into', 'scene',
+  'favorite', 'redo', 'more_vert', 'more', 'vert', 'image', 'icon',
+  'digital', 'painting', 'illustration', 'art'
+])
+
+function matchTokens(s: string): string[] {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !MATCH_STOPWORDS.has(w))
+}
+
+/** Fuzzy token pair: exact, or prefix ("stickman" matches "stick" — the
+ *  agent's reworded descriptions shorten the prompt's words). */
+function tokenHit(a: string, b: string): boolean {
+  if (a === b) return true
+  const [s, l] = a.length <= b.length ? [a, b] : [b, a]
+  return s.length >= 4 && l.startsWith(s)
+}
+
+/** Best-effort prompt index for each fresh tile. PARTIAL mappings count:
+ *  confidently-matched tiles get their exact prompt; the REMAINING tiles
+ *  fall back to relative DOM order over the remaining prompts (better than
+ *  the all-or-nothing rule, which degraded whole 20-image batches to pure
+ *  completion order when a single desc was too short). Returns null only
+ *  when nothing about the batch is matchable (no descs at all). */
+function matchTilesToPrompts(
+  tiles: AgentTileSnapshot[],
+  prompts: string[]
+): Array<number | null> | null {
+  if (tiles.length === 0 || prompts.length === 0) return null
+  if (tiles.some((t) => !t.desc || t.desc.trim().length < 6)) {
+    // some tile has no description — DOM-order for the whole batch
+    return tiles.some((t) => t.desc && t.desc.trim().length >= 6) ? tiles.map((_, i) => i) : null
   }
+  const promptTokens = prompts.map((p) => matchTokens(p))
+  if (promptTokens.some((pt) => pt.length === 0)) return tiles.map((_, i) => i)
+  // score every (tile, prompt) pair — normalized fuzzy token overlap
+  const pairs: Array<{ t: number; p: number; score: number }> = []
+  for (let ti = 0; ti < tiles.length; ti++) {
+    const dt = matchTokens(tiles[ti].desc ?? '')
+    for (let pi = 0; pi < prompts.length; pi++) {
+      let hit = 0
+      for (const w of dt) if (promptTokens[pi].some((x) => tokenHit(w, x))) hit++
+      const score = hit / Math.max(1, Math.sqrt(promptTokens[pi].length * Math.max(1, dt.length)))
+      pairs.push({ t: ti, p: pi, score })
+    }
+  }
+  pairs.sort((a, b) => b.score - a.score)
+  const tileToPrompt: Array<number | null> = tiles.map(() => null)
+  const usedPrompt = new Set<number>()
+  for (const pair of pairs) {
+    if (pair.score < 0.1) break // below the confidence floor — stop assigning
+    if (tileToPrompt[pair.t] !== null || usedPrompt.has(pair.p)) continue
+    tileToPrompt[pair.t] = pair.p
+    usedPrompt.add(pair.p)
+  }
+  // PARTIAL: unassigned tiles take the unassigned prompts in relative DOM
+  // order (the batch's remaining images are at least from THIS batch).
+  const leftoverPrompts = prompts.map((_, i) => i).filter((i) => !usedPrompt.has(i))
+  let li = 0
+  for (let ti = 0; ti < tiles.length && li < leftoverPrompts.length; ti++) {
+    if (tileToPrompt[ti] === null) {
+      tileToPrompt[ti] = leftoverPrompts[li]
+      li++
+    }
+  }
+  return tileToPrompt
+}
+
+/** Single-pair check: does this tile's description answer this prompt?
+ *  (Used by the RECOVERY-first retry path — a "broken" tile that finished
+ *  loading is matched to its item without re-submitting.) Requires ≥3 shared
+ *  significant tokens or ≥40% of the prompt's tokens. */
+function descMatchesPrompt(desc: string, prompt: string): boolean {
+  if (!desc || desc.trim().length < 6) return false
+  const dt = matchTokens(desc)
+  const pt = matchTokens(prompt)
+  if (dt.length === 0 || pt.length === 0) return false
+  let hit = 0
+  for (const w of dt) if (pt.some((x) => tokenHit(w, x))) hit++
+  return hit >= Math.min(3, Math.max(1, Math.ceil(pt.length * 0.4)))
 }
 
 /** Click the first element whose visible text / aria-label / title matches. */
@@ -1996,124 +2089,293 @@ async function agentClickByText(page: Page, texts: string[], selector = 'button,
   }
 }
 
-/** Open the agent settings gear and apply Confirm / aspect / model. */
-async function agentApplySettings(page: Page, cfg: AgentConfig): Promise<void> {
-  let gear: ElementHandle | null = null
-  try {
-    gear = await firstVisible(page, selList('agentGearSelectors'), 4000)
-  } catch {
-    gear = null
+/** Wait for the Angular grid (cdk-virtual-scroll-viewport) to actually
+ *  RENDER after page.goto — the SPA takes 2-5s and a fixed 1200ms sleep
+ *  races it (live-observed: the known-walk then collected 0 tiles, every
+ *  OLD tile looked "fresh", and the engine captured STALE images from
+ *  previous batches). Resolves when the viewport exists AND either shows
+ *  at least one tile img or reports the empty state (class is-empty). */
+async function uiWaitForGrid(page: Page, timeoutMs = 12_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const ready = await page
+      .evaluate(
+        (sel: string) => {
+          const vp = document.querySelector(sel)
+          if (!vp) return false
+          const cls = vp.getAttribute('class') || ''
+          if (/is-empty/.test(cls)) return true
+          return vp.querySelectorAll('img').length > 0
+        },
+        selStr('uiTileViewportSelector', 'cdk-virtual-scroll-viewport')
+      )
+      .catch(() => false)
+    if (ready || Date.now() > deadline) return
+    await sleep(400)
   }
-  if (!gear) {
-    const clicked = await agentClickByText(page, selList('agentGearTexts'))
-    if (!clicked) {
-      console.warn('[flow-bridge] agent: settings gear not found — continuing with Flow defaults (non-fatal)')
-      return
-    }
-  } else {
-    try {
-      await gear.click({ timeout: 3000 })
-    } catch {
-      /* dialog may open anyway */
-    }
-  }
-  await sleep(600)
+}
 
-  // The settings dialog (sheet/popover in real Flow, a panel in the mock).
-  let dialog: ElementHandle | null = null
-  try {
-    dialog = await firstVisible(page, selList('agentSettingsDialogSelectors'), 4000)
-  } catch {
-    dialog = null
-  }
-  if (!dialog) {
-    console.warn('[flow-bridge] agent: settings dialog did not open — continuing with Flow defaults (non-fatal)')
+/** Toggle the composer into AGENT mode (2026-09 UI): an exact-text "Agent"
+ *  button. Agent mode is detected by its control set (aria "Agent
+ *  instructions" / exact "Settings" tune button); normal mode shows the
+ *  aria "Settings trigger" pill ("Video · 360p · 8s …"). Toggling twice
+ *  would flip back to video mode, so the state is DETECTED first. */
+async function uiEnsureAgentMode(page: Page): Promise<boolean> {
+  const inAgentMode = await page
+    .evaluate(
+      ({ signals, normalSignals }: { signals: string[]; normalSignals: string[] }) => {
+        const controls = Array.from(document.querySelectorAll('button, [role="button"], [aria-label]'))
+          .map((b) => `${b.getAttribute('aria-label') || ''}`)
+          .filter(Boolean)
+        const hasAgent = signals.some((s) => controls.some((c) => c.toLowerCase() === s.toLowerCase()))
+        const hasNormal = normalSignals.some((s) => controls.some((c) => c.toLowerCase().includes(s.toLowerCase())))
+        return hasAgent && !hasNormal
+      },
+      { signals: selList('uiAgentModeSignals'), normalSignals: selList('uiNormalModeSignals') }
+    )
+    .catch(() => false)
+  if (inAgentMode) return true
+  const toggled = await page
+    .evaluate((exactTexts: string[]) => {
+      for (const node of Array.from(document.querySelectorAll('button, [role="button"]'))) {
+        const el = node as HTMLElement
+        if (!(el.offsetParent || el.getClientRects().length)) continue
+        const text = (el.textContent || '').trim().toLowerCase()
+        if (exactTexts.some((t) => text === t)) {
+          el.click()
+          return true
+        }
+      }
+      return false
+    }, selList('uiAgentToggleExactTexts').map((t) => t.toLowerCase()))
+    .catch(() => false)
+  if (toggled) await sleep(2000)
+  return toggled
+}
+
+/** Apply the Agent settings (2026-09 UI): the tune button (aria "Settings")
+ *  opens the Agent settings popover — Confirm before generating = Never,
+ *  Image default aspect 16:9, scale x1, model from config. Every knob is
+ *  best-effort (Flow's defaults are already 16:9 / x1 / Nano Banana 2 Lite
+ *  when the config matches). Returns a short description of what applied. */
+async function agentApplySettings(page: Page, cfg: AgentConfig): Promise<void> {
+  if (!uiEnsureAgentMode(page)) {
+    console.warn('[flow-bridge] agent: Agent mode toggle not found — continuing with the composer defaults (non-fatal)')
     return
   }
+  // Open the tune popover (aria-label exactly "Settings" — NOT "Settings trigger").
+  const opened = await page
+    .evaluate((aria: string) => {
+      for (const node of Array.from(document.querySelectorAll('button, [role="button"]'))) {
+        const el = node as HTMLElement
+        if (!(el.offsetParent || el.getClientRects().length)) continue
+        if ((el.getAttribute('aria-label') || '').trim() === aria) {
+          el.click()
+          return true
+        }
+      }
+      return false
+    }, selStr('uiTuneButtonAria', 'Settings'))
+    .catch(() => false)
+  if (!opened) {
+    console.warn('[flow-bridge] agent: settings (tune) button not found — Flow defaults stand (non-fatal)')
+    return
+  }
+  await sleep(1800)
 
-  const knobs: Array<{ keywords: string[]; value: string; what: string }> = [
-    { keywords: ['confirm'], value: cfg.confirmMode, what: `Confirm=${cfg.confirmMode}` },
-    { keywords: ['aspect', 'ratio'], value: cfg.aspectRatio, what: `Aspect=${cfg.aspectRatio}` },
-    { keywords: ['model'], value: cfg.model, what: `Model=${cfg.model}` }
+  const knobs: Array<{ texts: string[]; what: string }> = [
+    // Confirm before generating = Never — the automation must never sit on a
+    // confirmation dialog (config default "Never").
+    { texts: selList('uiAgentConfirmNeverTexts'), what: `Confirm=${cfg.confirmMode}` },
+    { texts: selList('uiAgentAspectTexts'), what: `Aspect=${cfg.aspectRatio}` },
+    { texts: selList('uiAgentScaleTexts'), what: 'Scale=x1' }
   ]
   const applied: string[] = []
   for (const knob of knobs) {
-    try {
-      // Native <select> whose enclosing label mentions the knob.
-      const set = (await page.evaluate(
-        ({ keywords, value }) => {
-          const selects = Array.from(document.querySelectorAll('select'))
-          for (const sel of selects) {
-            const labelEl = sel.closest('label') || (sel.id ? document.querySelector(`label[for="${sel.id}"]`) : null)
-            const scope = (labelEl?.textContent || sel.getAttribute('aria-label') || sel.name || '').toLowerCase()
-            if (!keywords.some((k) => scope.includes(k))) continue
-            const opt = Array.from(sel.options).find(
-              (o) => o.value === value || (o.textContent || '').trim().toLowerCase() === value.toLowerCase()
-            )
-            if (!opt) continue
-            sel.value = opt.value
-            sel.dispatchEvent(new Event('input', { bubbles: true }))
-            sel.dispatchEvent(new Event('change', { bubbles: true }))
-            return true
+    if (!knob.texts.length) continue
+    const done = await page
+      .evaluate(
+        (texts: string[]) => {
+          const vis = (el: Element) => !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+          // Find the element whose EXACT text matches, then click the nearest
+          // clickable ancestor (Material radios wrap their label in spans —
+          // clicking the span's radio host is what toggles them).
+          const all = Array.from(document.querySelectorAll('*')).filter(vis)
+          const exact = all.find((el) => {
+            // only leaf-ish nodes (a container with all the panel text would match everything)
+            const own = Array.from(el.childNodes)
+              .filter((n) => n.nodeType === 3)
+              .map((n) => n.textContent?.trim())
+              .join(' ')
+            const total = (el.textContent || '').trim()
+            if (total !== texts[0]) return false
+            return own.length === 0 || own === texts[0] || el.children.length === 0 || (el.textContent || '').trim().length < 40
+          })
+          if (!exact) return false
+          const clickable = exact.closest(
+            'mat-radio-button, [role="radio"], [role="option"], [role="menuitem"], button, label, [class*="option" i], [class*="radio" i]'
+          )
+          ;(clickable ?? exact).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+          return true
+        },
+        knob.texts.map((t) => t.toLowerCase())
+      )
+      .catch(() => false)
+    if (done) applied.push(knob.what)
+    await sleep(500)
+  }
+  // Model: open the model dropdown and pick the configured model (best effort).
+  try {
+    const modelPicked = await page
+      .evaluate((model: string) => {
+        const vis = (el: Element) => !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+        const triggers = Array.from(document.querySelectorAll('button, [role="button"], [role="combobox"]')).filter(vis)
+        const trig = triggers.find((b) => (b.textContent || '').toLowerCase().includes(model.toLowerCase()))
+        const target = trig ?? triggers.find((b) => /arrow_drop_down|model/i.test(b.textContent || ''))
+        if (!target) return false
+        ;(target as HTMLElement).click()
+        return true
+      }, cfg.model)
+      .catch(() => false)
+    if (modelPicked) {
+      await sleep(900)
+      const chosen = await agentClickByText(page, [cfg.model], '[role="option"], [role="menuitem"], [class*="option" i]')
+      if (chosen) applied.push(`Model=${cfg.model}`)
+    }
+  } catch {
+    /* one knob missing must never kill the batch */
+  }
+  // CLOSE the settings PANEL (2026-09 UI: it is a persistent right-side
+  // sheet with a "Save" button — while it is open the composer is NOT in
+  // the DOM at all (live-observed: submit failed with "composer not
+  // found"). The success condition is the COMPOSER being visible again;
+  // try Save → Escape → the panel's own back arrow (right-side x position —
+  // never the project-wide top-left Back that leaves the project).
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const composerVisible = await page
+      .evaluate(
+        (sels: string[]) => {
+          for (const sel of sels) {
+            for (const el of Array.from(document.querySelectorAll(sel))) {
+              if ((el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length) return true
+            }
           }
           return false
         },
-        { keywords: knob.keywords, value: knob.value }
-      )) as boolean
-      if (set) {
-        applied.push(knob.what)
-        continue
+        selList('uiComposerSelectors')
+      )
+      .catch(() => false)
+    if (composerVisible) break
+    // 1) the panel's "Save" button (commits the knobs, closes the sheet)
+    const saved = await page
+      .evaluate(() => {
+        const vis = (el: Element) => !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+        for (const b of Array.from(document.querySelectorAll('button, [role="button"]')).filter(vis)) {
+          const aria = (b.getAttribute('aria-label') || '').trim().toLowerCase()
+          const text = (b.textContent || '').trim().toLowerCase()
+          if (text === 'save' || aria === 'save') {
+            ;(b as HTMLElement).click()
+            return true
+          }
+        }
+        return false
+      })
+      .catch(() => false)
+    if (!saved) {
+      // 2) Escape
+      try {
+        await page.keyboard.press('Escape')
+      } catch {
+        /* non-fatal */
       }
-      // Custom combobox path: click the control then the matching option.
-      const combo = await dialog.$("[role='combobox'], [role='listbox'], button[aria-haspopup='listbox']")
-      if (combo) {
-        await combo.click({ timeout: 2000 }).catch(() => {})
-        await sleep(400)
-        const chosen = await agentClickByText(page, [knob.value], "[role='option'], [role='menuitem'], li")
-        if (chosen) applied.push(knob.what)
-      }
-    } catch {
-      /* one knob missing must never kill the batch */
+    }
+    await sleep(900)
+    // 3) re-check; last resort — the panel's back arrow (right 40% of the page)
+    const stillHidden = await page
+      .evaluate(
+        (sels: string[]) => {
+          for (const sel of sels) {
+            for (const el of Array.from(document.querySelectorAll(sel))) {
+              if ((el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length) return false
+            }
+          }
+          return true
+        },
+        selList('uiComposerSelectors')
+      )
+      .catch(() => true)
+    if (stillHidden) {
+      await page
+        .evaluate(() => {
+          const vis = (el: Element) => !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+          const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(vis) as HTMLElement[]
+          for (const b of buttons) {
+            const r = b.getBoundingClientRect()
+            const rightSide = r.width > 0 && r.left > window.innerWidth * 0.6
+            const aria = (b.getAttribute('aria-label') || '').toLowerCase()
+            const text = (b.textContent || '').trim().toLowerCase()
+            if (rightSide && (aria.includes('back') || text === 'arrow_back' || text === '←')) {
+              b.click()
+              return true
+            }
+          }
+          return false
+        })
+        .catch(() => false)
+      await sleep(800)
     }
   }
-
-  // Save (button or text) — closing without saving keeps defaults (non-fatal).
-  let saved = false
-  try {
-    const saveBtn = await firstVisible(page, selList('agentSaveSelectors'), 2000)
-    if (saveBtn) {
-      await saveBtn.click({ timeout: 2000 })
-      saved = true
-    }
-  } catch {
-    saved = false
-  }
-  if (!saved) saved = await agentClickByText(page, selList('agentSaveTexts'))
-  await sleep(500)
-  console.log(`[flow-bridge] agent settings: ${applied.length ? applied.join(' · ') : 'no knobs matched'}${saved ? ' (saved)' : ' (save not found — non-fatal)'}`)
+  console.log(
+    `[flow-bridge] agent settings: ${applied.length ? applied.join(' · ') : 'no knobs matched'} (tune panel closed via Save/Escape)`
+  )
 }
 
-/** Paste a whole block of prompts (one per line) and press the Agent button. */
+/** Paste a whole block of prompts (one per line) into the composer and press
+ *  the real submit (2026-09 UI): ProseMirror contenteditable + the circular
+ *  "Start generation" button (aria-label). The OLD text-matched submit path
+ *  ("agent"/"generate" text buttons) CLICKED THE AGENT MODE TOGGLE by
+ *  mistake — toggling the mode but never submitting — which is exactly the
+ *  zero-tiles failure the owner reported. Submisssion is verified by
+ *  re-reading the composer text before the button press. */
 async function agentSubmitBlock(page: Page, prompts: string[]): Promise<boolean> {
-  // The composer sits at the bottom of the chat — scroll it into reach first.
-  try {
-    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight))
-  } catch {
-    /* non-fatal */
+  // Agent mode first (block paste + one image per line). When the toggle is
+  // not found (offline mock / older UI), fall back to the ORIGINAL
+  // box-selector path so the mock engine tests keep working.
+  const agentMode = await uiEnsureAgentMode(page)
+  let focused = false
+  if (agentMode) {
+    // Wait for the composer to actually RENDER (the settings panel may have
+    // just closed; the SPA re-mounts the bottom bar) — up to 6s.
+    for (let w = 0; w < 15 && !focused; w++) {
+      focused = await page
+        .evaluate((boxSels: string[]) => {
+          for (const sel of boxSels) {
+            for (const box of Array.from(document.querySelectorAll(sel))) {
+              const el = box as HTMLElement
+              if (el.offsetParent || el.getClientRects().length) {
+                el.focus()
+                return true
+              }
+            }
+          }
+          return false
+        }, selList('uiComposerSelectors'))
+        .catch(() => false)
+      if (!focused) await sleep(400)
+    }
+  } else {
+    // OLD PATH: any visible box from the legacy agentBoxSelectors.
+    const box = await firstVisible(page, selList('agentBoxSelectors'), 6000).catch(() => null)
+    if (box) {
+      try {
+        await box.click({ timeout: 4000 })
+        focused = true
+      } catch {
+        focused = true // keyboard path still works
+      }
+    }
   }
-  await sleep(300)
-  let box: ElementHandle | null = null
-  try {
-    box = await firstVisible(page, selList('agentBoxSelectors'), 6000)
-  } catch {
-    box = null
-  }
-  if (!box) return false
-  try {
-    await box.click({ timeout: 4000 })
-  } catch {
-    /* re-rendered box — keyboard path still works */
-  }
+  if (!focused) return false
   try {
     await page.keyboard.press('Control+A')
     await page.keyboard.press('Delete')
@@ -2125,36 +2387,74 @@ async function agentSubmitBlock(page: Page, prompts: string[]): Promise<boolean>
   }
   await sleep(selNum('agentScrollSettleMs', 350))
 
-  // Press the WHITE Agent submit button. One robust pass: skip controls that
-  // smell like settings/back/close (the real gear is often labelled "Agent
-  // settings" — it must never eat the submit click), then match by text/aria.
-  let clicked = false
-  try {
-    clicked = (await page.evaluate(
-      (texts: string[]) => {
-        const skip = /settings|gear|back|cancel|close|help|menu/i
-        const nodes = Array.from(document.querySelectorAll('button, [role="button"]'))
-        for (const node of nodes) {
-          const el = node as HTMLElement
-          if (!(el.offsetParent || el.getClientRects().length)) continue // invisible
-          const label = `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`
-          if (skip.test(label)) continue
-          if (texts.some((t) => label.toLowerCase().includes(t))) {
-            el.click()
-            return true
+  // Verify the block actually landed in the composer before submitting.
+  const composerText = await page
+    .evaluate(() => {
+      const boxes = Array.from(document.querySelectorAll('.ProseMirror, [contenteditable="true"], textarea'))
+      const box = boxes.find((b) => (b as HTMLElement).offsetParent || (b as HTMLElement).getClientRects().length)
+      if (!box) return ''
+      return (box.textContent || (box as unknown as HTMLTextAreaElement).value || '').trim()
+    })
+    .catch(() => '')
+  const firstPrompt = (prompts[0] ?? '').slice(0, 40).toLowerCase()
+  if (!composerText || !composerText.toLowerCase().includes(firstPrompt.slice(0, 20))) {
+    console.warn(
+      `[flow-bridge] agent: the block did not land in the composer (read "${composerText.slice(0, 60)}") — not submitting`
+    )
+    return false
+  }
+
+  // Press the REAL submit: the circular button with aria-label "Start
+  // generation". Text-matching is deliberately NOT used in agent mode — the
+  // "Agent" pill also matches submit texts and would toggle the mode. The
+  // legacy text path only runs in the fallback (mock / old UI).
+  const submitted = await page
+    .evaluate(
+      ({ ariaContains, oldSels, oldTexts, allowText }: { ariaContains: string[]; oldSels: string[]; oldTexts: string[]; allowText: boolean }) => {
+        const vis = (el: Element) => !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+        const buttons = Array.from(document.querySelectorAll('button, [role="button"]')).filter(vis) as HTMLElement[]
+        // 1) NEW UI: aria-label match ("Start generation" / "Generate").
+        for (const b of buttons) {
+          const aria = (b.getAttribute('aria-label') || '').toLowerCase()
+          if (aria && ariaContains.some((t) => aria.includes(t))) {
+            b.click()
+            return 'aria:' + aria
           }
         }
-        return false
+        // 2) OLD UI / mock: submit button selectors (type=submit etc.).
+        for (const sel of oldSels) {
+          for (const b of Array.from(document.querySelectorAll(sel))) {
+            if (!vis(b)) continue
+            ;(b as HTMLElement).click()
+            return 'sel:' + sel
+          }
+        }
+        // 3) LEGACY text path (mock/old UI ONLY — never in agent mode).
+        if (allowText) {
+          const skip = /settings|gear|back|cancel|close|help|menu/i
+          for (const b of buttons) {
+            const label = `${b.textContent || ''} ${b.getAttribute('aria-label') || ''}`.toLowerCase()
+            if (skip.test(label)) continue
+            if (oldTexts.some((t) => label.includes(t))) {
+              b.click()
+              return 'text:' + label.slice(0, 30)
+            }
+          }
+        }
+        // 4) Keyboard fallback (Enter submits in the old chat composer).
+        return null
       },
-      selList('agentSubmitTexts').map((t) => t.toLowerCase())
-    )) as boolean
-  } catch {
-    clicked = false
-  }
-  if (!clicked) {
+      {
+        ariaContains: selList('uiSubmitAriaContains'),
+        oldSels: selList('agentSubmitSelectors'),
+        oldTexts: selList('agentSubmitTexts').map((t) => t.toLowerCase()),
+        allowText: !agentMode
+      }
+    )
+    .catch(() => null)
+  if (!submitted) {
     try {
       await page.keyboard.press('Enter')
-      clicked = true
     } catch {
       return false
     }
@@ -2163,15 +2463,120 @@ async function agentSubmitBlock(page: Page, prompts: string[]): Promise<boolean>
   return true
 }
 
-/** Progressive scroll pass — defeats lazy-loading (new tiles materialize only
- *  near the viewport). Walks the page and the biggest scrollable container. */
-async function agentScrollPass(page: Page): Promise<void> {
+/** VIRTUAL-SCROLL-SAFE tile collection (2026-09 UI, live-observed bug):
+ *  the Flow grid virtualizes tiles — a static DOM query only sees the
+ *  current render window. The engine's "known tiles before submit"
+ *  snapshot therefore MISSED tiles below the fold, and those OLD tiles
+ *  looked "fresh" when the scroll pass rendered them — the engine then
+ *  captured STALE images (E2E: a giraffe/fire-truck/chessboard batch
+ *  returned pancake/sailboat/balloon images from the PREVIOUS run).
+ *  This collector WALKS the entire scroll range, unioning every tile
+ *  (new-UI img + old-UI [data-tile-id]) seen at ANY position, plus the
+ *  failed-generation texts, then parks the scroll back at TOP (where the
+ *  newest batch prepends). `knownSrcs`/`wantFresh` enable an early stop
+ *  once enough fresh tiles have been seen (the wait loop's fast path). */
+async function agentScrollCollect(
+  page: Page,
+  opts: { knownSrcs?: Set<string>; wantFresh?: number } = {}
+): Promise<{ tiles: AgentTileSnapshot[]; failedTexts: string[]; walkedMs: number }> {
   const step = Math.max(200, selNum('agentScrollStepPx', 600))
   const settle = Math.max(100, selNum('agentScrollSettleMs', 350))
+  const startedAt = Date.now()
+  const empty = { tiles: [] as AgentTileSnapshot[], failedTexts: [] as string[], walkedMs: 0 }
   try {
-    await page.evaluate(
-      async ({ stepPx, settleMs }) => {
+    const raw = (await page.evaluate(
+      async ({
+        imgSel,
+        viewportSel,
+        failedPatterns,
+        knownList,
+        wantFresh,
+        stepPx,
+        settleMs
+      }: {
+        imgSel: string
+        viewportSel: string
+        failedPatterns: string[]
+        knownList: string[]
+        wantFresh: number
+        stepPx: number
+        settleMs: number
+      }) => {
         const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+        const known = new Set(knownList)
+        const seen = new Map<string, { tileId: string; src: string; w: number; desc: string; ok: boolean }>()
+        const failedTexts: string[] = []
+
+        const tileDesc = (im: HTMLImageElement): string => {
+          let el: Element | null = im
+          for (let d = 0; d < 6 && el; d++, el = el.parentElement) {
+            const t = (el.textContent || '').trim().replace(/\s+/g, ' ')
+            if (t.length > 8 && t.length < 220) {
+              return t.replace(/^(favorite|redo|more_vert|image|star|download|delete|edit|close|add|share)[\s]*/gi, '').trim()
+            }
+          }
+          return ''
+        }
+
+        const harvest = (): { freshOk: number; freshTotal: number } => {
+          let freshOk = 0
+          let freshTotal = 0
+          // NEW UI: imgs in the virtual-scroll viewport.
+          for (const im of Array.from(document.querySelectorAll(imgSel)) as HTMLImageElement[]) {
+            const src = im.getAttribute('src') || im.currentSrc || ''
+            if (!src) continue
+            const desc = tileDesc(im)
+            const ok = im.complete && im.naturalWidth > 100
+            const prev = seen.get(src)
+            if (!prev) {
+              seen.set(src, { tileId: src, src, w: im.naturalWidth, desc, ok })
+            } else {
+              if (ok && !prev.ok) {
+                prev.ok = true
+                prev.w = im.naturalWidth
+              }
+              if (desc && !prev.desc) prev.desc = desc
+            }
+            if (!known.has(src)) {
+              freshTotal++
+              if (ok) freshOk++
+            }
+          }
+          // OLD UI / mock: [data-tile-id] containers.
+          for (const t of Array.from(document.querySelectorAll('[data-tile-id]'))) {
+            const tileId = t.getAttribute('data-tile-id') || ''
+            if (!tileId || seen.has(tileId)) continue
+            const im = (t as HTMLElement).querySelector('img')
+            const desc = (t.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200)
+            if (!im) {
+              seen.set(tileId, { tileId, src: '', w: 0, desc, ok: false })
+              continue
+            }
+            const im2 = im as HTMLImageElement
+            const src = im2.currentSrc || im2.getAttribute('src') || ''
+            const ok = im2.complete && im2.naturalWidth > 100
+            seen.set(tileId, { tileId, src, w: im2.naturalWidth, desc, ok })
+            if (src && !known.has(src)) {
+              freshTotal++
+              if (ok) freshOk++
+            }
+          }
+          // Failed-generation tiles (text-only, live at the top).
+          if (failedTexts.length === 0) {
+            try {
+              const vp = document.querySelector(viewportSel)
+              const text = vp?.textContent || ''
+              for (const pat of failedPatterns) {
+                const i = text.toLowerCase().indexOf(pat.toLowerCase())
+                if (i >= 0) failedTexts.push(text.slice(Math.max(0, i - 60), i + 220).replace(/\s+/g, ' ').trim())
+              }
+            } catch {
+              /* best effort */
+            }
+          }
+          return { freshOk, freshTotal }
+        }
+
         const scroller =
           Array.from(document.querySelectorAll('*'))
             .filter((el) => {
@@ -2185,32 +2590,63 @@ async function agentScrollPass(page: Page): Promise<void> {
           (document.scrollingElement as HTMLElement | null)
         const root = scroller ?? (document.scrollingElement as HTMLElement)
         const max = Math.max(0, root.scrollHeight - root.clientHeight)
+        let stats = harvest() // top position
+        if (wantFresh > 0 && stats.freshOk >= wantFresh) {
+          return { seen: Array.from(seen.values()), failedTexts, stoppedEarly: true }
+        }
         for (let y = 0; y <= max; y += stepPx) {
           root.scrollTop = Math.min(y, max)
           await wait(settleMs)
+          stats = harvest()
+          if (wantFresh > 0 && stats.freshOk >= wantFresh) break
         }
-        root.scrollTop = max
-        await wait(200)
+        // Park back at TOP (the newest batch prepends there) and re-harvest.
+        root.scrollTop = 0
+        await wait(150)
+        harvest()
+        return { seen: Array.from(seen.values()), failedTexts, stoppedEarly: false }
       },
-      { stepPx: step, settleMs: settle }
-    )
+      {
+        imgSel: selStr('uiTileImgSelector', 'cdk-virtual-scroll-viewport img'),
+        viewportSel: selStr('uiTileViewportSelector', 'cdk-virtual-scroll-viewport'),
+        failedPatterns: selList('uiFailedTilePatterns'),
+        knownList: [...(opts.knownSrcs ?? new Set<string>())],
+        wantFresh: opts.wantFresh ?? 0,
+        stepPx: step,
+        settleMs: settle
+      }
+    )) as {
+      seen: Array<{ tileId: string; src: string; w: number; desc: string; ok: boolean }>
+      failedTexts: string[]
+      stoppedEarly: boolean
+    }
+    const tiles: AgentTileSnapshot[] = raw.seen.map((r, i) => ({
+      tileId: r.tileId,
+      src: r.src,
+      domIndex: i,
+      status: r.ok ? 'ok' : r.w === 0 && !r.src ? 'pending' : 'broken',
+      desc: r.desc
+    }))
+    return { tiles, failedTexts: raw.failedTexts ?? [], walkedMs: Date.now() - startedAt }
   } catch {
-    /* transient — the next pass retries */
+    return empty
   }
 }
 
-/** Wait until `want` new tiles land (ok+broken) and none are still pending.
- *  Returns the fresh tiles in DOM order (== generation order == prompt order).
- *  Touches the queue every 30s so the Task-35 stall watchdog (jobStallMs)
- *  never kills a legitimately slow batch (real Flow: ~20-40s per image).
+/** Wait until `want` new tiles land and none are still pending. Each poll is
+ *  a full VIRTUAL-SCROLL-SAFE walk (agentScrollCollect) — the union of every
+ *  tile seen at any scroll position — so fresh detection can never mistake a
+ *  below-the-fold OLD tile for a new one. Touches the queue every 30s so the
+ *  Task-35 stall watchdog never kills a legitimately slow batch (real Flow:
+ *  ~10-20s per image on the fast models).
  *
- *  ZERO-PRODUCTIVITY GUARD (owner-observed bug: a 454-image job ground for
- *  14+ minutes with ZERO images ever landing): a healthy session lands the
- *  FIRST tile in well under a minute. Not a single fresh tile for
- *  `agentFirstImageMs` (selectors.json, default 150s) is the dead-session /
- *  quota signature — return `dead: true` so the caller fails the JOB
- *  honestly instead of blind-waiting the whole batch budget. `job` is also
- *  passed so the watchdog's stop flag interrupts the wait immediately. */
+ *  ZERO-PRODUCTIVITY GUARD + HONEST FAILURE DETECTION: not a single fresh
+ *  tile for `agentFirstImageMs` is EITHER a dead session OR Google rejecting
+ *  the generation — the walk also collects Google's rejection text ("Failed
+ *  — We noticed some unusual activity…") so the caller can fail HONESTLY
+ *  with the real reason instead of the old blanket (false) "dead-session"
+ *  diagnosis. `job` is passed so the watchdog's stop flag interrupts the
+ *  wait. */
 async function agentWaitForTiles(
   page: Page,
   job: BatchJob,
@@ -2218,7 +2654,13 @@ async function agentWaitForTiles(
   want: number,
   deadline: number,
   jobId: string | null = null
-): Promise<{ ok: AgentTileSnapshot[]; broken: AgentTileSnapshot[]; all: AgentTileSnapshot[]; dead?: boolean }> {
+): Promise<{
+  ok: AgentTileSnapshot[]
+  broken: AgentTileSnapshot[]
+  all: AgentTileSnapshot[]
+  dead?: boolean
+  failedText?: string
+}> {
   const pollMs = Math.max(300, selNum('batchPollMs', 700))
   const firstImageMs = Math.max(20_000, selNum('agentFirstImageMs', 150_000))
   const firstImageDeadline = Date.now() + firstImageMs
@@ -2226,22 +2668,30 @@ async function agentWaitForTiles(
   let lastTouch = 0
   for (;;) {
     if (job.stopped) return { ok: [], broken: [], all: [], dead: false } // watchdog/external stop — exit NOW
-    const tiles = await agentSnapshotTiles(page)
-    const fresh = tiles.filter((t) => !known.has(t.tileId)).sort((a, b) => a.domIndex - b.domIndex)
+    const snap = await agentScrollCollect(page, { knownSrcs: known, wantFresh: want })
+    const fresh = snap.tiles.filter((t) => t.tileId && !known.has(t.tileId))
     const ok = fresh.filter((t) => t.status === 'ok')
     const broken = fresh.filter((t) => t.status === 'broken')
     const pending = fresh.length - ok.length - broken.length
     if (fresh.length >= want && pending === 0) return { ok, broken, all: fresh }
     if (Date.now() > deadline) return { ok, broken, all: fresh } // capture what landed; retry the rest
-    if (fresh.length === 0 && Date.now() > firstImageDeadline) {
-      console.warn(
-        `[flow-bridge] agent: ZERO tiles after ${Math.round((Date.now() - waitStartedAt) / 1000)}s — dead-session signature, aborting the wait`
-      )
-      return { ok: [], broken: [], all: [], dead: true }
+    if (fresh.length === 0) {
+      // HONEST FAILURE DETECTION (2026-09 UI): Google renders rejected
+      // generations as text tiles ("Failed — unusual activity…"). Report
+      // Google's own words — NOT "session ended".
+      if (snap.failedTexts.length > 0) {
+        const text = snap.failedTexts[0].slice(0, 200)
+        console.warn(`[flow-bridge] agent: generation REJECTED by Google Flow — "${text}"`)
+        return { ok: [], broken: [], all: [], failedText: text }
+      }
+      if (Date.now() > firstImageDeadline) {
+        console.warn(
+          `[flow-bridge] agent: ZERO tiles after ${Math.round((Date.now() - waitStartedAt) / 1000)}s — dead-session signature, aborting the wait`
+        )
+        return { ok: [], broken: [], all: [], dead: true }
+      }
     }
 
-    // scroll to materialize lazy tiles (new generations appear at the bottom)
-    if (pending > 0 || fresh.length < want) await agentScrollPass(page)
     const now = Date.now()
     if (jobId && now - lastTouch > 30_000) {
       lastTouch = now
@@ -2251,9 +2701,11 @@ async function agentWaitForTiles(
   }
 }
 
-/** Capture one tile: in-page byte fetch FIRST; element-screenshot fallback
- *  (the Chrome extension's visible-tab technique — works when Flow serves the
- *  image from a CORS/protected URL the page itself may render but not fetch). */
+/** Capture one tile: in-page byte fetch FIRST (the 2026-09 img src attribute
+ *  is a SAME-ORIGIN /asb/… URL — fetch works, unlike the signed CDN
+ *  currentSrc which CORS-blocks); element-screenshot fallback (works even
+ *  for CORS/protected URLs). The OLD data-tile-id lookup is kept for the
+ *  offline mock. */
 async function agentCaptureTile(
   page: Page,
   tile: AgentTileSnapshot
@@ -2266,19 +2718,30 @@ async function agentCaptureTile(
   }
   // Screenshot fallback: locate the tile's <img> element and capture it.
   try {
-    const handles = await page.$$('[data-tile-id]')
-    for (const h of handles) {
-      const id = await h.getAttribute('data-tile-id')
-      if (id !== tile.tileId) continue
-      const img = await h.$('img')
-      if (!img) break
+    // NEW UI: match by src attribute (identity used by the snapshot).
+    const handle = await page.evaluateHandle(
+      ({ src, tileId }: { src: string; tileId: string }) => {
+        const imgs = Array.from(document.querySelectorAll('cdk-virtual-scroll-viewport img'))
+        if (src) {
+          const bySrc = imgs.find((im) => (im.getAttribute('src') || '') === src || (im as HTMLImageElement).currentSrc === src)
+          if (bySrc) return bySrc
+        }
+        // OLD UI / mock: [data-tile-id] container's img.
+        const old = Array.from(document.querySelectorAll('[data-tile-id]')).find(
+          (t) => t.getAttribute('data-tile-id') === tileId
+        )
+        return old?.querySelector('img') ?? null
+      },
+      { src: tile.src, tileId: tile.tileId }
+    )
+    const img = handle.asElement()
+    if (img) {
       await img.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {})
       await sleep(200)
       const buf = (await img.screenshot({ timeout: 5000 })) as Buffer
       if (buf && buf.length >= 2000) {
         return { b64: buf.toString('base64'), ext: 'png', viaScreenshot: true }
       }
-      break
     }
   } catch {
     /* fall through to null */
@@ -2309,11 +2772,13 @@ function setAgentProgress(jobId: string | null, p: AgentBatchProgress): void {
 /** Honest whole-job abort for the dead-session signature: fail EVERY
  *  non-terminal item with the reconnect message, mark the queue job
  *  'stalled' (terminal — the app watcher's session-ended branch matches it
- *  and its photo fallback finishes the video), and stop the engine loop.
+ *  and strict mode keeps the run paused), and stop the engine loop.
+ *  STRICT-MODE HONESTY: no "finish with real photos" promise (that only
+ *  happens when the user explicitly re-enabled autoFallback).
  *  Shared by the batch wait, the retry path, and the watchdog. */
 function abortAgentJobDead(job: BatchJob, jobId: string | null, where: string): void {
   const msg =
-    'Google Flow generation stalled — the session likely ended or the account hit its quota. Reconnect Google Flow; this run can still finish with real photos.'
+    'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); the run stays paused for AI images (strict AI mode).'
   let failed = 0
   for (const id of job.ids) {
     const t = S.tasks.get(id)
@@ -2331,7 +2796,36 @@ function abortAgentJobDead(job: BatchJob, jobId: string | null, where: string): 
   job.phase = 'stalled'
   S.lastError = msg
   console.warn(
-    `[flow-bridge] agent: ${where} — dead-session signature; ${failed} pending item(s) failed HONESTLY, job marked 'stalled' (app autoFallback takes over)`
+    `[flow-bridge] agent: ${where} — dead-session signature; ${failed} pending item(s) failed HONESTLY, job marked 'stalled'`
+  )
+}
+
+/** Honest whole-job abort for a GENERATION REJECTION (2026-09 UI): Google
+ *  rendered "Failed — We noticed some unusual activity…" tiles. The session
+ *  is ALIVE (project page loads, account chip visible) — the failure is on
+ *  Google's side. The user must see Google's OWN words, never the false
+ *  "session is not connected" story. Job marked 'error' (not 'stalled') so
+ *  the app's session-ended regex does NOT match it. */
+function abortAgentJobFailed(job: BatchJob, jobId: string | null, googleText: string): void {
+  const msg = `Google Flow rejected this generation: ${googleText}`.slice(0, 300)
+  let failed = 0
+  for (const id of job.ids) {
+    const t = S.tasks.get(id)
+    if (t && t.status !== 'done' && t.status !== 'error') {
+      t.status = 'error'
+      t.error = msg
+      failed++
+    }
+  }
+  if (jobId) {
+    for (const it of q.pendingItems(jobId)) q.itemError(it.task_id, msg)
+    q.setJobPhase(jobId, 'error', msg)
+  }
+  job.stopped = true
+  job.phase = 'error'
+  S.lastError = msg
+  console.warn(
+    `[flow-bridge] agent: generation REJECTED by Google — ${failed} pending item(s) failed with Google's own message, job marked 'error'`
   )
 }
 
@@ -2345,7 +2839,7 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
     const ls = await loginState()
     if (ls === 'needs-login') {
       throw new Error(
-        'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); this run can also finish with real photos.'
+        'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); the run stays paused for AI images (strict AI mode).'
       )
     }
   }
@@ -2393,33 +2887,52 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
     await sleep(1200)
 
     // HONEST POST-GOTO CHECK (owner-observed false-submit): a signed-out or
-    // expired session gets bounced OFF the project URL. The agent-box
-    // selectors match ANY textarea — including the marketing page's — so a
-    // paste "succeeds" while generation silently never starts. Fail the job
-    // HERE with the login-required message (the app's photo fallback takes
-    // over from this honest error).
+    // expired session gets bounced OFF the project URL. Fail the job HERE
+    // with the login-required message (strict mode: the run stays paused —
+    // no silent photo substitution).
     const settledUrl = page.url() ?? ''
     if (!isMock && /flow\.google\.com\/about|accounts\.google\.com/i.test(settledUrl)) {
       throw new Error(
-        'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); this run can also finish with real photos.'
+        'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); the run stays paused for AI images (strict AI mode).'
       )
     }
 
-    // STEP 2: settings once per run (per spec: before the first generation).
+    // RENDER WAIT: the Angular SPA grid must actually exist before the
+    // known-walk — otherwise 0 tiles are "known" and every OLD tile looks
+    // fresh (the stale-capture race, live-observed 3×).
+    if (!isMock) await uiWaitForGrid(page)
+
+    // STEP 2: settings once per run (the tune knobs persist account-wide);
+    // Agent MODE is re-ensured per batch by agentSubmitBlock (a page.goto
+    // resets the composer to normal/video mode).
     if (!settingsApplied) {
       await agentApplySettings(page, cfg)
       settingsApplied = true
     }
 
-    // Snapshot the tiles that existed BEFORE this batch's submission.
-    const known = new Set((await agentSnapshotTiles(page)).map((t) => t.tileId))
+    // Snapshot EVERY tile that existed BEFORE this batch's submission — a
+    // FULL virtual-scroll walk (the static DOM query only sees the render
+    // window; below-the-fold OLD tiles must be in `known` or the wait loop
+    // would mistake them for fresh ones — live-observed stale captures).
+    // One retry if 0 collected (SPA render race safety net).
+    let knownSnap = await agentScrollCollect(page)
+    if (knownSnap.tiles.length === 0) {
+      await sleep(2000)
+      knownSnap = await agentScrollCollect(page)
+    }
+    const known = new Set(knownSnap.tiles.map((t) => t.tileId))
+    console.log(
+      `[flow-bridge] agent batch ${b + 1}: known-walk collected ${known.size} existing tile(s)${
+        knownSnap.tiles.length ? ` — top: ${knownSnap.tiles.slice(0, 3).map((t) => (t.desc || t.src.slice(-20)).slice(0, 40)).join(' | ')}` : ''
+      } (${knownSnap.walkedMs}ms)`
+    )
 
     // Submit the whole block; every item becomes 'running'.
     const prompts = batchItems.map((t) => t.prompt)
     const submitted = await agentSubmitBlock(page, prompts)
     if (!submitted) {
       const msg =
-        "Flow's Agent input was not found — Flow's UI may have changed (or the session ended). Edit agentBoxSelectors in mini-services/flow-bridge/selectors.json."
+        "Flow's Agent composer was not found or the block did not land — Flow's UI may have changed (or the session ended). Check the live view / edit uiComposerSelectors in mini-services/flow-bridge/selectors.json."
       for (const t of batchItems) {
         t.status = 'error'
         t.error = msg
@@ -2435,12 +2948,26 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
     // Wait for the whole block to render (scroll-wait; deadline per batch).
     const deadline = Date.now() + cfg.maxWaitPerBatchMs
     const landed = await agentWaitForTiles(page, job, known, batchItems.length, deadline, jobId)
+    console.log(
+      `[flow-bridge] agent batch ${b + 1}: wait returned — fresh=${landed.all.length} ok=${landed.ok.length} [${landed.all
+        .slice(0, 6)
+        .map((t) => `${t.status}:${(t.desc || t.src.slice(-16)).slice(0, 36)}`)
+        .join(' | ')}]`
+    )
+
+    // GOOGLE REJECTION (2026-09 UI): "Failed — unusual activity…" tiles.
+    // The SESSION is fine — abort with Google's own words, marked 'error'
+    // (NOT 'stalled') so the app never says "session not connected".
+    if (landed.failedText) {
+      abortAgentJobFailed(job, jobId, landed.failedText)
+      return
+    }
 
     // ZERO-PRODUCTIVITY ABORT: not ONE tile landed in agentFirstImageMs —
-    // the session is dead (or Flow broke / quota). Retrying every broken
+    // the session is dead (or Flow's UI changed). Retrying every broken
     // item and walking the remaining batches would grind for HOURS (the
     // owner-observed 14-minute 0/454 run). Fail every pending item
-    // honestly NOW so the app's photo fallback takes over immediately.
+    // honestly NOW so the run surfaces the real state immediately.
     if (landed.dead) {
       abortAgentJobDead(job, jobId, `batch ${b + 1} produced ZERO tiles`)
       return
@@ -2450,89 +2977,138 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
     const batchDir = path.join(ROOT, cfg.downloadRoot, `flow-batch-${b + 1}`)
     fs.mkdirSync(batchDir, { recursive: true })
 
-    // Capture: STRICT sequence mapping — fresh tile position p (DOM order ==
-    // generation order == prompt order) belongs to item p. A broken or
-    // un-capturable tile leaves ITS OWN item for the retry path — the
-    // sequence never shifts.
+    // Capture: PROMPT-MATCHED assignment (2026-09 UI). Tiles land in
+    // COMPLETION order — the old "DOM position p belongs to prompt p" rule
+    // silently mispaired images (the owner's "images don't match my script"
+    // complaint). Each tile renders the agent-reworded prompt as its
+    // description — token overlap identifies the exact pairing. DOM-order
+    // positional fallback (mock UI / missing or ambiguous descriptions).
     const captured: Array<{ item: Task; b64: string; ext: string; via: boolean }> = []
     const freshAll = landed.all.slice(0, batchItems.length)
+    const tileToPrompt = matchTilesToPrompts(freshAll, batchItems.map((t) => t.prompt))
+    console.log(
+      `[flow-bridge] agent batch ${b + 1}: ${
+        tileToPrompt
+          ? `prompt-matched tile assignment via descriptions [${freshAll.map((_, i) => `${i}→${tileToPrompt[i]}`).join(', ')}]`
+          : 'DOM-order tile assignment (descriptions unavailable/ambiguous)'
+      }`
+    )
     for (let p = 0; p < freshAll.length; p++) {
       const tile = freshAll[p]
-      if (tile.status !== 'ok') continue // broken/pending → the retry path owns item p
+      if (tile.status !== 'ok') continue // broken/pending → the retry path owns that item
       const cap = await agentCaptureTile(page, tile)
       if (!cap) continue
-      captured.push({ item: batchItems[p], b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot })
+      const itemIdx = tileToPrompt ? (tileToPrompt[p] ?? -1) : p
+      if (itemIdx < 0 || itemIdx >= batchItems.length) continue
+      captured.push({ item: batchItems[itemIdx], b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot })
     }
 
-    // STEP 2 (per-image retry): broken/missing images re-submit their single
-    // prompt (up to retryMax attempts each); the batch continues.
+    // PERSIST IMMEDIATELY (before any retry): a later abort must never throw
+    // away images this batch already captured (live-observed: 2/3 captured
+    // images were discarded because the retry's dead-session abort returned
+    // before the persist step — done: 0/3).
+    const persistCaptured = (list: Array<{ item: Task; b64: string; ext: string; via: boolean }>) => {
+      job.phase = 'collecting'
+      if (jobId) q.setJobPhase(jobId, 'collecting')
+      for (const c of list) {
+        if (c.item.status === 'done' || c.item.status === 'error') continue
+        const file = path.join(batchDir, `${String(++persistIdx).padStart(3, '0')}-${c.item.id}.${c.ext}`)
+        try {
+          fs.writeFileSync(file, Buffer.from(c.b64, 'base64'))
+        } catch (err) {
+          c.item.status = 'error'
+          c.item.error = `Writing the image file failed: ${err instanceof Error ? err.message : String(err)}`
+          if (jobId) q.itemError(c.item.id, c.item.error)
+          continue
+        }
+        c.item.file = file
+        c.item.ext = c.ext
+        c.item.status = 'done'
+        c.item.doneAt = Date.now()
+        if (jobId) {
+          q.itemDone(c.item.id, file, c.ext)
+          q.touchJobProgress(jobId)
+        }
+        doneTotal++
+        console.log(
+          `[flow-bridge] agent: image ${c.item.id} captured${c.via ? ' (screenshot path)' : ''} → ${path.relative(ROOT, file)} (${doneTotal}/${items0.length})`
+        )
+      }
+    }
+    let persistIdx = 0
+    persistCaptured(captured)
+
+    // STEP 2 (per-image retry) — RECOVERY FIRST: a "broken" tile of THIS
+    // batch (src not in the pre-batch known set) may simply have finished
+    // loading while the engine was walking (slow load, not dead). Only
+    // after a re-walk confirms it is still missing does the engine
+    // re-submit the single prompt. A retry that lands nothing does NOT
+    // abort the job — the captured images are already persisted and the
+    // item gets the honest never-rendered error below.
     const have = new Set(captured.map((c) => c.item.id))
-    const missing = batchItems.filter((t) => !have.has(t.id))
+    const missing = batchItems.filter((t) => !have.has(t.id) && t.status !== 'done')
     if (cfg.retryBroken && cfg.retryMax > 0 && missing.length > 0) {
       console.log(`[flow-bridge] agent batch ${b + 1}: retrying ${missing.length} broken/missing image(s)`)
       for (const t of missing) {
         if (job.stopped) break
-        for (let attempt = 1; attempt <= cfg.retryMax; attempt++) {
-          const knownNow = new Set((await agentSnapshotTiles(page)).map((x) => x.tileId))
+        for (let attempt = 0; attempt <= cfg.retryMax; attempt++) {
+          if (job.stopped) break
+          // 1) RECOVERY: re-walk and look for an ok tile of THIS batch whose
+          //    description matches the prompt.
+          const recheck = await agentScrollCollect(page, { knownSrcs: known })
+          const cand = recheck.tiles
+            .filter((x) => !known.has(x.tileId) && x.status === 'ok')
+            .find((x) => descMatchesPrompt(x.desc ?? '', t.prompt))
+          if (cand) {
+            const cap = await agentCaptureTile(page, cand)
+            if (cap) {
+              persistCaptured([{ item: t, b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot }])
+              break
+            }
+          }
+          if (attempt >= cfg.retryMax) break // no re-submits left
+          // 2) re-submit the single prompt
           const single = await agentSubmitBlock(page, [t.prompt])
           if (!single) continue
+          const knownNow = new Set(recheck.tiles.map((x) => x.tileId))
           const retryDeadline = Math.min(deadline + 120_000, Date.now() + 180_000)
           const again = await agentWaitForTiles(page, job, knownNow, 1, retryDeadline, jobId)
+          if (again.failedText) {
+            abortAgentJobFailed(job, jobId, again.failedText)
+            return // nothing more to do — Google is refusing the generations
+          }
           if (again.dead) {
-            // the session died mid-retry — same honest whole-job abort
-            abortAgentJobDead(job, jobId, `a retry in batch ${b + 1} produced ZERO tiles`)
-            return
+            // NOT necessarily a dead session — the agent may still be busy
+            // from the main batch. Log it, let the next attempt's recovery
+            // pass try again; never discard what is already persisted.
+            console.warn(
+              `[flow-bridge] agent: retry for ${t.id} produced ZERO tiles — the agent may be busy; continuing (captured images are already persisted)`
+            )
+            continue
           }
           if (again.ok.length === 0) continue
-          const cap = await agentCaptureTile(page, again.ok[0])
+          const tile = again.ok.find((x) => descMatchesPrompt(x.desc ?? '', t.prompt)) ?? again.ok[0]
+          const cap = await agentCaptureTile(page, tile)
           if (cap) {
-            captured.push({ item: t, b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot })
+            persistCaptured([{ item: t, b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot }])
             break
           }
         }
       }
     }
 
-    // Persist every captured image: file + registry + queue write-through.
-    job.phase = 'collecting'
-    if (jobId) q.setJobPhase(jobId, 'collecting')
-    let i = 0
-    for (const c of captured) {
-      const file = path.join(batchDir, `${String(i + 1).padStart(3, '0')}-${c.item.id}.${c.ext}`)
-      try {
-        fs.writeFileSync(file, Buffer.from(c.b64, 'base64'))
-      } catch (err) {
-        c.item.status = 'error'
-        c.item.error = `Writing the image file failed: ${err instanceof Error ? err.message : String(err)}`
-        if (jobId) q.itemError(c.item.id, c.item.error)
-        continue
-      }
-      c.item.file = file
-      c.item.ext = c.ext
-      c.item.status = 'done'
-      c.item.doneAt = Date.now()
-      if (jobId) {
-        q.itemDone(c.item.id, file, c.ext)
-        q.touchJobProgress(jobId)
-      }
-      doneTotal++
-      i++
-      console.log(
-        `[flow-bridge] agent: image ${c.item.id} captured${c.via ? ' (screenshot path)' : ''} → ${path.relative(ROOT, file)} (${doneTotal}/${items0.length})`
-      )
-    }
-
     // Honest failure for anything the retries could not recover.
     for (const t of batchItems) {
       if (t.status === 'running') {
         t.status = 'error'
-        t.error = 'This image never rendered in Flow (broken/timeout after retries). The photo fallback can cover this slot.'
+        t.error = 'This image never rendered in Flow (broken/timeout after retries).'
         if (jobId) q.itemError(t.id, t.error)
       }
     }
 
-    // STEP 2h: Back → next batch.
-    await agentGoBack(page)
+    // Next batch: the loop's page.goto(projectUrl) reopens the workspace
+    // fresh (the 2026-09 UI has no per-batch "Back" — the top-left back
+    // button leaves the PROJECT entirely; goto is the reliable reset).
     await sleep(600)
   }
 
@@ -2615,11 +3191,29 @@ function schedulerTick(): void {
 
   // 3) CLAIM — the fairness gate (one executor per user)
   const active = S.activeJobUsers ?? new Set<string>()
+
+  // LEAK SELF-HEAL (live-observed deadlock): the early-return path in
+  // runDefaultJob (engine busy) never released the claim schedulerTick had
+  // added, leaving 'default' permanently "active" with NOTHING running —
+  // every later job waited forever ("engine winding down" spam, waitingUsers
+  // stuck at 1). If the default user is claimed but no batch is live and no
+  // job row is executing, release the claim now.
+  if (active.has('default')) {
+    const live = S.batch
+    const liveBusy = !!(live && ['starting', 'submitting', 'collecting'].includes(live.phase))
+    if (!liveBusy && !q.executingJobFor('default')) {
+      active.delete('default')
+      console.log('[flow-bridge] scheduler: released a leaked default-user claim (self-heal)')
+    }
+  }
+
   const claim = q.claimNextJob(active)
   if (!claim) return
   active.add(claim.user_id)
   if (claim.user_id === 'default') {
-    void runDefaultJob(claim).catch((err) => console.warn('[flow-bridge] default job crashed:', err))
+    void runDefaultJob(claim)
+      .catch((err) => console.warn('[flow-bridge] default job crashed:', err))
+      .finally(() => active.delete(claim.user_id))
   } else {
     void runPoolJob(claim)
       .catch((err) => console.warn('[flow-bridge] pool job crashed:', err))

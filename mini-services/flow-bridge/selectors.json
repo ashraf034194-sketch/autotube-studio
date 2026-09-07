@@ -107,5 +107,44 @@
     "img"
   ],
   "agentScrollStepPx": 600,
-  "agentScrollSettleMs": 350
+  "agentScrollSettleMs": 350,
+  "_comment_ui2026_09": "2026-09 Flow UI ground truth (probed live on the signed-in project page): the composer is a bottom ProseMirror contenteditable; an exact-text 'Agent' button toggles Agent mode (agent mode shows aria='Settings' (tune) + 'Agent instructions' controls; normal mode shows the aria='Settings trigger' pill like 'Video · 360p · 8s …'); the submit is the circular button with aria-label 'Start generation'; generated tiles live in cdk-virtual-scroll-viewport (tile rows .tile-row.virtual-item-container, one img each, NEWEST batch PREPENDS at top, fresh imgs in DOM order == prompt order); image srcs are same-origin /asb/ URLs (in-page fetch works); Google rejections render as tiles with 'Failed' + 'unusual activity' text.",
+  "uiComposerSelectors": [
+    ".ProseMirror",
+    "div[contenteditable='true'][role='textbox']",
+    "textarea[placeholder*='What do you want to create' i]",
+    "div[contenteditable='true']",
+    "textarea"
+  ],
+  "uiAgentToggleExactTexts": [
+    "agent"
+  ],
+  "uiAgentModeSignals": [
+    "Agent instructions"
+  ],
+  "uiNormalModeSignals": [
+    "Settings trigger"
+  ],
+  "uiSettingsTriggerAria": "Settings trigger",
+  "uiTuneButtonAria": "Settings",
+  "uiSubmitAriaContains": [
+    "start generation",
+    "generate"
+  ],
+  "uiTileViewportSelector": "cdk-virtual-scroll-viewport",
+  "uiTileImgSelector": "cdk-virtual-scroll-viewport img",
+  "uiFailedTilePatterns": [
+    "unusual activity",
+    "not been charged",
+    "generation failed"
+  ],
+  "uiAgentConfirmNeverTexts": [
+    "never"
+  ],
+  "uiAgentAspectTexts": [
+    "16:9"
+  ],
+  "uiAgentScaleTexts": [
+    "x1"
+  ]
 }

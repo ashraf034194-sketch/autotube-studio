@@ -381,6 +381,15 @@ async function startBatchEngine(
     if (!ctx) break
     const { imageJob: ij } = ctx
 
+    // STALE-WATCHER GUARD (live-observed kill chain): a newer engine start
+    // REPLACED this run in the registry — this watcher's job is dead, and
+    // its terminal handling (browser close, error narration) must NOT fire
+    // and murder the LIVE engine's browser mid-batch.
+    if (flowAutoRuns.get(run.autopilotId) !== run) {
+      log(run, 'A newer engine instance took over this run — old watcher stops (no error, no browser close).')
+      return true
+    }
+
     // V2: poll the persistent JOB (one cheap SQLite read); legacy: the
     // in-memory batch. The v2 shape is adapted so the item handling below
     // is shared verbatim — including the Task-39 agent-batch telemetry
@@ -442,10 +451,10 @@ async function startBatchEngine(
       ) {
         run.status = 'error'
         run.lastError =
-          'The Flow session ended or generation stalled — reconnect Google Flow to resume (strict AI mode: this run waits for AI images).'
+          'Generation stalled with zero images — the Flow session may have ended OR Google is blocking generations from this account. This run stays paused for AI images (strict AI mode); check the AI studio connection.'
         log(
           run,
-          `ZERO images after ${Math.round(ZERO_PRODUCT_MS / 60_000)} minutes of execution — the Flow session is dead; the run stays paused for reconnection.`
+          `ZERO images after ${Math.round(ZERO_PRODUCT_MS / 60_000)} minutes of execution — the run stays paused (strict AI mode).`
         )
         break
       }
@@ -508,12 +517,19 @@ async function startBatchEngine(
           if (/login required|prompt box was not found|may not be secure|session ended/i.test(bst.error)) {
             run.status = 'error'
             log(run, `Batch died — ${bst.error}`)
+          } else if (/rejected this generation|unusual activity/i.test(bst.error)) {
+            // GOOGLE REJECTION (2026-09 UI): the session is FINE — Google
+            // refused the generation itself. Surface Google's own words; the
+            // run waits for the user (retry / reconnect / investigate),
+            // never the false "session not connected" story.
+            run.status = 'error'
+            log(run, `Google rejected the generation — ${bst.error}`)
           } else if ((bst.stalled === true || bst.phase === 'stalled') && run.doneCount === 0) {
             // Watchdog stall with ZERO images — honest strict-mode phrasing:
             // reconnect to resume (autoFallback only engages when the user
             // explicitly turned it back on).
             run.lastError =
-              'The Flow session ended or generation stalled — reconnect Google Flow to resume (strict AI mode: this run waits for AI images).'
+              'Generation stalled with zero images — the Flow session may have ended OR Google is blocking generations from this account. This run stays paused for AI images (strict AI mode); check the AI studio connection.'
             run.status = 'error'
             log(run, `Batch stalled with zero images — ${bst.error}`)
           }
@@ -538,6 +554,13 @@ async function worker(run: FlowAutoRun): Promise<void> {
     run.status = 'running'
     for (;;) {
       if (run.stopRequested) break
+
+      // STALE-WATCHER GUARD: a newer engine start replaced this instance —
+      // exit silently (no error narration, no terminal side effects).
+      if (flowAutoRuns.get(run.autopilotId) !== run) {
+        log(run, 'A newer engine instance took over this run — this engine stops.')
+        return
+      }
 
       // The autopilot job must still be paused and waiting.
       const ctx = runContext(run)
@@ -714,6 +737,29 @@ async function worker(run: FlowAutoRun): Promise<void> {
       }
     }
 
+    // ── HONEST TERMINAL REASON (2026-09 owner complaint) ──────────────────
+    // A GOOGLE REJECTION ("Failed — We noticed some unusual activity…") is
+    // NOT a connection problem — the session is alive. The office feed must
+    // carry Google's own words so the user sees the REAL reason instead of
+    // the old blanket (false) "session is not connected" story.
+    if (run.status === 'error' && run.lastError && /rejected this generation|unusual activity/i.test(run.lastError)) {
+      const jobForOffice = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+      if (jobForOffice) {
+        logOfficeEvent(
+          jobForOffice,
+          'images',
+          'error',
+          `AI image generation was rejected by Google Flow — ${run.lastError.replace(/^Google Flow rejected this generation:\s*/i, '').slice(0, 200)} (the studio session is still connected; retry the run or check the account in Google Flow).`
+        )
+        jobForOffice.live.images.currentLabel = `Google Flow rejected the generation (unusual activity) — run paused for AI images (strict AI mode)`.slice(
+          0,
+          240
+        )
+      }
+      log(run, 'Google Flow rejected the generation — the run stays paused (strict AI mode; no real-photo substitution).')
+      return
+    }
+
     // ── FALLBACK (login death OR unfinished slots) — EXPLICIT OPT-IN ONLY ──
     // STRICT AI MODE (owner rule 2026-09, default): whatever went wrong
     // (session died, Flow UI changed, generation keeps failing), the run
@@ -771,7 +817,7 @@ async function worker(run: FlowAutoRun): Promise<void> {
               'info',
               run.doneCount > 0
                 ? `The AI studio stopped after ${run.doneCount} image(s) — this run is waiting for the Google Flow session to come back (strict AI mode: only AI images). Connect once and it resumes by itself.`
-                : 'The AI studio session is not connected — this run is waiting for Google Flow (strict AI mode: only AI images). Connect once and it resumes by itself.'
+                : `The AI studio could not generate images — ${reason}. This run is waiting for Google Flow (strict AI mode: only AI images; connect once and it resumes by itself).`
             )
             jobForOffice.live.images.currentLabel = `Waiting for Google Flow — ${reason} (strict AI mode: only AI images; reconnect to resume)`.slice(0, 240)
           }
@@ -790,10 +836,16 @@ async function worker(run: FlowAutoRun): Promise<void> {
     run.currentPrompt = null
     run.doneAt = Date.now()
     // The next stage (video assembly) needs the RAM that the bridge's Chromium
-    // holds — close the background browser now. The persistent profile keeps
-    // the Google login, and it relaunches on demand (login / open-app / the
-    // next generate task), so this is invisible to the user.
-    void bridgeControl('close-browser').catch(() => {})
+    // holds — close the background browser ONLY when the run actually
+    // COMPLETED (assembly is about to start). On a strict pause / error /
+    // partial the browser MUST STAY ALIVE: closing it (the old behavior)
+    // murdered the bridge's live engine mid-batch the moment a STALE watcher
+    // wound down (live-observed: "browser context closed" → zero-tile abort
+    // → false dead-session diagnosis). The persistent profile keeps the
+    // login either way; a later completed run re-frees the RAM.
+    if (run.status === 'completed') {
+      void bridgeControl('close-browser').catch(() => {})
+    }
   }
 }
 
