@@ -331,6 +331,26 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
         log(
           `watchdog: flow run ${job.id} stays paused (strict AI mode) — ${res.error ?? 'bridge not ready'}`
         )
+        // LABEL SELF-CORRECTION: mirror the CURRENT refusal reason into the
+        // run's pause label. A label written in an earlier moment (e.g. a
+        // false "Flow Bridge is offline" captured mid-probe, or a stale
+        // reason from before a bridge restart) would otherwise keep showing
+        // the user wrong advice forever — the UI reads this label verbatim
+        // (live-observed: the run told the owner to start a service that
+        // was already running, while the real blocker was the Google login).
+        try {
+          if (job.live?.images && res.error) {
+            job.live.images.currentLabel = (
+              'Waiting for Google Flow — connect once to resume (strict AI mode: this video uses only AI images). ' +
+              res.error
+            ).slice(0, 240)
+            job.live.images.error = null
+            const persist = await import('./persist')
+            void persist.persistRun(job)
+          }
+        } catch {
+          /* cosmetic — the log line above already carries the truth */
+        }
       }
       return
     }

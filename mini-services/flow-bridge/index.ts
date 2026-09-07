@@ -184,6 +184,8 @@ interface BridgeState {
   pool?: Map<string, PoolCtx>
   /** whole-payload cache for /api/status (10k pollers → 1 build / 2.5s) */
   statusCache?: { at: number; payload: Record<string, unknown> } | null
+  /** in-flight background status rebuild (stale-while-revalidate guard) */
+  statusRebuild?: Promise<void> | null
   /** AGENT-BATCH (Task 39): live per-batch progress, keyed by jobId —
    *  reported through GET /api/v2/job/:id as `batches` */
   agentProgress?: Map<string, AgentBatchProgress>
@@ -232,6 +234,7 @@ if (S.lastSessionProbe === undefined) S.lastSessionProbe = 0
 if (S.lastUserNav === undefined) S.lastUserNav = 0
 if (S.activeJobUsers === undefined) S.activeJobUsers = new Set<string>()
 if (S.pool === undefined) S.pool = new Map<string, PoolCtx>()
+if (S.statusRebuild === undefined) S.statusRebuild = null
 if (S.statusCache === undefined) S.statusCache = null
 if (S.agentProgress === undefined) S.agentProgress = new Map<string, AgentBatchProgress>()
 if (S.agentSettingsDone === undefined) S.agentSettingsDone = false
@@ -891,10 +894,36 @@ async function statusPayload(): Promise<Record<string, unknown>> {
   // build per 2.5s (login probe + fingerprint + cookie sync). Rebuilds early
   // whenever the login state was invalidated (loginCache.at = 0) or refreshed
   // (at newer than the cache) — e.g. right after a cookie import.
+  //
+  // STALE-WHILE-REVALIDATE (fix, live-observed): a busy/slow browser made the
+  // probe build take 5–20s; /api/status then blocked past the app-side
+  // timeout and the app answered a FALSE "bridge offline" while everything
+  // was actually running. Now a stale-but-consistent cache is served
+  // IMMEDIATELY and the rebuild happens in the background (one in-flight
+  // build max — concurrent pollers share it). Only a login-state
+  // invalidation/refresh still builds synchronously (rare, and the caller
+  // needs the fresh loginState right away).
   const loginAt = S.loginCache?.at ?? 0
-  if (S.statusCache && Date.now() - S.statusCache.at < 2500 && loginAt !== 0 && loginAt < S.statusCache.at) {
+  const cacheConsistent = !!S.statusCache && loginAt !== 0 && loginAt < S.statusCache.at
+  if (cacheConsistent && S.statusCache) {
+    if (Date.now() - S.statusCache.at < 2500) return S.statusCache.payload
+    if (!S.statusRebuild) {
+      S.statusRebuild = (async () => {
+        try {
+          await buildStatusPayload()
+        } catch {
+          /* best effort — the stale cache stays served */
+        } finally {
+          S.statusRebuild = null
+        }
+      })()
+    }
     return S.statusCache.payload
   }
+  return await buildStatusPayload()
+}
+
+async function buildStatusPayload(): Promise<Record<string, unknown>> {
   let done = 0
   let failed = 0
   for (const t of S.tasks.values()) {

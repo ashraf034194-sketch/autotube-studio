@@ -5,7 +5,8 @@
 # restarts `bun run dev` automatically. This makes the preview panel work
 # "permanently" — the server self-heals within ~5 seconds of any failure.
 #
-# Started detached via setsid so it survives the parent bash command returning.
+# Started detached via `( script & )` subshell-fork so it survives the parent
+# bash command returning (setsid alone is reaped by the tool-session cleanup).
 
 cd /home/z/my-project || exit 1
 
@@ -19,9 +20,13 @@ while true; do
   if ! curl -sf -o /dev/null --max-time 3 http://localhost:3000/ 2>/dev/null; then
     echo "[$(date '+%H:%M:%S')] Server DOWN — starting bun run dev..." >> "$LOG"
 
-    # Kill any stale instances first (avoid port conflicts)
-    pkill -f "next dev" 2>/dev/null
-    pkill -f "bun run dev" 2>/dev/null
+    # Kill any stale instances first (avoid port conflicts).
+    # SURGICAL ONLY: "next dev -p 3000" matches the main Next.js dev server
+    # and NOTHING else — the mini-services (flow-bridge, youtube-mock) also
+    # run `bun run dev`, so a blanket pkill on that string killed them too
+    # (live-observed: the flow-bridge + its Chromium died with it).
+    pkill -f "next dev -p 3000" 2>/dev/null
+    pkill -f "next-server" 2>/dev/null
     sleep 1
 
     # Start the dev server in the background (child of THIS watchdog process)

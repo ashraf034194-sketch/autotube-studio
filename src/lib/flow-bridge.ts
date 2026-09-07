@@ -55,7 +55,14 @@ async function bridgeFetch(
 /** Bridge health + login + queue snapshot (never throws — returns offline). */
 export async function getBridgeStatus(): Promise<BridgeStatus> {
   try {
-    const res = await bridgeFetch('/api/status')
+    // 12s: /api/status may need one full probe build (fingerprint probe up to
+    // 12s + login classification up to 10s) when the browser is busy. The old
+    // 5s timeout cut that build off mid-flight → the app reported a FALSE
+    // "bridge offline" while the bridge was actually running (live-observed:
+    // a paused run told the user to start a service that was already up).
+    // The bridge now also serves a stale-while-revalidate cache, so 12s is
+    // the rare worst case, not the norm.
+    const res = await bridgeFetch('/api/status', undefined, 12_000)
     if (!res.ok) {
       return { ok: false, offline: true, lastError: `bridge returned HTTP ${res.status}` }
     }
