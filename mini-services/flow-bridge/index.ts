@@ -63,6 +63,23 @@ const YT_COOKIES_PATH = path.join(ROOT, 'yt-cookies.json')
 
 const VIEWPORT = { width: 1280, height: 800 }
 
+// ── timestamped logs (owner-observed: "71 minutes for 40 images" was
+//    undiagnosable because engine events carried no clock) ────────────────────
+const gLog = globalThis as unknown as { __flowLogTS?: boolean }
+if (!gLog.__flowLogTS) {
+  gLog.__flowLogTS = true
+  const wrap = (orig: (...a: unknown[]) => void) => (...args: unknown[]) => {
+    try {
+      orig(`[${new Date().toISOString().slice(11, 19)}]`, ...args)
+    } catch {
+      /* logging must never throw */
+    }
+  }
+  console.log = wrap(console.log.bind(console))
+  console.warn = wrap(console.warn.bind(console))
+  console.error = wrap(console.error.bind(console))
+}
+
 const FONT_CANDIDATES = [
   '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
   '/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf',
@@ -140,6 +157,12 @@ interface BatchJob {
   terminalPolls: number
   stopped: boolean
   error?: string
+  /** engine heartbeat — every batch/wait-poll/capture touches it; the merge
+   *  gate refuses to append to a batch whose loop is not alive (zombie). */
+  aliveAt?: number
+  /** AGENT engine: every tile id EVER seen for this job (accumulated known
+   *  set — replaces the per-batch full-grid walk). */
+  knownAll?: Set<string>
 }
 
 interface BridgeState {
@@ -180,6 +203,12 @@ interface BridgeState {
   schedulerOn?: boolean
   /** hot-reload-safe scheduler tick ref (always the newest module's fn) */
   schedulerTick?: () => void
+  /** scheduler liveness token — a hot reload re-registers the interval and
+   *  retires the old module's timer. S.schedulerOn alone could not detect a
+   *  bun --hot reload that dropped the old interval: status said "online"
+   *  while the watchdog was DEAD (live-observed: a zombie 'submitting' job
+   *  never got aborted because nothing was ticking). */
+  schedulerToken?: symbol
   /** per-user pool contexts (NON-default users) — LRU-evicted, capped */
   pool?: Map<string, PoolCtx>
   /** whole-payload cache for /api/status (10k pollers → 1 build / 2.5s) */
@@ -1614,6 +1643,48 @@ async function fetchImageB64(page: Page | null, url: string): Promise<string | n
   }
 }
 
+/** PARALLEL in-page fetch of MANY tile srcs at once (the capture-speed
+ *  fix, live-measured: 20 sequential round-trips — plus 20 sequential
+ *  element-screenshots when fetch failed — cost 1-3 minutes per batch).
+ *  ONE evaluate fans every fetch out concurrently (Promise.allSettled);
+ *  the screenshot fallback then only runs for the srcs this could not get. */
+async function fetchTilesB64(page: Page | null, srcs: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  if (!page) return out
+  const uniq = [...new Set(srcs.filter((s) => s && !s.startsWith('data:')))]
+  if (uniq.length === 0) return out
+  try {
+    const pairs = (await page.evaluate(async (urls: string[]) => {
+      const one = async (u: string): Promise<[string, string | null]> => {
+        try {
+          const res = await fetch(u, { credentials: 'include', signal: AbortSignal.timeout(20_000) })
+          if (!res.ok) return [u, null]
+          const blob = await res.blob()
+          const b64 = await new Promise<string | null>((resolve) => {
+            const fr = new FileReader()
+            fr.onload = () => {
+              const s = String(fr.result)
+              const i = s.indexOf(',')
+              resolve(i >= 0 ? s.slice(i + 1) : null)
+            }
+            fr.onerror = () => resolve(null)
+            fr.readAsDataURL(blob)
+          })
+          return [u, b64]
+        } catch {
+          return [u, null]
+        }
+      }
+      const settled = await Promise.allSettled(urls.map(one))
+      return settled.map((r) => (r.status === 'fulfilled' ? r.value : (['', null] as [string, null])))
+    }, uniq)) as Array<[string, string | null]>
+    for (const [u, b64] of pairs ?? []) if (u && b64 && b64.length > 3000) out.set(u, b64)
+  } catch {
+    /* page closed mid-fan-out — the per-tile fallback handles the rest */
+  }
+  return out
+}
+
 /** One rapid-fire submission: focus box → type → Enter (NO wait for the image). */
 async function submitPromptOnce(page: Page | null, prompt: string): Promise<boolean> {
   if (!page) return false
@@ -1953,6 +2024,7 @@ async function runBatch(): Promise<void> {
     S.lastError = job.error
     console.warn(`[flow-bridge] batch FAILED: ${job.error.slice(0, 200)}`)
   } finally {
+    if (jobId) S.agentProgress?.delete(jobId)
     S.batch = null // the next batch may start immediately
   }
 }
@@ -2506,35 +2578,48 @@ async function agentSubmitBlock(page: Page, prompts: string[]): Promise<boolean>
  *  once enough fresh tiles have been seen (the wait loop's fast path). */
 async function agentScrollCollect(
   page: Page,
-  opts: { knownSrcs?: Set<string>; wantFresh?: number } = {}
-): Promise<{ tiles: AgentTileSnapshot[]; failedTexts: string[]; walkedMs: number }> {
-  const step = Math.max(200, selNum('agentScrollStepPx', 600))
-  const settle = Math.max(100, selNum('agentScrollSettleMs', 350))
+  opts: { knownSrcs?: Set<string>; wantFresh?: number; maxPx?: number } = {}
+): Promise<{ tiles: AgentTileSnapshot[]; failedTexts: string[]; softFailedTexts: string[]; walkedMs: number }> {
+  // CAPPED WALK (the 71-minute crawl fix, live-measured: the full-grid walk
+  // took ~105s at 466 tiles and ran at EVERY poll + every batch start).
+  // Flow prepends the newest batch at the TOP (selectors.json ground
+  // truth), so a top-region walk sees every fresh tile; the accumulated
+  // known set only has to cover the same depth. maxPx caps the walk.
+  const capped = typeof opts.maxPx === 'number' && opts.maxPx > 0
+  const stepPxRaw = Math.max(200, selNum('agentScrollStepPx', 600))
+  const step = capped ? stepPxRaw * 2 : stepPxRaw
+  const settleRaw = Math.max(100, selNum('agentScrollSettleMs', 350))
+  const settle = capped ? Math.min(150, settleRaw) : settleRaw
   const startedAt = Date.now()
-  const empty = { tiles: [] as AgentTileSnapshot[], failedTexts: [] as string[], walkedMs: 0 }
+  const empty = { tiles: [] as AgentTileSnapshot[], failedTexts: [] as string[], softFailedTexts: [] as string[], walkedMs: 0 }
   try {
     const raw = (await page.evaluate(
       async ({
         imgSel,
         viewportSel,
         failedPatterns,
+        softPatterns,
         knownList,
         wantFresh,
         stepPx,
-        settleMs
+        settleMs,
+        maxPx
       }: {
         imgSel: string
         viewportSel: string
         failedPatterns: string[]
+        softPatterns: string[]
         knownList: string[]
         wantFresh: number
         stepPx: number
         settleMs: number
+        maxPx: number
       }) => {
         const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
         const known = new Set(knownList)
         const seen = new Map<string, { tileId: string; src: string; w: number; desc: string; ok: boolean }>()
         const failedTexts: string[] = []
+        const softFailedTexts: string[] = []
 
         const tileDesc = (im: HTMLImageElement): string => {
           let el: Element | null = im
@@ -2591,20 +2676,30 @@ async function agentScrollCollect(
             }
           }
           // Failed-generation tiles (text-only, live at the top).
+          // HARD patterns (uiFailedTilePatterns: "unusual activity", "not
+          // been charged") = ACCOUNT-LEVEL rejections → the whole job aborts.
+          // SOFT patterns (uiSoftFailedTilePatterns: "image failed to
+          // generate") = single-tile failures → NORMAL, retryable per-image;
+          // the live-observed over-abort killed 176 healthy items because ONE
+          // tile said "Sorry, this image failed to generate."
           if (failedTexts.length === 0) {
             try {
               const vp = document.querySelector(viewportSel)
               const text = vp?.textContent || ''
-              for (const pat of failedPatterns) {
-                const i = text.toLowerCase().indexOf(pat.toLowerCase())
-                if (i < 0) continue
-                // Extract the SENTENCE around the pattern — Material icon
-                // ligature junk (refreshundodelete_foreverimage…) is dropped.
-                const window = text.slice(Math.max(0, i - 90), i + 260)
-                const m = /([A-Z][^.!?]{10,200}[.!?])/.exec(window)
-                const clean = (m ? m[1] : window).replace(/\s+/g, ' ').trim()
-                if (clean.length > 10) failedTexts.push(clean)
+              const collect = (pats: string[], sink: string[]): void => {
+                for (const pat of pats) {
+                  const i = text.toLowerCase().indexOf(pat.toLowerCase())
+                  if (i < 0) continue
+                  // Extract the SENTENCE around the pattern — Material icon
+                  // ligature junk (refreshundodelete_foreverimage…) is dropped.
+                  const window = text.slice(Math.max(0, i - 90), i + 260)
+                  const m = /([A-Z][^.!?]{10,200}[.!?])/.exec(window)
+                  const clean = (m ? m[1] : window).replace(/\s+/g, ' ').trim()
+                  if (clean.length > 10) sink.push(clean)
+                }
               }
+              collect(failedPatterns, failedTexts)
+              collect(softPatterns, softFailedTexts)
             } catch {
               /* best effort */
             }
@@ -2624,10 +2719,13 @@ async function agentScrollCollect(
             .sort((a, b) => b.scrollHeight - b.clientHeight - (a.scrollHeight - a.clientHeight))[0] ||
           (document.scrollingElement as HTMLElement | null)
         const root = scroller ?? (document.scrollingElement as HTMLElement)
-        const max = Math.max(0, root.scrollHeight - root.clientHeight)
+        const max = Math.min(
+          Math.max(0, root.scrollHeight - root.clientHeight),
+          maxPx > 0 ? maxPx : Number.MAX_SAFE_INTEGER
+        )
         let stats = harvest() // top position
         if (wantFresh > 0 && stats.freshOk >= wantFresh) {
-          return { seen: Array.from(seen.values()), failedTexts, stoppedEarly: true }
+          return { seen: Array.from(seen.values()), failedTexts, softFailedTexts, stoppedEarly: true }
         }
         for (let y = 0; y <= max; y += stepPx) {
           root.scrollTop = Math.min(y, max)
@@ -2639,20 +2737,23 @@ async function agentScrollCollect(
         root.scrollTop = 0
         await wait(150)
         harvest()
-        return { seen: Array.from(seen.values()), failedTexts, stoppedEarly: false }
+        return { seen: Array.from(seen.values()), failedTexts, softFailedTexts, stoppedEarly: false }
       },
       {
         imgSel: selStr('uiTileImgSelector', 'cdk-virtual-scroll-viewport img'),
         viewportSel: selStr('uiTileViewportSelector', 'cdk-virtual-scroll-viewport'),
         failedPatterns: selList('uiFailedTilePatterns'),
+        softPatterns: selList('uiSoftFailedTilePatterns'),
         knownList: [...(opts.knownSrcs ?? new Set<string>())],
         wantFresh: opts.wantFresh ?? 0,
         stepPx: step,
-        settleMs: settle
+        settleMs: settle,
+        maxPx: capped ? (opts.maxPx as number) : 0
       }
     )) as {
       seen: Array<{ tileId: string; src: string; w: number; desc: string; ok: boolean }>
       failedTexts: string[]
+      softFailedTexts: string[]
       stoppedEarly: boolean
     }
     const tiles: AgentTileSnapshot[] = raw.seen.map((r, i) => ({
@@ -2662,8 +2763,14 @@ async function agentScrollCollect(
       status: r.ok ? 'ok' : r.w === 0 && !r.src ? 'pending' : 'broken',
       desc: r.desc
     }))
-    return { tiles, failedTexts: raw.failedTexts ?? [], walkedMs: Date.now() - startedAt }
-  } catch {
+    return { tiles, failedTexts: raw.failedTexts ?? [], softFailedTexts: raw.softFailedTexts ?? [], walkedMs: Date.now() - startedAt }
+  } catch (err) {
+    // Honest diagnosis (this exact swallow hid a ReferenceError that made
+    // every walk look like a dead browser): one line, throttled by the
+    // caller's poll cadence, is cheap and priceless.
+    console.warn(
+      `[flow-bridge] agent walk failed: ${err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160)}`
+    )
     return empty
   }
 }
@@ -2700,13 +2807,40 @@ async function agentWaitForTiles(
   const firstImageMs = Math.max(20_000, selNum('agentFirstImageMs', 150_000))
   const firstImageDeadline = Date.now() + firstImageMs
   const waitStartedAt = Date.now()
+  // Capped top-region walk (the 71-min crawl fix): fresh tiles PREPEND at the
+  // top of Flow's grid — a 12k px walk covers ~3 batches of tiles and takes
+  // ~2-4s instead of the ~105s full-grid walk the old poll paid every cycle.
+  const walkMaxPx = Math.max(2000, selNum('agentWaitPollMaxPx', 12_000))
+  let instantEmptyWalks = 0
+  let softLogged = false
   for (;;) {
     if (job.stopped) return { ok: [], broken: [], all: [], dead: false } // watchdog/external stop — exit NOW
-    const snap = await agentScrollCollect(page, { knownSrcs: known, wantFresh: want })
+    job.aliveAt = Date.now() // heartbeat — the merge gate + zombie gate watch this
+    const snap = await agentScrollCollect(page, { knownSrcs: known, wantFresh: want, maxPx: walkMaxPx })
+    if (snap.tiles.length === 0 && snap.walkedMs < 50) {
+      // The evaluate threw INSTANTLY — the browser/context is GONE (cross-run
+      // cleanup closed it / it crashed). Never grind silently (the observed
+      // zombie: a hung CDP call left the job 'submitting' forever while the
+      // app merged +100 items into a corpse). Three in a row → honest abort.
+      if (++instantEmptyWalks >= 3) {
+        console.warn('[flow-bridge] agent: the browser died mid-wait (3 instant-empty walks) — aborting the batch honestly')
+        return { ok: [], broken: [], all: [], dead: true }
+      }
+    } else {
+      instantEmptyWalks = 0
+    }
     const fresh = snap.tiles.filter((t) => t.tileId && !known.has(t.tileId))
     const ok = fresh.filter((t) => t.status === 'ok')
     const broken = fresh.filter((t) => t.status === 'broken')
     const pending = fresh.length - ok.length - broken.length
+    // SOFT single-tile failures ("Sorry, this image failed to generate.")
+    // are NORMAL and retryable per-image — log once per wait, never abort.
+    if (snap.softFailedTexts.length > 0 && !softLogged) {
+      softLogged = true
+      console.warn(
+        `[flow-bridge] agent: a tile failed on Google's side ("${snap.softFailedTexts[0].slice(0, 90)}") — the per-image retry path owns it`
+      )
+    }
     // FEED THE WATCHDOG ON EVERY WALK: each agentScrollCollect is REAL WORK
     // (a full virtual-scroll walk of the live grid — up to 26s on a large
     // project). The old 30s-gap touch rule starved during long walks and the
@@ -2773,8 +2907,8 @@ async function agentCaptureTile(
     const img = handle.asElement()
     if (img) {
       await img.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {})
-      await sleep(200)
-      const buf = (await img.screenshot({ timeout: 5000 })) as Buffer
+      await sleep(80)
+      const buf = (await img.screenshot({ timeout: 3000 })) as Buffer
       if (buf && buf.length >= 2000) {
         return { b64: buf.toString('base64'), ext: 'png', viaScreenshot: true }
       }
@@ -2913,59 +3047,120 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
       at: Date.now()
     })
     console.log(`[flow-bridge] agent batch ${b + 1}/${batches} — images ${fromImage}-${toImage} (${batchItems.length} prompts)`)
+    job.aliveAt = Date.now()
 
-    // (Re)open the project workspace fresh for every batch — clean tile state.
-    await withTimeout(
-      page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
-      35_000,
-      `opening the Flow project (batch ${b + 1})`
-    )
-    await sleep(1200)
+    // SELF-HEAL (live-observed cross-run browser murder): another run's
+    // completion, the idle guard, or a crash may have closed our Chromium
+    // between batches. ensureBrowser() relaunches it cheaply (no-op when
+    // alive); a relaunch forces the goto + settings path below.
+    let freshPage = false
+    if (!isMock) {
+      const before = page
+      try {
+        await ensureBrowser()
+      } catch {
+        /* runBatch's catch reports it honestly */
+      }
+      if (S.page && S.page !== before) {
+        page = S.page
+        freshPage = true
+      }
+    }
 
-    // HONEST POST-GOTO CHECK (owner-observed false-submit): a signed-out or
-    // expired session gets bounced OFF the project URL. Fail the job HERE
-    // with the login-required message (strict mode: the run stays paused —
-    // no silent photo substitution).
-    const settledUrl = page.url() ?? ''
-    if (!isMock && /flow\.google\.com\/about|accounts\.google\.com/i.test(settledUrl)) {
-      throw new Error(
-        'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); the run stays paused for AI images (strict AI mode).'
+    // Batch 0 (or a post-relaunch batch): open the project workspace fresh —
+    // clean tile state + the honest login check + settings. Later batches
+    // SKIP the goto (the crawl fix): a reload re-renders the whole 466-tile
+    // SPA (5-15s) and re-races the grid; the composer survives between
+    // batches and agentSubmitBlock re-ensures agent mode per batch anyway.
+    // A failed submit on a later batch falls back to ONE goto + retry.
+    const needGoto = b === 0 || freshPage
+    if (needGoto) {
+      await withTimeout(
+        page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+        35_000,
+        `opening the Flow project (batch ${b + 1})`
       )
+      await sleep(1200)
+
+      // HONEST POST-GOTO CHECK (owner-observed false-submit): a signed-out or
+      // expired session gets bounced OFF the project URL. Fail the job HERE
+      // with the login-required message (strict mode: the run stays paused —
+      // no silent photo substitution).
+      const settledUrl = page.url() ?? ''
+      if (!isMock && /flow\.google\.com\/about|accounts\.google\.com/i.test(settledUrl)) {
+        throw new Error(
+          'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); the run stays paused for AI images (strict AI mode).'
+        )
+      }
+
+      // RENDER WAIT: the Angular SPA grid must actually exist before the
+      // known-walk — otherwise 0 tiles are "known" and every OLD tile looks
+      // fresh (the stale-capture race, live-observed 3×).
+      if (!isMock) await uiWaitForGrid(page)
+
+      // STEP 2: settings once per run (the tune knobs persist account-wide);
+      // Agent MODE is re-ensured per batch by agentSubmitBlock.
+      if (!settingsApplied) {
+        await agentApplySettings(page, cfg)
+        settingsApplied = true
+      }
     }
 
-    // RENDER WAIT: the Angular SPA grid must actually exist before the
-    // known-walk — otherwise 0 tiles are "known" and every OLD tile looks
-    // fresh (the stale-capture race, live-observed 3×).
-    if (!isMock) await uiWaitForGrid(page)
-
-    // STEP 2: settings once per run (the tune knobs persist account-wide);
-    // Agent MODE is re-ensured per batch by agentSubmitBlock (a page.goto
-    // resets the composer to normal/video mode).
-    if (!settingsApplied) {
-      await agentApplySettings(page, cfg)
-      settingsApplied = true
+    // Known set: ACCUMULATED across batches (job.knownAll) — one CAPPED
+    // top-region walk per batch refreshes it (late-landing tiles from the
+    // previous batch must become 'known' or the next wait would re-capture
+    // them). The old per-batch FULL-grid walk was the crawl's #1 cost
+    // (live-measured ~105s at 466 tiles, EVERY batch + every poll).
+    const walkMaxPx = Math.max(2000, selNum('agentWaitPollMaxPx', 12_000))
+    const knownMaxPx = Math.max(walkMaxPx, selNum('agentKnownWalkMaxPx', 20_000))
+    let knownSnap = await agentScrollCollect(page, { maxPx: knownMaxPx })
+    if (knownSnap.tiles.length === 0 && needGoto) {
+      await sleep(1500)
+      knownSnap = await agentScrollCollect(page, { maxPx: knownMaxPx })
     }
-
-    // Snapshot EVERY tile that existed BEFORE this batch's submission — a
-    // FULL virtual-scroll walk (the static DOM query only sees the render
-    // window; below-the-fold OLD tiles must be in `known` or the wait loop
-    // would mistake them for fresh ones — live-observed stale captures).
-    // One retry if 0 collected (SPA render race safety net).
-    let knownSnap = await agentScrollCollect(page)
-    if (knownSnap.tiles.length === 0) {
-      await sleep(2000)
-      knownSnap = await agentScrollCollect(page)
-    }
-    const known = new Set(knownSnap.tiles.map((t) => t.tileId))
+    const known = new Set(job.knownAll ?? new Set<string>())
+    for (const t of knownSnap.tiles) known.add(t.tileId)
+    job.knownAll = known
     console.log(
-      `[flow-bridge] agent batch ${b + 1}: known-walk collected ${known.size} existing tile(s)${
+      `[flow-bridge] agent batch ${b + 1}: known refresh — ${knownSnap.tiles.length} tile(s) in the top region, ${known.size} total known${
         knownSnap.tiles.length ? ` — top: ${knownSnap.tiles.slice(0, 3).map((t) => (t.desc || t.src.slice(-20)).slice(0, 40)).join(' | ')}` : ''
       } (${knownSnap.walkedMs}ms)`
     )
 
-    // Submit the whole block; every item becomes 'running'.
+    // Submit the whole block; every item becomes 'running'. ARMORED: an
+    // unbounded CDP call on a half-dead browser hung here FOREVER before (a
+    // zombie 'submitting' job the app merged +370 items into); withTimeout
+    // kills the wedged browser and the batch fails honestly instead.
     const prompts = batchItems.map((t) => t.prompt)
-    const submitted = await agentSubmitBlock(page, prompts)
+    let submitted = false
+    try {
+      submitted = await withTimeout(agentSubmitBlock(page, prompts), 60_000, 'pasting the prompt block into Flow', {
+        killOnTimeout: true
+      })
+    } catch {
+      submitted = false
+    }
+    if (!submitted && b > 0) {
+      // The no-goto path's safety net: the composer state may have gone
+      // stale — one full workspace reset + retry before failing honestly.
+      console.warn(`[flow-bridge] agent batch ${b + 1}: submit failed — resetting the workspace (goto) and retrying once`)
+      try {
+        await withTimeout(
+          page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+          35_000,
+          `opening the Flow project (batch ${b + 1} retry)`
+        )
+        if (!isMock) await uiWaitForGrid(page)
+        const snap2 = await agentScrollCollect(page, { maxPx: knownMaxPx })
+        for (const t of snap2.tiles) known.add(t.tileId)
+        job.knownAll = known
+        submitted = await withTimeout(agentSubmitBlock(page, prompts), 60_000, 'pasting the prompt block into Flow (retry)', {
+          killOnTimeout: true
+        })
+      } catch {
+        submitted = false
+      }
+    }
     if (!submitted) {
       const msg =
         "Flow's Agent composer was not found or the block did not land — Flow's UI may have changed (or the session ended). Check the live view / edit uiComposerSelectors in mini-services/flow-bridge/selectors.json."
@@ -3029,14 +3224,33 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
           : 'DOM-order tile assignment (descriptions unavailable/ambiguous)'
       }`
     )
+    // PARALLEL capture (the crawl's #2 cost, live-measured): ONE in-page
+    // fetch fan-out grabs every fresh tile's bytes concurrently; the slow
+    // element-screenshot fallback only runs for srcs the fetch could not
+    // get (CORS/protected). The old path did 20 sequential round-trips
+    // (+20 sequential screenshots when fetch failed — 1-3 min per batch).
+    job.aliveAt = Date.now()
+    const fetchMap = await fetchTilesB64(page, freshAll.filter((t) => t.status === 'ok').map((t) => t.src))
+    let fetchedCount = 0
     for (let p = 0; p < freshAll.length; p++) {
       const tile = freshAll[p]
       if (tile.status !== 'ok') continue // broken/pending → the retry path owns that item
-      const cap = await agentCaptureTile(page, tile)
-      if (!cap) continue
       const itemIdx = tileToPrompt ? (tileToPrompt[p] ?? -1) : p
       if (itemIdx < 0 || itemIdx >= batchItems.length) continue
+      const quick = fetchMap.get(tile.src)
+      if (quick) {
+        fetchedCount++
+        captured.push({ item: batchItems[itemIdx], b64: quick, ext: sniffImageExt(quick), via: false })
+        continue
+      }
+      const cap = await agentCaptureTile(page, tile)
+      if (!cap) continue
       captured.push({ item: batchItems[itemIdx], b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot })
+    }
+    if (fetchMap.size > 0) {
+      console.log(
+        `[flow-bridge] agent batch ${b + 1}: parallel fetch landed ${fetchedCount}/${fetchMap.size} byte set(s) directly (${captured.length} capture(s) total)`
+      )
     }
 
     // PERSIST IMMEDIATELY (before any retry): a later abort must never throw
@@ -3091,7 +3305,7 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
           if (job.stopped) break
           // 1) RECOVERY: re-walk and look for an ok tile of THIS batch whose
           //    description matches the prompt.
-          const recheck = await agentScrollCollect(page, { knownSrcs: known })
+          const recheck = await agentScrollCollect(page, { knownSrcs: known, maxPx: walkMaxPx })
           const cand = recheck.tiles
             .filter((x) => !known.has(x.tileId) && x.status === 'ok')
             .find((x) => descMatchesPrompt(x.desc ?? '', t.prompt))
@@ -3171,16 +3385,28 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
 // view, sign-in healing, cookie dance) — zero behavior change for them.
 
 function startScheduler(): void {
-  if (S.schedulerOn) return
+  // HOT-RELOAD-PROOF registration: each module evaluation mints a token; the
+  // newest module's interval ticks, older modules' intervals self-retire.
+  // (Bun clears timers registered by the OLD module version on --hot, but the
+  // globalThis guard made the NEW module skip re-registering — dead watchdog.)
+  const token = Symbol('flow-scheduler')
+  const reregistered = !!S.schedulerToken
+  S.schedulerToken = token
   S.schedulerOn = true
+  S.schedulerTick = schedulerTick
   setInterval(() => {
+    if (S.schedulerToken !== token) return // retired by a newer module version
     try {
       ;(S.schedulerTick ?? schedulerTick)()
     } catch (err) {
       console.warn('[flow-bridge] scheduler tick failed:', err instanceof Error ? err.message : String(err))
     }
   }, 400)
-  console.log('[flow-bridge] v2 scheduler online — 400ms fairness tick, watchdog armed')
+  console.log(
+    reregistered
+      ? '[flow-bridge] v2 scheduler RE-REGISTERED after hot reload — watchdog continuity restored'
+      : '[flow-bridge] v2 scheduler online — 400ms fairness tick, watchdog armed'
+  )
 }
 
 function schedulerTick(): void {
@@ -3322,20 +3548,44 @@ function enqueueForUser(userId: string, clean: Array<{ id: string; prompt: strin
     }
     const liveBatch = S.batch && ['starting', 'submitting', 'collecting'].includes(S.batch.phase) ? S.batch : null
     const liveRow = liveBatch?.jobId ? q.jobRow(liveBatch.jobId) : null
-    const mergeable = !!(liveBatch && (!liveRow || !['done', 'error', 'stalled', 'canceled'].includes(liveRow.phase)))
-    if (mergeable && liveBatch) {
+    // ZOMBIE GATE (the 71-minute grind's enabler): the engine loop can hang
+    // silently on a half-dead browser CDP call while its job row still says
+    // 'submitting' — appends then merged into a corpse forever (live-
+    // observed "+100 → 370 total" merge spam, zero new images). A merge now
+    // requires a RECENT engine heartbeat; a stale one settles the zombie
+    // honestly (fail-pending → 'stalled') so THIS enqueue creates a fresh
+    // job the scheduler starts immediately.
+    let mergeableBatch = liveBatch
+    if (
+      liveBatch &&
+      Date.now() - Math.max(liveBatch.aliveAt ?? 0, liveBatch.startedAt) > 120_000 &&
+      (!liveRow || !['done', 'error', 'stalled', 'canceled'].includes(liveRow.phase))
+    ) {
+      const silentFor = Math.round((Date.now() - Math.max(liveBatch.aliveAt ?? 0, liveBatch.startedAt)) / 1000)
+      console.warn(
+        `[flow-bridge] batch ZOMBIE detected (no engine heartbeat for ${silentFor}s) — settling it honestly, fresh items get a new job`
+      )
+      abortAgentJobDead(liveBatch, liveBatch.jobId, `engine loop unresponsive for ${silentFor}s (zombie heartbeat gate)`)
+      S.batch = null
+      mergeableBatch = null
+    }
+    const mergeable = !!(
+      mergeableBatch &&
+      (!liveRow || !['done', 'error', 'stalled', 'canceled'].includes(liveRow.phase))
+    )
+    if (mergeable && mergeableBatch) {
       for (const it of clean) {
         const t = S.tasks.get(it.id)
-        if (t && (t.status === 'queued' || t.status === 'running') && !liveBatch.ids.includes(it.id)) {
-          liveBatch.ids.push(it.id)
+        if (t && (t.status === 'queued' || t.status === 'running') && !mergeableBatch.ids.includes(it.id)) {
+          mergeableBatch.ids.push(it.id)
         }
       }
-      liveBatch.deadline = Math.max(
-        liveBatch.deadline,
-        Math.min(Date.now() + 90_000 + 60_000 * clean.length, liveBatch.startedAt + selNum('batchMaxMs', 900_000))
+      mergeableBatch.deadline = Math.max(
+        mergeableBatch.deadline,
+        Math.min(Date.now() + 90_000 + 60_000 * clean.length, mergeableBatch.startedAt + selNum('batchMaxMs', 900_000))
       )
-      liveBatch.terminalPolls = 0
-      console.log(`[flow-bridge] batch MERGE — +${clean.length} items → ${liveBatch.ids.length} total`)
+      mergeableBatch.terminalPolls = 0
+      console.log(`[flow-bridge] batch MERGE — +${clean.length} items → ${mergeableBatch.ids.length} total`)
     } else if (!liveBatch) {
       const row = q.jobRow(r.jobId)
       if (row) void runDefaultJob(row).catch(() => {})

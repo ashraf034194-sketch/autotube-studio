@@ -43,6 +43,7 @@ import {
   bridgeImage,
   bridgeJobStatus,
   bridgeTask,
+  bridgeV2Queue,
   getBridgeStatus,
   type BridgeBatchStatus
 } from '@/lib/flow-bridge'
@@ -844,7 +845,29 @@ async function worker(run: FlowAutoRun): Promise<void> {
     // → false dead-session diagnosis). The persistent profile keeps the
     // login either way; a later completed run re-frees the RAM.
     if (run.status === 'completed') {
-      void bridgeControl('close-browser').catch(() => {})
+      // CROSS-RUN SAFETY (live-observed browser murder): this run finished,
+      // but ANOTHER run's engine may still be driving the bridge's Chromium
+      // (the 6-image run completing closed the browser MID-BATCH of the
+      // 235-image run → zombie 'submitting' job → merge spam). Only free
+      // the RAM when no other engine run is live AND the bridge reports no
+      // active queue job. The persistent profile keeps the login either way.
+      let othersBusy = false
+      for (const other of flowAutoRuns.values()) {
+        if (other !== run && (other.status === 'running' || other.status === 'starting')) {
+          othersBusy = true
+          break
+        }
+      }
+      if (!othersBusy) {
+        try {
+          const v2q = await bridgeV2Queue()
+          if (v2q.ok && (v2q.queue?.active ?? 0) > 0) othersBusy = true
+        } catch {
+          /* bridge unreachable — closing is still safe */
+        }
+      }
+      if (!othersBusy) void bridgeControl('close-browser').catch(() => {})
+      else log(run, 'Another run is still using the AI studio browser — leaving it open.')
     }
   }
 }

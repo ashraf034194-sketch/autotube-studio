@@ -308,6 +308,26 @@ export async function bridgeJobStatus(jobId: string): Promise<BridgeV2JobStatus>
   }
 }
 
+/** Queue-level snapshot (depth / active jobs / done counters) — used by the
+ *  app to decide whether it is SAFE to free the bridge's Chromium RAM: an
+ *  ACTIVE job means another run's engine is still driving that browser. */
+export async function bridgeV2Queue(): Promise<{
+  ok: boolean
+  queue?: { depth?: number; active?: number; doneLast5m?: number }
+}> {
+  try {
+    const res = await bridgeFetch('/api/v2/queue', undefined, 6000)
+    if (!res.ok) return { ok: false }
+    const json = (await res.json()) as {
+      ok?: boolean
+      queue?: { depth?: number; active?: number; doneLast5m?: number }
+    }
+    return { ok: json.ok !== false, queue: json.queue }
+  } catch {
+    return { ok: false }
+  }
+}
+
 // ── Flow Agent config (Task 39) ─────────────────────────────────────────────
 // The bridge's agent-batch engine (paste a block of prompts into the Flow
 // Agent input, press Agent once, scroll-wait, capture, Back, next batch) is

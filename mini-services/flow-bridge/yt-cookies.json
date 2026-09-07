@@ -1,5 +1,5 @@
 {
-  "savedAt": 1788746778316,
+  "savedAt": 1788781585033,
   "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
   "cookies": [
     {
@@ -7,7 +7,7 @@
       "value": "QFNGBH2rBB4",
       "domain": ".youtube.com",
       "path": "/",
-      "expires": 1804298771.411223,
+      "expires": 1804333577.80189,
       "httpOnly": true,
       "secure": true,
       "sameSite": "None",
@@ -19,22 +19,12 @@
       "value": "CgJISxIEGgAgEA%3D%3D",
       "domain": ".youtube.com",
       "path": "/",
-      "expires": 1804298771.411248,
+      "expires": 1804333577.801909,
       "httpOnly": true,
       "secure": true,
       "sameSite": "None",
       "partitionKey": "https://youtube.com",
       "_crHasCrossSiteAncestor": false
-    },
-    {
-      "name": "PREF",
-      "value": "tz=UTC",
-      "domain": ".youtube.com",
-      "path": "/",
-      "expires": 1823306774.159216,
-      "httpOnly": false,
-      "secure": true,
-      "sameSite": "Lax"
     },
     {
       "name": "__Secure-YNID",
@@ -49,21 +39,11 @@
       "_crHasCrossSiteAncestor": false
     },
     {
-      "name": "GPS",
-      "value": "1",
+      "name": "__Secure-ROLLOUT_TOKEN",
+      "value": "CKjEttfGwcvtKhD4ucL_vdaWAxiVoJb_sNuWAw%3D%3D",
       "domain": ".youtube.com",
       "path": "/",
-      "expires": 1788748571.411179,
-      "httpOnly": true,
-      "secure": true,
-      "sameSite": "Lax"
-    },
-    {
-      "name": "YSC",
-      "value": "1Tm1P9Y_qEw",
-      "domain": ".youtube.com",
-      "path": "/",
-      "expires": -1,
+      "expires": 1804298771.411268,
       "httpOnly": true,
       "secure": true,
       "sameSite": "None",
@@ -71,11 +51,31 @@
       "_crHasCrossSiteAncestor": false
     },
     {
-      "name": "__Secure-ROLLOUT_TOKEN",
-      "value": "CKjEttfGwcvtKhD4ucL_vdaWAxiVoJb_sNuWAw%3D%3D",
+      "name": "PREF",
+      "value": "tz=UTC",
       "domain": ".youtube.com",
       "path": "/",
-      "expires": 1804298771.411268,
+      "expires": 1823341580.456724,
+      "httpOnly": false,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "GPS",
+      "value": "1",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1788783377.801726,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "YSC",
+      "value": "KcDTqvGyIkU",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": -1,
       "httpOnly": true,
       "secure": true,
       "sameSite": "None",

@@ -135,8 +135,12 @@
   "uiTileImgSelector": "cdk-virtual-scroll-viewport img",
   "uiFailedTilePatterns": [
     "unusual activity",
-    "not been charged",
-    "generation failed"
+    "not been charged"
+  ],
+  "uiSoftFailedTilePatterns": [
+    "generation failed",
+    "failed to generate",
+    "image failed"
   ],
   "uiAgentConfirmNeverTexts": [
     "never"
