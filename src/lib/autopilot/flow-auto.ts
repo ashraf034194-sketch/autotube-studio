@@ -846,6 +846,11 @@ export async function tryFlowFallback(
   imageJob.targetHeight = is4k ? 2160 : 1080
   imageJob.prompts = kw.primaries
   imageJob.altPrompts = kw.alternates
+  // AUDIT fix (B11): re-derive characters from the fresh extraction — the
+  // old flow-stage list (script-title phrases like "Hidden Electricity"
+  // detected as "characters") previously survived the conversion and kept
+  // poisoning the fallback ladder. The fresh list is person-first (B2).
+  imageJob.characters = kw.characters
   imageJob.currentLabel = `AI studio unavailable (${reason}) — finishing with real Google photos`
   imageJob.status = 'awaiting'
 

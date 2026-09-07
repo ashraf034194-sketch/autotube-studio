@@ -8,6 +8,8 @@
  * indicator without duplicating the polling logic.
  */
 
+import type { AutopilotSnapshot } from '@/lib/autopilot/types'
+
 export interface RunInfo {
   runId: string
   status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed'
@@ -70,4 +72,50 @@ export function runStatusLabel(status: RunInfo['status']): string {
     case 'failed':
       return 'Failed'
   }
+}
+
+// ── Shared run-store plumbing (task fix-2b) ──────────────────────────────────
+//
+// Several components now publish into this store (wizard, build page, studio,
+// and the app-shell watchdog). The TWO helpers below keep them consistent:
+//
+//  1. snapshotToRunInfo — ONE canonical snapshot → RunInfo mapping (exact
+//     copy of the wizard's mapping) so every publisher emits identical
+//     objects for identical snapshots. Without this, two pollers polling the
+//     SAME run could still fight (their differently-shaped RunInfos would
+//     each pass their own equality guard and alternate on the chip).
+//  2. publishRunGuarded — serialized-equality guard: publish only when the
+//     payload actually changed, so a 1.5s/5s poll loop with unchanged data
+//     costs zero subscriber re-renders.
+
+/** Mirror of an autopilot snapshot into the shared sidebar run store. */
+export function snapshotToRunInfo(data: AutopilotSnapshot): RunInfo {
+  const active = data.stages.find((s) => s.status === 'active') ?? null
+  return {
+    runId: data.id,
+    status: data.status,
+    imageSource: data.settings.imageSource,
+    stage: active?.key ?? null,
+    stageLabel: active?.detail ?? active?.label ?? null,
+    createdAt: data.createdAt,
+    doneAt: data.doneAt ?? null,
+    error: data.error ?? null,
+    imagesDone: data.live.images.completed,
+    imagesTotal: data.live.images.total,
+    publishScheduledAt: data.publishPlan?.scheduledAt ?? null,
+    resumeAt: data.resumeAt ?? null
+  }
+}
+
+/** Equality-guarded publish. Returns the serialized form of the published
+ *  payload — keep it (e.g. in a ref) and pass it back as `lastSerialized`
+ *  on the next call. `null` in / `null` out (nothing published). */
+export function publishRunGuarded(
+  info: RunInfo | null,
+  lastSerialized: string | null
+): string | null {
+  const serialized = JSON.stringify(info)
+  if (serialized === lastSerialized) return lastSerialized
+  publishRun(info)
+  return serialized
 }

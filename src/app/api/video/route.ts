@@ -8,6 +8,7 @@ import {
   snapshotJob,
   stageAudioFromBase64,
   splitScriptIntoSegments,
+  probeDecodedAudioDuration,
   VIDEO_DIR_ROOT,
   type VideoJobSnapshot
 } from '@/lib/video-assembly'
@@ -533,7 +534,12 @@ export async function POST(req: NextRequest) {
     musicPath,
     musicLabel,
     captionsEnabled: effectiveCaptionsEnabled,
+    // FIX 8 (task fix-2a): pass the chunks (+ segments) the route already has
+    // so createVideoJob's INITIAL feature flags are honest — wordSyncApplied /
+    // variablePacingApplied used to report false for every job until the first
+    // internal correction, because chunkTimings was never supplied here.
     segments,
+    chunkTimings,
     transitionsEnabled: !!body.transitionsEnabled,
     titleCardEnabled: effectiveTitleCardEnabled,
     titleCardText: titleCardText ?? undefined,
@@ -555,6 +561,26 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: job.error }, { status: 500 })
   }
 
+  // ── FIX 5 (task fix-2a): probe the staged audio's REAL decoded duration ──
+  // The client-supplied audioDuration (rounded to 0.1s) previously drove every
+  // -t / window computation with zero server-side verification. Now the staged
+  // file itself is PCM-decode-counted (exact, same technique as the voiceover
+  // route's FIX 1) and the probed value overrides the client's on success;
+  // the client value stays as the fallback when the probe fails.
+  let audioDuration = body.audioDuration as number
+  const probedDurationSec = await probeDecodedAudioDuration(audioPath)
+  if (probedDurationSec !== null && Number.isFinite(probedDurationSec) && probedDurationSec > 0) {
+    if (Math.abs(probedDurationSec - audioDuration) > 0.1) {
+      console.log(
+        `[video] Job ${job.id}: probed audio duration ${probedDurationSec.toFixed(3)}s differs from client value ${audioDuration.toFixed(3)}s (Δ${(probedDurationSec - audioDuration).toFixed(3)}s) — using the probed value`
+      )
+    }
+    audioDuration = probedDurationSec
+    // Keep the job record honest too (the POST response + every poll snapshot
+    // read it back from the job).
+    job.audioDuration = audioDuration
+  }
+
   // ── Kick off background assembly (does not block the response) ──
   // MULTI-USER: unlimited jobs are accepted, but at most MAX_CONCURRENT_ASSEMBLIES
   // ffmpeg pipelines run at once — the rest queue here (status "processing",
@@ -566,7 +592,9 @@ export async function POST(req: NextRequest) {
     imageJobId: body.imageJobId,
     imageCount: body.imageCount as number,
     audioPath,
-    audioDuration: body.audioDuration as number,
+    // FIX 5 (task fix-2a): the PCM-probed duration (client value as fallback) —
+    // every -t/window computation downstream now matches the actual audio.
+    audioDuration,
     audioMime: mimeType,
     musicPath,
     musicLabel,

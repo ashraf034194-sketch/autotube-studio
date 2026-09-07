@@ -72,7 +72,7 @@ import { VideoDownloadButtons, formatMb } from '@/components/video-download-butt
 import { YoutubePublish } from '@/components/youtube-publish'
 import { AgentOffice } from '@/components/office/agent-office'
 import { useToast } from '@/hooks/use-toast'
-import { publishRun } from '@/lib/ui/run-store'
+import { publishRunGuarded, snapshotToRunInfo } from '@/lib/ui/run-store'
 import {
   STYLE_OPTIONS,
   LIGHTING_OPTIONS,
@@ -225,6 +225,16 @@ function formatDuration(totalSeconds: number): string {
   return `${m}:${String(s).padStart(2, '0')}`
 }
 
+/** Short local timestamp for the quota-wake-up banner (FIX 8b). */
+function formatQuotaWhen(epoch: number): string {
+  return new Date(epoch).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  })
+}
+
 function formatBytes(bytes?: number): string {
   if (!bytes || !Number.isFinite(bytes)) return '—'
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`
@@ -272,6 +282,12 @@ interface StudioToolProps {
   onNavigate?: (page: 'google' | 'flow' | 'create') => void
 }
 
+/** The studio's active run — survives a page refresh (task fix-2b, FIX 2).
+ *  One key holding { variant, runId } so account switches can wipe it (see
+ *  USER_SCOPED_LS_KEYS in app-shell.tsx) and the restore below can re-adopt
+ *  a live run after a refresh instead of orphaning it. */
+const STUDIO_RUN_KEY = 'autotube.studio.runId'
+
 export function StudioTool({ variant, onNavigate }: StudioToolProps) {
   const { toast } = useToast()
 
@@ -300,15 +316,103 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
 
   const isRunning = snap === null ? false : snap.status === 'running'
   const isAwaiting = snap?.status === 'awaiting_images'
-  const busy = starting || isRunning || isAwaiting
+  // FIX 8: waiting_quota is a LIVE (busy) state — without it the Start
+  // button re-enabled mid-run and users started duplicate runs. Terminal
+  // status stays completed/failed (a sleeping run is NOT done).
+  const isQuotaWait = snap?.status === 'waiting_quota'
+  const busy = starting || isRunning || isAwaiting || isQuotaWait
   const terminalStatus = snap?.status === 'completed' || snap?.status === 'failed'
-  type SnapStatus = 'running' | 'awaiting_images' | 'completed' | 'failed' | null
+  // 'waiting_quota' included so the ref can track it (no toast branch for it
+  // — the amber banner + badge cover the sleeping state instead).
+  type SnapStatus = 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed' | null
   const notifRef = useRef<SnapStatus | null>(null)
 
   // The page IS the image-source choice — keep the setting locked to it.
   useEffect(() => {
     setSettings((prev) => (prev.imageSource === variant ? prev : { ...prev, imageSource: variant }))
   }, [variant])
+
+  // ── Run persistence (FIX 2) ──
+  // (a) Every runId change is mirrored into localStorage — a refresh
+  //     mid-run no longer orphans the run (blank form, sidebar chip gone).
+  const setRunIdPersisted = useCallback(
+    (id: string | null) => {
+      setRunId(id)
+      try {
+        if (id) window.localStorage.setItem(STUDIO_RUN_KEY, JSON.stringify({ variant, runId: id }))
+        else window.localStorage.removeItem(STUDIO_RUN_KEY)
+      } catch {
+        /* storage unavailable — in-memory only */
+      }
+    },
+    [variant]
+  )
+
+  // (b) Restore on mount: re-fetch the persisted run — only a LIVE
+  //     (running / awaiting_images / waiting_quota) run is resumed and the
+  //     existing 1.5s polling takes over; a 404 or terminal run clears the
+  //     key and the page opens on the form (honest, never a dead run).
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      let stored: { variant?: string; runId?: string } | null = null
+      try {
+        const raw = window.localStorage.getItem(STUDIO_RUN_KEY)
+        if (raw) stored = JSON.parse(raw) as { variant?: string; runId?: string } | null
+      } catch {
+        stored = null // corrupt JSON — cleared below
+      }
+      if (!stored || typeof stored.runId !== 'string' || stored.runId.length === 0) {
+        if (stored) {
+          try {
+            window.localStorage.removeItem(STUDIO_RUN_KEY)
+          } catch {
+            /* ignore */
+          }
+        }
+        return
+      }
+      const storedRunId = stored.runId
+      try {
+        const res = await fetch(`/api/autopilot?id=${encodeURIComponent(storedRunId)}`, {
+          cache: 'no-store'
+        })
+        if (cancelled) return
+        if (!res.ok) {
+          // 404 (expired) — forget the pointer, stay on the form.
+          try {
+            window.localStorage.removeItem(STUDIO_RUN_KEY)
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        const data = (await res.json()) as AutopilotSnapshot
+        if (cancelled) return
+        if (
+          data.status === 'running' ||
+          data.status === 'awaiting_images' ||
+          data.status === 'waiting_quota'
+        ) {
+          setRunId(storedRunId)
+          setSnap(data) // instant first paint; the poll loop takes over
+        } else {
+          // Terminal (completed/failed) — a refresh afterwards should land
+          // on the form, not a dead run.
+          try {
+            window.localStorage.removeItem(STUDIO_RUN_KEY)
+          } catch {
+            /* ignore */
+          }
+        }
+      } catch {
+        /* offline — keep the key; the next refresh retries the restore */
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   // ── YouTube publish plan helpers ──
   // Default schedule: +2h rounded to the next half hour (local time).
@@ -366,33 +470,31 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
   }, [variant])
 
   // "Now" for the datetime-local min attribute (local format, minute floor).
-  const publishMinLocal = (() => {
+  // FIX 9: initialized EMPTY and filled in a client-only effect — the old
+  // render-time new Date() made the SSR markup and the first client render
+  // disagree (hydration mismatch) whenever the minute ticked between them.
+  const [publishMinLocal, setPublishMinLocal] = useState('')
+  useEffect(() => {
     const d = new Date()
     const pad = (n: number) => String(n).padStart(2, '0')
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-  })()
+    setPublishMinLocal(
+      `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+    )
+  }, [])
 
   // Mirror the run status into the shared store (sidebar + dashboard).
+  // FIX 3: same serialized-equality guard as the wizard/build pages — the
+  // 1.5s poll no longer republishes identical objects (≈40 subscriber
+  // re-renders/min for nothing), and the mapping is the ONE shared
+  // snapshotToRunInfo so every publisher emits bit-identical RunInfos
+  // (two pollers of the same run can never fight over the chip).
+  const lastPublishedRef = useRef<string | null>(null)
   useEffect(() => {
     if (!runId || !snap) {
-      publishRun(null)
+      lastPublishedRef.current = publishRunGuarded(null, lastPublishedRef.current)
       return
     }
-    const active = snap.stages.find((s) => s.status === 'active')
-    publishRun({
-      runId,
-      status: snap.status,
-      imageSource: snap.settings.imageSource,
-      stage: active?.key ?? null,
-      stageLabel: active?.label ?? null,
-      createdAt: snap.createdAt,
-      doneAt: snap.doneAt ?? null,
-      error: snap.error ?? null,
-      imagesDone: snap.live.images.completed,
-      imagesTotal: snap.live.images.total,
-      publishScheduledAt:
-        snap.publish?.status === 'scheduled' ? snap.publish.scheduledAt : (snap.publishPlan?.scheduledAt ?? null)
-    })
+    lastPublishedRef.current = publishRunGuarded(snapshotToRunInfo(snap), lastPublishedRef.current)
   }, [runId, snap])
 
   // 1s clock while a run is active or paused at the Flow handoff (drives the
@@ -427,7 +529,7 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
             if (!cancelled) {
               setSnap(null)
               setStartError('This run expired — please start again.')
-              setRunId(null)
+              setRunIdPersisted(null)
             }
             return
           }
@@ -446,7 +548,18 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
       cancelled = true
       clearInterval(id)
     }
-  }, [runId, terminalStatus, publishFinalizing])
+  }, [runId, terminalStatus, publishFinalizing, setRunIdPersisted])
+
+  // (c) FIX 2: forget the persisted run pointer once the run is DONE — a
+  //     refresh after completion must land on the form, not a dead run.
+  useEffect(() => {
+    if (snap?.status !== 'completed' && snap?.status !== 'failed') return
+    try {
+      window.localStorage.removeItem(STUDIO_RUN_KEY)
+    } catch {
+      /* storage unavailable — the key self-heals on the next restore */
+    }
+  }, [snap?.status])
 
   // Terminal/pause-transition toasts (fire exactly once per run).
   useEffect(() => {
@@ -540,7 +653,7 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
       if (!ok || !autopilotId) {
         throw new Error((json.error as string) || 'Could not start the autopilot.')
       }
-      setRunId(autopilotId)
+      setRunIdPersisted(autopilotId)
       toast({
         title: 'Autopilot engaged',
         description: publishPlan
@@ -554,14 +667,14 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
     } finally {
       setStarting(false)
     }
-  }, [busy, inputChars, transcript, settings, toast, publishEnabled, publishAtLocal, publishPrivacy, ytChannel])
+  }, [busy, inputChars, transcript, settings, toast, publishEnabled, publishAtLocal, publishPrivacy, ytChannel, setRunIdPersisted])
 
   const resetRun = useCallback(() => {
-    setRunId(null)
+    setRunIdPersisted(null)
     setSnap(null)
     setStartError(null)
     notifRef.current = null
-  }, [])
+  }, [setRunIdPersisted])
 
   const update = useCallback(<K extends keyof AutopilotSettings>(
     key: K,
@@ -657,6 +770,35 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
               </Button>
             </div>
           )}
+
+        {/* FIX 8b: the overnight quota banner — sleeping, not stopped (same
+            amber "sleeping / auto-resume" promise the Create wizard shows,
+            adapted to this page). Without it the raw WAITING_QUOTA badge
+            looked like a dead state and users started duplicate runs. */}
+        {snap?.status === 'waiting_quota' && (
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.35 }}
+            role="status"
+            className="mb-6 rounded-lg border border-amber-500/30 bg-amber-500/[0.07] px-3.5 py-3 text-xs leading-relaxed text-amber-700 dark:text-amber-400"
+          >
+            <p className="flex items-start gap-2">
+              <Clock3 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>
+                <strong className="font-semibold">
+                  Today’s AI quota is used up — this run is paused, not stopped.
+                </strong>{' '}
+                It wakes up automatically
+                {snap.resumeAt != null
+                  ? ` at ${formatQuotaWhen(snap.resumeAt)} (server time)`
+                  : ' when the quota resets'}
+                , finishes the video by itself and uploads it on your schedule. You can
+                close this tab — nothing is lost, the server owns the night shift.
+              </span>
+            </p>
+          </motion.div>
+        )}
 
         {/* ── THE AGENT OFFICE — the same live 6-agent floor the Create wizard
             shows (owner request: "1st waly ma 6 agents parallel kam karty nazar
@@ -1268,6 +1410,8 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                   )}
                   {busy ? (
                     <div className="flex min-h-12 items-center gap-3 rounded-lg border bg-muted/50 px-4 py-3" aria-live="polite">
+                      {/* FIX 8a: waiting_quota keeps this busy block up (inputs
+                          locked, Start hidden) — the run is paused, not over. */}
                       <Loader2 className="h-5 w-5 animate-spin text-neon" aria-hidden="true" />
                       <div className="min-w-0 text-sm">
                         <p className="font-medium">
@@ -1277,6 +1421,8 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                               ? settings.imageSource === 'search'
                                 ? 'Fetching real photos'
                                 : 'Generating images'
+                            : isQuotaWait
+                              ? 'Sleeping — auto-resume'
                               : 'Autopilot running'}
                         </p>
                         <p className="mt-0.5 truncate text-xs text-muted-foreground">
@@ -1286,6 +1432,8 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                               ? settings.imageSource === 'search'
                                 ? `Keywords ready · ${settings.resolution === '4k' ? '3840×2160' : '1920×1080'} · ${formatDuration(elapsedSec)} elapsed`
                                 : `Prompts ready · slots fill below · ${formatDuration(elapsedSec)} elapsed`
+                            : isQuotaWait
+                              ? `Waiting for the daily AI quota to reset${snap?.resumeAt != null ? ` (wakes at ${formatQuotaWhen(snap.resumeAt)})` : ''} · ${formatDuration(elapsedSec)} elapsed`
                               : `${formatDuration(elapsedSec)} elapsed · live updates`}
                         </p>
                       </div>
@@ -1333,7 +1481,9 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                               ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
                               : snap.status === 'failed'
                                 ? 'border-destructive/40 bg-destructive/10 text-destructive'
-                                : 'border-neon/40 bg-neon/10 text-neon'
+                                : snap.status === 'waiting_quota'
+                                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+                                  : 'border-neon/40 bg-neon/10 text-neon'
                           }
                         >
                           {snap.status === 'running' && (
@@ -1342,12 +1492,18 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
                           {snap.status === 'awaiting_images' && (
                             <Clock3 className="mr-1 h-3 w-3" aria-hidden="true" />
                           )}
+                          {snap.status === 'waiting_quota' && (
+                            <Clock3 className="mr-1 h-3 w-3" aria-hidden="true" />
+                          )}
                           {snap.status === 'completed' && (
                             <Check className="mr-1 h-3 w-3" aria-hidden="true" />
                           )}
+                          {/* FIX 8: no raw WAITING_QUOTA — the honest amber label */}
                           {snap.status === 'awaiting_images'
                             ? 'AWAITING IMAGES'
-                            : snap.status.toUpperCase()}
+                            : snap.status === 'waiting_quota'
+                              ? 'SLEEPING · AUTO-RESUME'
+                              : snap.status.toUpperCase()}
                         </Badge>
                         <span className="text-xs tabular-nums text-muted-foreground">
                           {formatDuration(elapsedSec)}
@@ -2369,6 +2525,7 @@ function FlowConnectCard() {
   // Bridge health polling (3s)
   useEffect(() => {
     let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
     const tick = async () => {
       try {
         const res = await fetch('/api/flow-bridge/status')
@@ -2376,11 +2533,14 @@ function FlowConnectCard() {
       } catch {
         /* offline — covered below */
       }
-      if (alive) setTimeout(tick, 3000)
+      // FIX 11: the handle is captured so unmount CLEARS the pending tick —
+      // the old code left a 3s zombie loop per unmounted card.
+      if (alive) timer = setTimeout(tick, 3000)
     }
     void tick()
     return () => {
       alive = false
+      if (timer) clearTimeout(timer)
     }
   }, [])
 

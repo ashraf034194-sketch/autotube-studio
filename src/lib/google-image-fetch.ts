@@ -192,13 +192,30 @@ export function candidateMatchScore(c: PhotoCandidate, query: string): number {
 
 // ── Engine 1: Google Custom Search JSON API (official, direct Google) ────────
 
+/** AUDIT fix (CSE dead-cache + missing-cx honesty): a 403/429 from the
+ *  Custom Search API (bad key, or the 100/day free quota exhausted) previously
+ *  re-failed EVERY one of ~2,000 ladder queries with a full round-trip. Cache
+ *  "CSE dead" for 10 minutes (process-level) and skip straight to the next
+ *  engine. Also: a key WITHOUT a cx is logged ONCE (was silent) — the ladder
+ *  log line then honestly reflects that direct Google is not active. */
+const gCse = globalThis as unknown as { __cseDeadUntil?: number; __cseNoCxLogged?: boolean }
+
 async function fetchViaGoogleCse(
   query: string,
   ctx: FetchContext
 ): Promise<PhotoCandidate[] | null> {
   const key = ctx.cseKey?.trim()
   const cx = ctx.cseCx?.trim()
-  if (!key || !cx) return null
+  if (!key || !cx) {
+    if (key && !cx && !gCse.__cseNoCxLogged) {
+      gCse.__cseNoCxLogged = true
+      ctx.log?.(
+        'Google API key set but no engine id (cx) — direct Google is skipped until both are provided.'
+      )
+    }
+    return null
+  }
+  if (gCse.__cseDeadUntil && Date.now() < gCse.__cseDeadUntil) return null
 
   const params = new URLSearchParams({
     key,
@@ -219,9 +236,16 @@ async function fetchViaGoogleCse(
     })
     if (!res.ok) {
       const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } }
-      ctx.log?.(
-        `Google API key rejected (${res.status}: ${body.error?.message?.slice(0, 80) ?? 'unknown'}) — falling back to the browser/Bing engines.`
-      )
+      if (res.status === 403 || res.status === 429 || res.status === 400) {
+        gCse.__cseDeadUntil = Date.now() + 10 * 60_000
+        ctx.log?.(
+          `Google API unavailable (${res.status}: ${body.error?.message?.slice(0, 80) ?? 'unknown'}) — pausing direct Google for 10 minutes, using the web-photo index.`
+        )
+      } else {
+        ctx.log?.(
+          `Google API key rejected (${res.status}: ${body.error?.message?.slice(0, 80) ?? 'unknown'}) — falling back to the browser/Bing engines.`
+        )
+      }
       return null
     }
     const data = (await res.json()) as {
@@ -427,6 +451,49 @@ async function fetchViaGoogleBrowser(
 
 // ── Engine 3: Bing web-photo index (always reachable, no key, no quota) ──────
 
+/** ENGINE HEALTH (audit fix): the fetch engines previously reported a
+ *  rate-limit/outage as an EMPTY result list — indistinguishable from "no
+ *  photos match", so a dead engine ground every slot through 3 futile
+ *  queries (hours, worst case) instead of tripping a circuit breaker. This
+ *  process-level streak counts CONSECUTIVE NETWORK/HTTP failures (not empty
+ *  result sets) so search-auto can abort a futile sweep early. */
+const gHealth = globalThis as unknown as {
+  __photoEngineHealth?: {
+    consecutiveFailures: number
+    lastFailureAt: number
+    lastReason: string | null
+  }
+}
+const engineHealth = (gHealth.__photoEngineHealth ??= {
+  consecutiveFailures: 0,
+  lastFailureAt: 0,
+  lastReason: null
+})
+
+/** Read the engine health streak (for the search engine's circuit breaker). */
+export function getPhotoEngineHealth(): {
+  consecutiveFailures: number
+  lastFailureAt: number
+  lastReason: string | null
+} {
+  return {
+    consecutiveFailures: engineHealth.consecutiveFailures,
+    lastFailureAt: engineHealth.lastFailureAt,
+    lastReason: engineHealth.lastReason
+  }
+}
+
+function noteEngineFailure(reason: string): void {
+  engineHealth.consecutiveFailures++
+  engineHealth.lastFailureAt = Date.now()
+  engineHealth.lastReason = reason
+}
+
+function noteEngineSuccess(): void {
+  engineHealth.consecutiveFailures = 0
+  engineHealth.lastReason = null
+}
+
 /** Fetch real web-photo candidates from Bing's image index. The async JSON
  *  endpoint returns the ORIGINAL image URL (murl) per tile; wide-aspect and
  *  size filters are applied server-side. Dimensions are verified locally
@@ -441,35 +508,33 @@ async function fetchViaBing(
       ? 'filterui:imagesize-wallpaper' // large bucket for 4K targets
       : 'filterui:imagesize-custom_1920_1080'
   const q = encodeURIComponent(query)
-  const url =
-    `https://www.bing.com/images/async?q=${q}&first=1&count=35&mmasync=1` +
-    `&qft=+filterui:aspect-wide+${sizeFilter}`
-  const attempt = async (): Promise<Response> => {
+  const buildUrl = (withSizeFilter: boolean, page1 = true): string =>
+    `https://www.bing.com/images/async?q=${q}&first=${page1 ? 1 : 36}&count=35&mmasync=1` +
+    `&qft=+filterui:aspect-wide${withSizeFilter ? `+${sizeFilter}` : ''}`
+  const headers = {
+    'User-Agent': BROWSER_UA,
+    'Accept-Language': 'en-US,en;q=0.9'
+  }
+
+  // AUDIT fix: one 5s retry became EXPONENTIAL backoff with jitter
+  // (5s → 15s → 45s). A dead/rate-limited engine must surface as a failure
+  // (noteEngineFailure), not as an empty result set.
+  const attempt = async (url: string, attemptNo = 0): Promise<Response> => {
     const res = await fetch(url, {
-      headers: {
-        'User-Agent': BROWSER_UA,
-        'Accept-Language': 'en-US,en;q=0.9'
-      },
+      headers,
       signal: AbortSignal.timeout(20_000)
     })
-    // Rate-limited → one polite backoff + retry (the bounded engine gate
-    // keeps us far below aggressive rates; this is a safety valve).
-    if (res.status === 429 || res.status === 503) {
-      await sleep(5_000)
-      return fetch(url, {
-        headers: {
-          'User-Agent': BROWSER_UA,
-          'Accept-Language': 'en-US,en;q=0.9'
-        },
-        signal: AbortSignal.timeout(20_000)
-      })
+    if ((res.status === 429 || res.status === 503) && attemptNo < 3) {
+      const backoff = Math.min(5_000 * Math.pow(3, attemptNo), 45_000)
+      const jitter = Math.floor(Math.random() * 1_000)
+      ctx.log?.(`Web-photo index busy (HTTP ${res.status}) — backing off ${Math.round((backoff + jitter) / 1000)}s…`)
+      await sleep(backoff + jitter)
+      return attempt(url, attemptNo + 1)
     }
     return res
   }
-  try {
-    const res = await attempt()
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    const html = await res.text()
+
+  const parseTiles = (html: string): PhotoCandidate[] => {
     const out: PhotoCandidate[] = []
     // Each tile: <a class="iusc" ... m="{json}">
     const re = /class="iusc"[^>]*m="([^"]+)"/g
@@ -500,11 +565,48 @@ async function fetchViaBing(
         /* skip unparsable tile */
       }
     }
-    if (out.length === 0) {
-      ctx.log?.('The web-photo index returned no results for this query.')
+    return out
+  }
+
+  try {
+    let res = await attempt(buildUrl(true))
+    if (!res.ok) {
+      noteEngineFailure(`HTTP ${res.status}`)
+      throw new Error(`HTTP ${res.status}`)
     }
+    let out = parseTiles(await res.text())
+
+    // AUDIT fix (starved generic queries): the custom 1920×1080 size filter
+    // is restrictive — generic queries ("United States") can return as few
+    // as 1 tile on it. When the filtered page is starved, retry WITHOUT the
+    // size filter (aspect-wide only) and merge — local QA re-checks real
+    // dimensions anyway, so nothing undersized can slip through.
+    if (out.length < 4) {
+      try {
+        const res2 = await attempt(buildUrl(false))
+        if (res2.ok) {
+          const extra = parseTiles(await res2.text())
+          const seen = new Set(out.map((c) => c.url))
+          for (const c of extra) if (!seen.has(c.url)) out.push(c)
+        }
+      } catch {
+        /* best-effort widening — the filtered result stands */
+      }
+    }
+
+    if (out.length === 0) {
+      // Distinguish a parse-broken page (an HTML change on Bing's side) from
+      // a genuinely empty result: a 200 with zero parsable tiles usually
+      // means markup drift — count it as an engine failure so the circuit
+      // breaker can trip after a streak.
+      noteEngineFailure('200 OK but zero parsable tiles (markup drift?)')
+      ctx.log?.('The web-photo index returned no results for this query.')
+      return out
+    }
+    noteEngineSuccess()
     return out
   } catch (err) {
+    noteEngineFailure(err instanceof Error ? err.message.slice(0, 60) : 'error')
     ctx.log?.(
       `Web-photo index unreachable (${err instanceof Error ? err.message.slice(0, 60) : 'error'}).`
     )

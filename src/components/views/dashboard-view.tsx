@@ -18,6 +18,7 @@ import {
   Mic,
   Palette,
   Play,
+  RefreshCw,
   ShieldCheck,
   Unplug,
   WandSparkles,
@@ -435,6 +436,22 @@ function formatElapsed(seconds: number): string {
   return `${m}:${String(s % 60).padStart(2, '0')}`
 }
 
+// ── localStorage contract with the build page (task fix-2b, FIX 7) ─────────
+// Local copy of the projects page's openBuildPage helper (~8 lines, kept
+// local on purpose — this view must not import projects-view). "Watch
+// progress" used to send the user to the Create wizard, which shows a blank
+// form for studio-started runs; the Build page watches ANY run by id.
+const BUILD_RUN_KEY = 'autotube.build.runId'
+
+function openBuildPage(runId: string, onNavigate: (page: AppPage) => void): void {
+  try {
+    window.localStorage.setItem(BUILD_RUN_KEY, runId)
+  } catch {
+    /* storage unavailable — the build page falls back to its own honest state */
+  }
+  onNavigate('build')
+}
+
 // ── "Your videos" — merged project history (Bug 3: findability) ─────────────
 // The user complaint: after a video completes and they navigate away, the
 // project is nowhere. The wizard's live screen forgets runs after the server
@@ -487,10 +504,14 @@ function fmtVideoDate(iso: string): string {
   }
 }
 
-/** Badge style for a run status ('making…' neon look while it works). */
+/** Badge style for a run status ('making…' neon look while it works).
+ *  waiting_quota is amber (sleeping), never the failed-red. */
 function runBadgeClass(status: RunInfo['status']): string {
   if (status === 'running' || status === 'awaiting_images') {
     return 'border-neon/30 bg-neon/10 text-neon'
+  }
+  if (status === 'waiting_quota') {
+    return 'border-amber-500/30 bg-amber-500/10 text-amber-500'
   }
   if (status === 'completed') return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
   return 'border-destructive/30 bg-destructive/10 text-destructive'
@@ -532,10 +553,13 @@ function UploadThumb({ url, title }: { url: string | null; title: string }) {
 function YourVideosSection({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
   const [runRows, setRunRows] = useState<RunFeedRow[] | null>(null)
   const [uploadRows, setUploadRows] = useState<UploadFeedRow[] | null>(null)
+  // FIX 6: honest failure state — the skeletons must never hang forever.
+  const [loadError, setLoadError] = useState<string | null>(null)
   // 1s clock while a feed run is live (drives the per-card elapsed timer).
   const [feedNow, setFeedNow] = useState(() => Date.now())
 
   const refresh = useCallback(async () => {
+    let anyFail = false
     try {
       const [rRes, uRes] = await Promise.all([
         fetch('/api/autopilot?list=1', { cache: 'no-store' }),
@@ -544,14 +568,24 @@ function YourVideosSection({ onNavigate }: { onNavigate: (page: AppPage) => void
       if (rRes.ok) {
         const data = (await rRes.json()) as { ok?: boolean; runs?: RunFeedRow[] }
         setRunRows(data.runs ?? [])
+      } else {
+        anyFail = true
+        // Stop the skeletons from hanging forever; keep whatever we had.
+        setRunRows((prev) => prev ?? [])
       }
       if (uRes.ok) {
         const data = (await uRes.json()) as { ok?: boolean; uploads?: UploadFeedRow[] }
         setUploadRows(data.uploads ?? [])
+      } else {
+        anyFail = true
+        setUploadRows((prev) => prev ?? [])
       }
     } catch {
-      /* transient — keep whatever we already have; the next poll retries */
+      anyFail = true
+      setRunRows((prev) => prev ?? [])
+      setUploadRows((prev) => prev ?? [])
     }
+    setLoadError(anyFail ? 'Your videos could not load.' : null)
   }, [])
 
   // One-shot on mount. Scheduled as a callback (NOT called directly in the
@@ -564,8 +598,14 @@ function YourVideosSection({ onNavigate }: { onNavigate: (page: AppPage) => void
   }, [refresh])
 
   // Refresh every 30s ONLY while at least one in-memory run is live.
-  const feedLive =
-    (runRows ?? []).some((r) => r.status === 'running' || r.status === 'awaiting_images')
+  // FIX 12: 'waiting_quota' counts as live — a sleeping run can wake up any
+  // moment, so the feed must keep updating overnight.
+  const feedLive = (runRows ?? []).some(
+    (r) =>
+      r.status === 'running' ||
+      r.status === 'awaiting_images' ||
+      r.status === 'waiting_quota'
+  )
   useEffect(() => {
     if (!feedLive) return
     const id = setInterval(() => void refresh(), 30_000)
@@ -632,6 +672,26 @@ function YourVideosSection({ onNavigate }: { onNavigate: (page: AppPage) => void
         )}
       </div>
 
+      {/* FIX 6: honest first-fetch failure — a short error line + Retry
+          instead of an infinite skeleton. */}
+      {loadError && !loading && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <p role="status" className="text-xs text-destructive">
+            {loadError}
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-8 border-neon/40 text-neon hover:bg-neon/10"
+            onClick={() => void refresh()}
+          >
+            <RefreshCw className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+            Retry
+          </Button>
+        </div>
+      )}
+
       {loading ? (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
           {[0, 1, 2].map((i) => (
@@ -692,7 +752,10 @@ function RunFeedCard({
   now: number
   onNavigate: (page: AppPage) => void
 }) {
-  const live = run.status === 'running' || run.status === 'awaiting_images'
+  const live =
+    run.status === 'running' ||
+    run.status === 'awaiting_images' ||
+    run.status === 'waiting_quota'
   const imgPct =
     run.imagesTotal > 0 ? Math.round((run.imagesCompleted / run.imagesTotal) * 100) : null
   const elapsedSec = Math.max(
@@ -705,7 +768,11 @@ function RunFeedCard({
       <CardHeader className="pb-2">
         <CardTitle className="flex items-center gap-2 text-sm">
           {live ? (
-            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-neon" aria-hidden="true" />
+            run.status === 'waiting_quota' ? (
+              <CalendarClock className="h-4 w-4 shrink-0 text-amber-500" aria-hidden="true" />
+            ) : (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-neon" aria-hidden="true" />
+            )
           ) : run.status === 'completed' ? (
             <Check className="h-4 w-4 shrink-0 text-emerald-500" aria-hidden="true" />
           ) : (
@@ -718,7 +785,7 @@ function RunFeedCard({
         </CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className={runBadgeClass(run.status)}>
-            {live && (
+            {live && run.status !== 'waiting_quota' && (
               <span
                 className="mr-1 h-1.5 w-1.5 animate-pulse rounded-full bg-neon"
                 aria-hidden="true"
@@ -758,7 +825,7 @@ function RunFeedCard({
             size="sm"
             variant="outline"
             className="h-9 border-neon/40 text-neon hover:bg-neon/10"
-            onClick={() => onNavigate('create')}
+            onClick={() => openBuildPage(run.id, onNavigate)}
           >
             <Eye className="mr-1.5 h-4 w-4" aria-hidden="true" />
             Watch progress
@@ -955,6 +1022,9 @@ export function DashboardView({ onNavigate }: DashboardViewProps) {
                   <Loader2 className="h-4 w-4 animate-spin text-neon" aria-hidden="true" />
                 ) : run.status === 'completed' ? (
                   <Check className="h-4 w-4 text-emerald-500" aria-hidden="true" />
+                ) : run.status === 'waiting_quota' ? (
+                  /* sleeping ≠ failed — never show the red dot for a paused run */
+                  <span className="h-2 w-2 rounded-full bg-amber-500" aria-hidden="true" />
                 ) : (
                   <span className="h-2 w-2 rounded-full bg-destructive" aria-hidden="true" />
                 )}

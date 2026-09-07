@@ -40,6 +40,7 @@ import {
   candidateMatchesQuery,
   downloadPhoto,
   fetchRealPhotoCandidates,
+  getPhotoEngineHealth,
   type FetchResult,
   type PhotoCandidate
 } from '@/lib/google-image-fetch'
@@ -423,25 +424,29 @@ async function localVerifyImage(bytes: Buffer, run: SearchAutoRun): Promise<Loca
   }
 }
 
-// ── Candidate ranking (metadata size gate + zero-overlap hard reject both
-// happen before download; post-download dimensions are re-verified by QA) ──
+// ── Candidate ranking (metadata size gate happens before download;
+// post-download dimensions are re-verified by QA) ──
 
 function rankCandidates(
   candidates: PhotoCandidate[],
   query: string,
   usedUrls: Set<string>
 ): PhotoCandidate[] {
-  return candidates
-    .filter(
-      (c) =>
-        c.url &&
-        !usedUrls.has(c.url) &&
-        candidateIsLikelyRealPhoto(c) &&
-        // RELEVANCE: zero query-overlap (title AND slug) = off-topic → REJECT,
-        // not demote — an unrelated photo must never fill a slot.
-        candidateMatchesQuery(c, query)
-    )
-    .sort((a, b) => candidateMatchScore(b, query) - candidateMatchScore(a, query))
+  const usable = candidates.filter(
+    (c) => c.url && !usedUrls.has(c.url) && candidateIsLikelyRealPhoto(c)
+  )
+  // AUDIT fix (B1 — the "0 photos in 10 minutes" root cause): the previous
+  // zero-overlap HARD-REJECT excluded any candidate whose title/URL slug
+  // shares no query token. Engine result titles frequently do NOT echo the
+  // query tokens (measured live: Bing returned 25 tiles for "Hidden
+  // Electricity", 0/25 passed the gate) — the gate turned a full result
+  // page into "no usable real-photo candidates" 1160 times in one run.
+  // Overlapping candidates STILL rank strictly first (relevance preserved);
+  // when NOTHING overlaps, fall back to the quality-ranked list — local QA
+  // (clean/sharp/geometry) + the duplicate gates remain the final arbiters.
+  const overlapping = usable.filter((c) => candidateMatchesQuery(c, query))
+  const pool = overlapping.length > 0 ? overlapping : usable
+  return [...pool].sort((a, b) => candidateMatchScore(b, query) - candidateMatchScore(a, query))
 }
 
 // ── RELEVANCE (2026-10 fix for "thori bahot mix or unrelated" images) ────────
@@ -500,11 +505,23 @@ function isDuplicatePhoto(usedHashes: Set<string>, ahash: string): boolean {
   return false
 }
 
-/** Broadened retry query when the first keyword found nothing usable. */
+/** Broadened retry query when the first keyword found nothing usable.
+ *  AUDIT fix (B4): the old version appended "photo" — which
+ *  compactQueryForEngine STRIPS (ENGINE_GENERIC_WORDS), collapsing the
+ *  "broadened" retry to the IDENTICAL engine query as the primary (the query
+ *  cache then served the same empty result instantly — zero ladder
+ *  diversity). Build a genuinely DIFFERENT query instead: the chunk's own
+ *  TAIL words (the end of the narration usually describes a different visual
+ *  than the salience-ranked head words). */
 function broadenQuery(keyword: string, chunkText: string): string {
+  const words = chunkText
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 3 && !ENGINE_GENERIC_WORDS.has(w.toLowerCase()))
+  const tail = words.slice(-5).join(' ').trim()
+  if (tail.split(' ').length >= 2) return tail
   const base = keyword.replace(/\s+/g, ' ').trim()
   if (base.length > 0 && !/\bphoto\b/i.test(base)) return `${base} photo`
-  const words = chunkText.replace(/[^a-zA-Z0-9\s]/g, ' ').split(/\s+/).filter(Boolean)
   return words.length > 0 ? `${words.slice(0, 5).join(' ')} photo` : 'nature landscape photo'
 }
 
@@ -547,8 +564,9 @@ export interface SearchAutoRun {
   enginesSeen: Set<string>
   /** Internal (never serialized): per-unique-engineQuery candidate cache —
    *  the 3-query ladder usually compacts to ONE engine query, and engine
-   *  restarts re-walk the same slots. */
-  queryCache: Map<string, { fetched: FetchResult; cachedAt: number }>
+   *  restarts re-walk the same slots. `emptyStreak` escalates the negative
+   *  TTL (audit B12). */
+  queryCache: Map<string, { fetched: FetchResult; cachedAt: number; emptyStreak?: number }>
   /** Internal (never serialized): local QA calls (stage-summary telemetry). */
   qaCalls: number
   /** Internal (never serialized): slots fully processed by THIS run
@@ -669,7 +687,7 @@ export async function startSearchAuto(
     usedUrls: new Set<string>(),
     usedHashes: new Set<string>(),
     enginesSeen: new Set<string>(),
-    queryCache: new Map<string, { fetched: FetchResult; cachedAt: number }>(),
+    queryCache: new Map<string, { fetched: FetchResult; cachedAt: number; emptyStreak?: number }>(),
     qaCalls: 0,
     processedSlots: 0
   }
@@ -700,7 +718,12 @@ export function stopSearchAuto(autopilotId: string): { ok: boolean; error?: stri
 
 function hasGoogleCseCredentials(job: AutopilotJobInternal): boolean {
   const s = job.settings as unknown as { googleApiKey?: string; googleCx?: string }
-  return Boolean(s.googleApiKey?.trim() || process.env.GOOGLE_CSE_KEY?.trim())
+  // AUDIT fix (B7): direct Google needs BOTH the key AND the engine id (cx).
+  // Checking only the key made the "Engine ladder: official Google Images
+  // API" log line false and paid a useless CSE attempt on every ladder query.
+  const key = s.googleApiKey?.trim() || process.env.GOOGLE_CSE_KEY?.trim()
+  const cx = s.googleCx?.trim() || process.env.GOOGLE_CSE_CX?.trim()
+  return Boolean(key && cx)
 }
 
 // ── worker ───────────────────────────────────────────────────────────────────
@@ -808,6 +831,11 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   // spends the 3 attempts on FRESH candidates instead (9 unique candidates
   // across the 3-query ladder, vs re-trying the same top 3).
   const slotTriedUrls = new Set<string>()
+  // AUDIT fix (B4): ladder steps whose COMPACTED engine query equals an
+  // already-tried step are skipped — the old "alternate/broadened" retries
+  // frequently compacted to the identical query, re-fetching the same empty
+  // result via the cache (zero ladder diversity, measured 0.0s failures).
+  const slotTriedEngineQueries = new Set<string>()
 
   for (const query of queries) {
     if (run.stopRequested) return
@@ -818,23 +846,40 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       // long descriptive phrases — compact the keyword for the ENGINE call
       // and use the same compacted tokens for overlap ranking.
       const engineQuery = compactQueryForEngine(query)
-      // SPEED: cache candidates per unique engineQuery. The primary /
-      // alternate / broadened ladder usually compacts to the SAME engine
-      // query (glue words like "wide", "shot", "photo" are stripped) —
-      // without the cache one slot re-fetches the identical query up to 3
-      // times. Empty results are cached only briefly, so a transient engine
-      // hiccup is retried on the next slot.
+      if (slotTriedEngineQueries.has(engineQuery)) {
+        // identical engine query as an earlier ladder step — the cache would
+        // return the same result; spend this slot's time on real diversity.
+        continue
+      }
+      slotTriedEngineQueries.add(engineQuery)
+      // SPEED + AUDIT fix (B12): cache candidates per unique engineQuery.
+      // Successful fetches cache for the run's lifetime. EMPTY results used
+      // to cache for a flat 60s — with every engine failing, each 60s window
+      // re-fetched every distinct failing engineQuery across slots (wasted
+      // requests holding the 3-permit engine gate). The negative TTL now
+      // ESCALATES with the streak: 60s → 5min → 15min.
       const cached = run.queryCache.get(engineQuery)
-      let fetched =
-        cached && (cached.fetched.candidates.length > 0 || Date.now() - cached.cachedAt < 60_000)
-          ? cached.fetched
-          : null
+      let fetched: FetchResult | null = null
+      if (cached) {
+        if (cached.fetched.candidates.length > 0) {
+          fetched = cached.fetched
+        } else {
+          const streak = cached.emptyStreak ?? 0
+          const negTtl = 60_000 * Math.pow(5, Math.min(streak, 2))
+          if (Date.now() - cached.cachedAt < negTtl) fetched = cached.fetched
+        }
+      }
       if (!fetched) {
         fetched = await fetchRealPhotoCandidates(engineQuery, {
           targetWidth: imageJob.targetWidth ?? 1920,
           ctx: fetchCtx
         })
-        run.queryCache.set(engineQuery, { fetched, cachedAt: Date.now() })
+        run.queryCache.set(engineQuery, {
+          fetched,
+          cachedAt: Date.now(),
+          emptyStreak:
+            fetched.candidates.length === 0 ? (cached?.emptyStreak ?? 0) + 1 : 0
+        })
       }
       if (fetched.engine && !run.enginesSeen.has(fetched.engine)) {
         run.enginesSeen.add(fetched.engine)
@@ -885,29 +930,29 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
         ).filter((d): d is { cand: (typeof ranked)[number]; bytes: Buffer } => d !== null)
 
         // Local QA (clean · sharp · geometry) on every downloaded buffer in
-        // parallel — the warm daemon answers concurrent requests.
-        const verified: {
-          cand: (typeof ranked)[number]
-          bytes: Buffer
-          width: number
-          height: number
-          sharpness?: number
-          ahash?: string
-        }[] = (
+        // parallel — the warm daemon answers concurrent requests. TS 5.5+
+        // infers the null-filter predicate — the QA-passed entries only.
+        const verified = (
           await Promise.all(
             downloaded.map(async (d) => {
               const qa = await localVerifyImage(d.bytes, run)
-              if (qa.ok) return { ...d, width: qa.width, height: qa.height, sharpness: qa.sharpness, ahash: qa.ahash }
+              // width/height coalesce to 0 only when the daemon omitted them
+              // (defensive — the ok-branch guarantees real dimensions).
+              if (qa.ok)
+                return {
+                  ...d,
+                  width: qa.width ?? 0,
+                  height: qa.height ?? 0,
+                  sharpness: qa.sharpness,
+                  ahash: qa.ahash
+                }
               lastReject = qa.reason ?? 'local verification failed'
               slotTriedUrls.add(d.cand.url)
               log(run, `Slot ${slotIndex + 1}: rejected a candidate — ${lastReject}, trying next…`)
               return null
             })
           )
-        ).filter(
-          (v): v is { cand: (typeof ranked)[number]; bytes: Buffer; width: number; height: number; sharpness?: number; ahash?: string } =>
-            v !== null
-        )
+        ).filter((v) => v !== null)
 
         for (const v of verified) {
           if (run.stopRequested) return
@@ -974,6 +1019,14 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
     slotIndex,
     `No verified real photo — ${lastReject?.slice(0, 140) ?? 'all candidates rejected'}`
   )
+  // AUDIT fix (B5 — silent failures): the failure was mirrored onto the IMAGE
+  // job only — the autopilot run's live.images.failed stayed 0 during the
+  // whole failure storm, so the status UI showed "working" while every slot
+  // died. Mirror the fresh counters onto the autopilot job on failure too.
+  const jobAfterFail = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+  if (jobAfterFail && jobAfterFail.status === 'awaiting_images') {
+    mirrorToAutopilot(jobAfterFail, 'search')
+  }
   log(
     run,
     `Slot ${slotIndex + 1}: failed — ${lastReject?.slice(0, 120) ?? 'no usable photo'} (${((Date.now() - slotStart) / 1000).toFixed(1)}s). Retry the engine or upload manually.`
@@ -1016,6 +1069,19 @@ async function worker(run: SearchAutoRun): Promise<void> {
               if (my >= pending.length) return
               await processSlot(run, pending[my])
               run.processedSlots++
+              // AUDIT fix (B6 — circuit breaker): a dead/rate-limited engine
+              // used to be reported as "no results", so the sweep ground all
+              // remaining slots through 3 futile queries each (hours,
+              // worst-case). The engine health streak (consecutive
+              // NETWORK/HTTP failures, not empty result sets) trips the
+              // breaker: stop the round, surface an honest engine-level
+              // error, keep the run paused for retry/manual upload.
+              if (!run.stopRequested && getPhotoEngineHealth().consecutiveFailures >= 8) {
+                run.stopRequested = true
+                run.lastError =
+                  'The web-photo engine is unreachable or rate-limited — the sweep paused early. Retry the fetch engine in a few minutes, or upload photos manually.'
+                log(run, `Circuit breaker — ${run.lastError}`)
+              }
             }
           })()
       )
@@ -1105,6 +1171,21 @@ async function worker(run: SearchAutoRun): Promise<void> {
         if (!run.lastError) {
           run.lastError =
             'No photos could be fetched. Check the engine log — manual upload remains available.'
+        }
+      }
+
+      // AUDIT fix (B3 — the stuck "Fetching real photos…" UI): when the engine
+      // ends with ZERO photos (or trips the circuit breaker), the autopilot
+      // job previously stayed in 'awaiting_images' with NO error anywhere —
+      // the run sat "working" forever (observed for 2+ days). Mirror the
+      // engine's terminal error onto job.live.images.error so the status
+      // snapshot shows WHY the stage is stalled, while keeping the run
+      // paused (restart / manual upload / the recovery watchdog still work).
+      if (run.status === 'error') {
+        const jobEnd = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+        if (jobEnd && jobEnd.status === 'awaiting_images') {
+          jobEnd.live.images.error = run.lastError ?? undefined
+          mirrorToAutopilot(jobEnd, 'search')
         }
       }
     }

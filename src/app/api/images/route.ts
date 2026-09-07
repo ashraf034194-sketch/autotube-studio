@@ -397,6 +397,49 @@ function splitTextIntoChunksLocal(text: string, maxLength: number): string[] {
 
 // ─── POST: start a Flow-mode image job (prompts → Google Flow handoff) ─────────
 
+/** AUDIT fix (D8 — the 454-slot problem): merge TTS chunks into VISUAL
+ *  WINDOWS. A 20-minute script = 454 × ~48-char voiceover chunks; the old
+ *  1:1 chunk→slot coupling made every slot's search keyword degenerate
+ *  (~48 chars of context), multiplied fetch work 3×, and forced 454-clips
+ *  assembly. Windows target ~7s of narration each (the standard b-roll
+ *  pace; the assembly's own fixed pacing rule is 4s/image — 7s sits inside
+ *  the comfortable 3-10s range with Ken Burns motion).
+ *
+ *  ALIGNMENT CONTRACT: the video route re-groups the FULL chunk list down to
+ *  the image count via ITS mergeChunkTimings (floor(n/G) + remainder spread
+ *  over the first groups). This function replicates that math EXACTLY, so
+ *  window N built here == window N the video route assigns to image N — the
+ *  "image N visualizes exactly its narration window" guarantee holds. */
+function mergeChunksIntoVisualWindows(chunks: ImageChunk[], groups: number): ImageChunk[] {
+  if (groups <= 0) return []
+  const n = chunks.length
+  if (n === 0) return []
+  if (n <= groups) return chunks
+  const out: ImageChunk[] = []
+  let cursor = 0
+  for (let g = 0; g < groups; g++) {
+    const take = Math.floor(n / groups) + (g < n % groups ? 1 : 0)
+    if (take <= 0 || cursor >= n) break
+    const slice = chunks.slice(cursor, cursor + take)
+    cursor += take
+    out.push({ text: slice.map((c) => c.text).join(' ') })
+  }
+  return out
+}
+
+/** Target visual-window count for a narration of `durationSec` seconds.
+ *  ~7s per window, clamped to at least 6 windows (short scripts) and never
+ *  more than the chunk count (a no-op merge). */
+function visualWindowTarget(durationSec: number | null, chunks: ImageChunk[]): number {
+  let duration = durationSec
+  if (duration == null || !Number.isFinite(duration) || duration <= 0) {
+    // No duration passed — estimate from text (~15 chars/sec of narration).
+    const totalChars = chunks.reduce((a, c) => a + (c.text?.length ?? 0), 0)
+    duration = totalChars / 15
+  }
+  return Math.max(6, Math.min(chunks.length, Math.max(1, Math.round(duration / 7))))
+}
+
 export async function POST(req: NextRequest) {
   // Per-account: internal orchestrator header or signed-in session.
   const ownerUserId = await resolveCallerUserId(req)
@@ -449,10 +492,12 @@ export async function POST(req: NextRequest) {
   }
 
   // ── Branch C (PREFERRED, NEW): caller passes chunks[] from voiceover ──
-  // Image N will visualize the EXACT text chunk N — true script-to-image match.
-  // No LLM-based segmentation needed; the chunks ARE the segmentation.
+  // Image N will visualize the EXACT text window N — true script-to-image
+  // match. No LLM-based segmentation needed; the windows ARE the segmentation
+  // (merged from the voiceover's TTS chunks — see
+  // mergeChunksIntoVisualWindows for the alignment contract).
   if (Array.isArray(body.chunks) && body.chunks.length > 0 && body.chunks[0]?.text) {
-    const chunks = body.chunks.slice(0, MAX_IMAGES)
+    const rawChunks = body.chunks.slice(0, MAX_IMAGES)
     const visualDirection =
       typeof body.visualDirection === 'string' ? body.visualDirection.slice(0, 500) : undefined
     const mode: 'flow' | 'search' = body.mode === 'search' ? 'search' : 'flow'
@@ -460,6 +505,16 @@ export async function POST(req: NextRequest) {
     // HD 1920×1080 (most common) or 4K Ultra HD 3840×2160, always 16:9.
     const targetWidth = mode === 'search' ? (body.targetResolution === '4k' ? 3840 : 1920) : undefined
     const targetHeight = mode === 'search' ? (body.targetResolution === '4k' ? 2160 : 1080) : undefined
+    // AUDIT fix (D8): decouple the image count from the TTS chunk count —
+    // ~7s visual windows (identical grouping to the video route's
+    // mergeChunkTimings) instead of 1 slot per ~48-char chunk. A 454-chunk
+    // run becomes ~N windows with ~4× richer keyword context and 3× less
+    // fetch/QA/assembly work.
+    const windowCount = visualWindowTarget(
+      typeof body.durationSeconds === 'number' ? body.durationSeconds : null,
+      rawChunks
+    )
+    const chunks = mergeChunksIntoVisualWindows(rawChunks, windowCount)
     const targetCount = chunks.length
     const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const job: ImageJob = {
@@ -489,7 +544,9 @@ export async function POST(req: NextRequest) {
       console.error(`[images] Job ${jobId} crashed:`, job.error)
     })
     console.log(
-      `[images] Job ${jobId} started (chunk-based, mode=${mode}): ${targetCount} chunks${mode === 'search' ? `, exact target ${targetWidth}×${targetHeight}` : ', prompt-gen runs in background'}${visualDirection && mode === 'flow' ? `, visualDirection="${visualDirection.slice(0, 80)}"` : ''}`
+      `[images] Job ${jobId} started (chunk-based, mode=${mode}): ${targetCount} visual windows${
+        rawChunks.length !== targetCount ? ` (merged from ${rawChunks.length} TTS chunks, ~7s each)` : ''
+      }${mode === 'search' ? `, exact target ${targetWidth}×${targetHeight}` : ', prompt-gen runs in background'}${visualDirection && mode === 'flow' ? `, visualDirection="${visualDirection.slice(0, 80)}"` : ''}`
     )
     return NextResponse.json({ jobId, total: targetCount, mode, prompts: [], chunks })
   }
@@ -572,7 +629,9 @@ export async function GET(req: NextRequest) {
     targetHeight: job.targetHeight ?? null,
     total: job.total,
     completed: job.completed,
-    waiting: 0,
+    // AUDIT fix (B13): was hardcoded 0 — "awaiting X of N" progress was
+    // unreadable while the engine was mid-flight. Pending slots = waiting.
+    waiting: job.slots.filter((s) => s.status === 'pending').length,
     failed: job.failed,
     progress: job.total > 0 ? Math.round((job.completed / job.total) * 100) : 0,
     slots: job.slots.map((s) => ({

@@ -30,7 +30,7 @@ import {
 import { startFlowAuto, tryFlowFallback } from '@/lib/autopilot/flow-auto'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
 import { startAutopilotRecovery } from '@/lib/autopilot/recovery'
-import { loadAllRunRows, loadRunRow, persistRunNow } from '@/lib/autopilot/persist'
+import { loadAllRunRows, loadRunRow, persistRunNow, resolveRunIdByVideoJobId, cancelPersist } from '@/lib/autopilot/persist'
 import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   autopilotJobs,
@@ -423,7 +423,10 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           chunks: voiceover.chunks,
           visualDirection,
           mode: isSearch ? 'search' : 'flow',
-          targetResolution: job.settings.resolution
+          targetResolution: job.settings.resolution,
+          // AUDIT fix (D8): real narration duration drives the visual-window
+          // count (~7s windows) instead of 1 slot per ~48-char TTS chunk.
+          durationSeconds: voiceover.durationSeconds
         },
         job.userId
       )
@@ -748,6 +751,19 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     )
   }
+  // AUDIT fix (D9): the voiceover stage caps scripts at 32,000 chars — a
+  // longer transcript previously passed POST, burned the rewrite stage, and
+  // only failed LATE at voiceover with a raw error. Fail fast, friendly.
+  if (transcript.length > 32_000) {
+    return NextResponse.json(
+      {
+        error:
+          `That script is ${transcript.length.toLocaleString()} characters — the voiceover limit is 32,000 (~45 minutes of narration). ` +
+          'Split it into two runs, or trim it down.'
+      },
+      { status: 400 }
+    )
+  }
 
   // ── Settings validation (fail fast, friendly) ──
   const raw = body.settings ?? {}
@@ -853,7 +869,13 @@ export async function POST(req: NextRequest) {
     }
     // The channel must be connected BEFORE starting a scheduled run (honest
     // failure up front — same rule as the manual schedule route).
-    const yt = await db.youtubeSettings.findUnique({ where: { id: 'singleton' } })
+    // AUDIT fix (D2 — CRITICAL): this gate queried `findUnique({ where: {
+    // id: 'singleton' } })` — but YoutubeSettings rows are created with
+    // id = userId (settings route + oauth callback), so a 'singleton' row
+    // NEVER exists and EVERY scheduled run was rejected with "Connect your
+    // YouTube channel first" even for connected users (the finalize step
+    // already queried by userId — the two gates disagreed).
+    const yt = await db.youtubeSettings.findUnique({ where: { userId } })
     if (!yt) {
       return NextResponse.json(
         {
@@ -1029,12 +1051,29 @@ export async function DELETE(req: NextRequest) {
       )
     }
   }
-  if (job && job.status === 'running') {
+  if (job && (job.status === 'running' || job.status === 'awaiting_images' || job.status === 'waiting_quota')) {
+    // AUDIT fix (D16 — the DELETE resurrect race): only terminal runs are
+    // deletable. Deleting a paused/quota-waiting run raced the 3s persist
+    // debounce and the recovery re-drive — the next INSERT … ON CONFLICT
+    // re-created the just-deleted row (still counted by the 3-run cap), and
+    // the re-drive resurrected the whole pipeline. Such runs either finish,
+    // fail honestly (re-drive cap), or are stopped via the fetch-engine
+    // panel first.
     return NextResponse.json(
-      { error: 'This run is actively making your video — wait for it to finish before deleting.' },
+      {
+        error:
+          job.status === 'running'
+            ? 'This run is actively making your video — wait for it to finish before deleting.'
+            : job.status === 'awaiting_images'
+              ? 'This run is paused waiting for its images — stop the fetch engine (Build page) and let it finish or fail before deleting.'
+              : 'This run is sleeping until the AI quota resets — it resumes by itself; wait for it to finish before deleting.'
+      },
       { status: 409 }
     )
   }
+  // Cancel any pending debounced persist BEFORE the delete hits SQLite —
+  // otherwise the flush re-INSERTs the row right after this returns.
+  cancelPersist(id)
   autopilotJobs.delete(id)
   let rowDeleted = 0
   try {
@@ -1165,7 +1204,21 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: true, runs })
   }
 
-  const id = req.nextUrl.searchParams.get('id')
+  // ── ?byVideoJobId= — resolve a run from its VIDEO-ASSEMBLY job id ──────
+  // AUDIT fix (C1): the Projects page's scheduled-upload cards carry
+  // videoJobId; the Build page polls id=<RUN id>. Resolving here (instead
+  // of 404 "expired") makes "Open project" land on the real build screen.
+  const byVideoJobId = req.nextUrl.searchParams.get('byVideoJobId')
+  let id = req.nextUrl.searchParams.get('id')
+  if (!id && byVideoJobId) {
+    id = await resolveRunIdByVideoJobId(userId, byVideoJobId)
+    if (!id) {
+      return NextResponse.json(
+        { error: 'No run found for that video job (it may have been pruned after 24 hours).' },
+        { status: 404 }
+      )
+    }
+  }
   if (!id) {
     return NextResponse.json({ error: 'Missing id query param.' }, { status: 400 })
   }

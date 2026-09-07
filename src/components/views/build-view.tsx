@@ -30,7 +30,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { AgentOffice } from '@/components/office/agent-office'
-import { publishRun, type RunInfo } from '@/lib/ui/run-store'
+import { publishRun, snapshotToRunInfo } from '@/lib/ui/run-store'
 import type { AppPage } from '@/lib/ui/pages'
 import type { AutopilotSnapshot } from '@/lib/autopilot/types'
 
@@ -84,24 +84,10 @@ function stillPolling(data: AutopilotSnapshot): boolean {
   return false
 }
 
-/** Mirror of the snapshot into the shared sidebar run store. */
-function toRunInfo(data: AutopilotSnapshot): RunInfo {
-  const active = data.stages.find((s) => s.status === 'active') ?? null
-  return {
-    runId: data.id,
-    status: data.status,
-    imageSource: data.settings.imageSource,
-    stage: active?.key ?? null,
-    stageLabel: active?.detail ?? active?.label ?? null,
-    createdAt: data.createdAt,
-    doneAt: data.doneAt ?? null,
-    error: data.error ?? null,
-    imagesDone: data.live.images.completed,
-    imagesTotal: data.live.images.total,
-    publishScheduledAt: data.publishPlan?.scheduledAt ?? null,
-    resumeAt: data.resumeAt ?? null
-  }
-}
+// NOTE: the snapshot → RunInfo mapping now lives in ONE place —
+// snapshotToRunInfo in '@/lib/ui/run-store' (identical mapping this file
+// used to inline) — so the wizard, the build page, the studio and the
+// app-shell watchdog all publish identical objects.
 
 // ── The view ─────────────────────────────────────────────────────────────────
 
@@ -155,14 +141,15 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = async () => {
       let next = true
+      let data: AutopilotSnapshot | null = null
       try {
         const res = await fetch(`/api/autopilot?id=${encodeURIComponent(runId)}`, {
           cache: 'no-store'
         })
         if (res.ok && alive) {
-          const data = (await res.json()) as AutopilotSnapshot
+          data = (await res.json()) as AutopilotSnapshot
           setSnap(data)
-          const info = toRunInfo(data)
+          const info = snapshotToRunInfo(data)
           const serialized = JSON.stringify(info)
           if (serialized !== lastPublishedRef.current) {
             lastPublishedRef.current = serialized
@@ -189,7 +176,10 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
       } catch {
         /* transient network blip — retry */
       }
-      if (alive && next) timer = setTimeout(tick, snap?.status === 'waiting_quota' ? 15_000 : 2500)
+      // FIX 5: schedule from the FRESH response (`data`), never from `snap` —
+      // `snap` is a stale closure (null at effect creation), which made this
+      // ALWAYS 2.5s and hammered quota-sleeping runs ~1400 req/hour.
+      if (alive && next) timer = setTimeout(tick, data?.status === 'waiting_quota' ? 15_000 : 2500)
     }
     void tick()
     return () => {

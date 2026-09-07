@@ -48,6 +48,45 @@ function openBuildPage(runId: string, onNavigate: (page: AppPage) => void): void
   onNavigate('build')
 }
 
+// ── Upload → run resolution (task fix-2b, FIX 1) ─────────────────────────────
+// Scheduled-upload rows historically only carried the video-ASSEMBLY job id,
+// which is NOT an autopilot run id — the build page then 404'd and showed a
+// dead "That build expired" card. Resolve the real autopilot run first:
+//   1. the row's own autopilotId when the backend provides it;
+//   2. otherwise the GET /api/autopilot?byVideoJobId= lookup (returns the same
+//      snapshot JSON as ?id= — handle BOTH the flat and { run: … } shapes
+//      defensively);
+//   3. legacy fallback: the old videoJobId pointer (build page stays honest
+//      about it if it 404s).
+async function openUploadBuildPage(
+  upload: UploadFeedRow,
+  onNavigate: (page: AppPage) => void
+): Promise<void> {
+  if (upload.autopilotId) {
+    openBuildPage(upload.autopilotId, onNavigate)
+    return
+  }
+  if (upload.videoJobId) {
+    try {
+      const res = await fetch(
+        `/api/autopilot?byVideoJobId=${encodeURIComponent(upload.videoJobId)}`,
+        { cache: 'no-store' }
+      )
+      if (res.ok) {
+        const data = (await res.json()) as { id?: string; run?: { id?: string } }
+        const runId = data.run?.id ?? data.id
+        if (runId) {
+          openBuildPage(runId, onNavigate)
+          return
+        }
+      }
+    } catch {
+      /* offline / route not deployed yet — fall through to the legacy pointer */
+    }
+    openBuildPage(upload.videoJobId, onNavigate)
+  }
+}
+
 // ── feed row shapes (1:1 with the two endpoints) ────────────────────────────
 
 /** One in-memory run row from GET /api/autopilot?list=1 (see that route). */
@@ -73,6 +112,10 @@ interface RunFeedRow {
 interface UploadFeedRow {
   id: string
   videoJobId: string
+  /** The autopilot run that produced this upload (newer backend rows).
+   *  Absent/null on legacy rows — openUploadBuildPage then resolves it via
+   *  the ?byVideoJobId lookup. */
+  autopilotId?: string | null
   title: string
   status: string
   privacy: string
@@ -110,10 +153,14 @@ function fmtDay(ms: number): string {
   }
 }
 
-/** Badge style for a run status ('making…' neon look while it works). */
+/** Badge style for a run status ('making…' neon look while it works).
+ *  FIX 12-adjacent honesty: waiting_quota is amber (sleeping), never red. */
 function runBadgeClass(status: RunInfo['status']): string {
   if (status === 'running' || status === 'awaiting_images') {
     return 'border-neon/30 bg-neon/10 text-neon'
+  }
+  if (status === 'waiting_quota') {
+    return 'border-amber-500/30 bg-amber-500/10 text-amber-500'
   }
   if (status === 'completed') return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
   return 'border-destructive/30 bg-destructive/10 text-destructive'
@@ -224,8 +271,14 @@ export function ProjectsView({ onNavigate }: { onNavigate: (page: AppPage) => vo
   }, [refresh])
 
   // Refresh every 10s ONLY while at least one in-memory run is live.
-  const feedLive =
-    (runRows ?? []).some((r) => r.status === 'running' || r.status === 'awaiting_images')
+  // FIX 12: 'waiting_quota' counts as live — a sleeping run can wake up any
+  // moment, so the feed must keep updating overnight.
+  const feedLive = (runRows ?? []).some(
+    (r) =>
+      r.status === 'running' ||
+      r.status === 'awaiting_images' ||
+      r.status === 'waiting_quota'
+  )
   useEffect(() => {
     if (!feedLive) return
     const id = setInterval(() => void refresh(), 10_000)
@@ -571,6 +624,10 @@ function UploadProjectCard({
   upload: UploadFeedRow
   onNavigate: (page: AppPage) => void
 }) {
+  // FIX 1: resolving the real run behind the row is async (the byVideoJobId
+  // lookup) — show a spinner on the button while that resolves so the click
+  // never reads as dead.
+  const [resolving, setResolving] = useState(false)
   const badge =
     UPLOAD_BADGES[upload.status] ??
     ({ label: upload.status, className: 'border-neon/25 text-neon' } as const)
@@ -609,9 +666,17 @@ function UploadProjectCard({
               type="button"
               size="sm"
               className="neon-glow h-9"
-              onClick={() => openBuildPage(upload.videoJobId, onNavigate)}
+              disabled={resolving}
+              onClick={() => {
+                setResolving(true)
+                void openUploadBuildPage(upload, onNavigate).finally(() => setResolving(false))
+              }}
             >
-              <FolderOpen className="mr-1.5 h-4 w-4" aria-hidden="true" />
+              {resolving ? (
+                <Loader2 className="mr-1.5 h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <FolderOpen className="mr-1.5 h-4 w-4" aria-hidden="true" />
+              )}
               Open project
             </Button>
           )}

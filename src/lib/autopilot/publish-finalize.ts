@@ -26,6 +26,7 @@ import { buildYoutubeSeoPack } from '@/lib/youtube/seo'
 import { generateViralThumbnail, THUMBNAIL_ROOT } from '@/lib/youtube/thumbnail'
 import { getVideoOutputPath } from '@/lib/video-assembly'
 import { logOfficeEvent, type AutopilotJobInternal } from './store'
+import { persistRunNow } from './persist'
 
 /** Persistent video store (same lifetime as the SQLite db + thumbnails). */
 const PERSISTED_VIDEO_ROOT = path.join(process.cwd(), 'db', 'videos')
@@ -144,6 +145,11 @@ export async function finalizeScheduledPublish(
         plan.scheduledAt
       ).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })})`
     )
+    // AUDIT fix (D3): the run's publish state (status/uploadId/title) was
+    // only mutated in MEMORY — a restart (routine on this box) lost it and
+    // ?list=1 then showed publishStatus: null forever, diverging from the
+    // ScheduledUpload row. Persist at every terminal transition.
+    await persistRunNow(job)
 
     const when = new Date(plan.scheduledAt).toISOString()
     console.log(
@@ -161,5 +167,12 @@ export async function finalizeScheduledPublish(
       `Could not book the upload — ${publish.error} (the finished video is still downloadable)`
     )
     console.error(`[autopilot ${job.id}] publish finalize FAILED: ${publish.error}`)
+    // AUDIT fix (D3): failures must survive restarts too — otherwise the
+    // morning-after view silently forgets the publish ever failed.
+    try {
+      await persistRunNow(job)
+    } catch {
+      /* best-effort — the run itself already succeeded */
+    }
   }
 }

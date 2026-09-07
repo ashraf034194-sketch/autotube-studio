@@ -1,35 +1,13 @@
 {
-  "savedAt": 1788578470322,
+  "savedAt": 1788746778316,
   "ua": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36",
   "cookies": [
-    {
-      "name": "GPS",
-      "value": "1",
-      "domain": ".youtube.com",
-      "path": "/",
-      "expires": 1788580263.070445,
-      "httpOnly": true,
-      "secure": true,
-      "sameSite": "Lax"
-    },
-    {
-      "name": "YSC",
-      "value": "XHYhqUQa7NE",
-      "domain": ".youtube.com",
-      "path": "/",
-      "expires": -1,
-      "httpOnly": true,
-      "secure": true,
-      "sameSite": "None",
-      "partitionKey": "https://youtube.com",
-      "_crHasCrossSiteAncestor": false
-    },
     {
       "name": "VISITOR_INFO1_LIVE",
       "value": "QFNGBH2rBB4",
       "domain": ".youtube.com",
       "path": "/",
-      "expires": 1804130463.070523,
+      "expires": 1804298771.411223,
       "httpOnly": true,
       "secure": true,
       "sameSite": "None",
@@ -41,31 +19,7 @@
       "value": "CgJISxIEGgAgEA%3D%3D",
       "domain": ".youtube.com",
       "path": "/",
-      "expires": 1804130463.070535,
-      "httpOnly": true,
-      "secure": true,
-      "sameSite": "None",
-      "partitionKey": "https://youtube.com",
-      "_crHasCrossSiteAncestor": false
-    },
-    {
-      "name": "__Secure-YNID",
-      "value": "21.YT=OU6mxRdyuAaCWlNFya84cXmFTij36HhxiTYcYXmuWJjJSQ2ExRCeeRaJ6PTkn6HsNds8HSQhIqvqpIPzbzdfiqTGqejgTpnUqnB3dp2pdTShZoQpTNwJey8vGcMwBOSRk2jKsu1wkPVBY6tI8gGOME6HzJhcvg6PVq2D9RrOax2k_nHlhtO5xao3ORoLgWygoV4-QlovbOTspSfwdJcskPS3C5GLpeEl8A9JWmH353BVKRoyXm07EqclWeFLCooHvKAFV8ur2b7diSFTdhA3FiQ5zw2o7xqGnfSNsIeRI5MCkNBExHJHjczCLzEB8f4rJtCFuHj0sP4CpUGBFNr0WQ",
-      "domain": ".youtube.com",
-      "path": "/",
-      "expires": 1804130462.822235,
-      "httpOnly": true,
-      "secure": true,
-      "sameSite": "None",
-      "partitionKey": "https://youtube.com",
-      "_crHasCrossSiteAncestor": false
-    },
-    {
-      "name": "__Secure-ROLLOUT_TOKEN",
-      "value": "CKjEttfGwcvtKhD4ucL_vdaWAxil7-__vdaWAw%3D%3D",
-      "domain": ".youtube.com",
-      "path": "/",
-      "expires": 1804130463.822329,
+      "expires": 1804298771.411248,
       "httpOnly": true,
       "secure": true,
       "sameSite": "None",
@@ -77,10 +31,56 @@
       "value": "tz=UTC",
       "domain": ".youtube.com",
       "path": "/",
-      "expires": 1823138466.337383,
+      "expires": 1823306774.159216,
       "httpOnly": false,
       "secure": true,
       "sameSite": "Lax"
+    },
+    {
+      "name": "__Secure-YNID",
+      "value": "21.YT=dKBhsYcEzgapbqWRCQi8CBfwMoSgR9tHlQ4AtVCmy4qeRP7UVrixWZE4PUeNLWHEjN5-9f5DPVM2TFYwhgaTQQifbPo-0RG0tKh1k8Jg62GVvzBC8UqtuZyVpSBZPxn5OAqZizDkHFk2Xvl-Hr4Hmue8GZMaQxngksi6OsMkxRyyivu6URNHH-xi3ntCFDhjlBFNkBgWmsHbbCHYvdulUEZiMOoiFKQYjhm-gkdMYK2800FK16ixywp6uxX0WOUbK5EjJtnrX91iVhHbBqkOOQ88r31YQl3aocO6NzESZrhafW9NDuw23xIH4w0nAkWRn8PJsrpx7fEMsrqqMZTl-A",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1804298771.411033,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://youtube.com",
+      "_crHasCrossSiteAncestor": false
+    },
+    {
+      "name": "GPS",
+      "value": "1",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1788748571.411179,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    },
+    {
+      "name": "YSC",
+      "value": "1Tm1P9Y_qEw",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": -1,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://youtube.com",
+      "_crHasCrossSiteAncestor": false
+    },
+    {
+      "name": "__Secure-ROLLOUT_TOKEN",
+      "value": "CKjEttfGwcvtKhD4ucL_vdaWAxiVoJb_sNuWAw%3D%3D",
+      "domain": ".youtube.com",
+      "path": "/",
+      "expires": 1804298771.411268,
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "None",
+      "partitionKey": "https://youtube.com",
+      "_crHasCrossSiteAncestor": false
     }
   ]
 }

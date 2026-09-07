@@ -14,6 +14,7 @@ import {
   Loader2,
   Music,
   Play,
+  RefreshCw,
   ShieldCheck,
   WandSparkles,
   X,
@@ -25,7 +26,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Textarea } from '@/components/ui/textarea'
 import { AgentOffice, OfficePreviewDemo } from '@/components/office/agent-office'
 import { useToast } from '@/hooks/use-toast'
-import { publishRun, type RunInfo } from '@/lib/ui/run-store'
+import { publishRun, snapshotToRunInfo } from '@/lib/ui/run-store'
 import type { AppPage } from '@/lib/ui/pages'
 import type {
   AutopilotSettings,
@@ -171,23 +172,10 @@ function stillPolling(data: AutopilotSnapshot): boolean {
   return false
 }
 
-function toRunInfo(data: AutopilotSnapshot): RunInfo {
-  const active = data.stages.find((s) => s.status === 'active') ?? null
-  return {
-    runId: data.id,
-    status: data.status,
-    imageSource: data.settings.imageSource,
-    stage: active?.key ?? null,
-    stageLabel: active?.detail ?? active?.label ?? null,
-    createdAt: data.createdAt,
-    doneAt: data.doneAt ?? null,
-    error: data.error ?? null,
-    imagesDone: data.live.images.completed,
-    imagesTotal: data.live.images.total,
-    publishScheduledAt: data.publishPlan?.scheduledAt ?? null,
-    resumeAt: data.resumeAt ?? null
-  }
-}
+// NOTE: the snapshot → RunInfo mapping now lives in ONE place —
+// snapshotToRunInfo in '@/lib/ui/run-store' — so the wizard, the build page,
+// the studio and the app-shell watchdog all publish identical objects
+// (their serialized-equality guards depend on that).
 
 // ── Wizard draft (pre-start persistence) ────────────────────────────────────
 
@@ -262,6 +250,13 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   const [channel, setChannel] = useState<ChannelStatusLite | null>(null)
   const [bridge, setBridge] = useState<BridgeStatusLite | null>(null)
   const [engineReady, setEngineReady] = useState<boolean | null>(null)
+  // FIX 13: honest check states. A FAILED fetch is no longer reported as
+  // "not connected" / "bundled provider only" — it gets its own error line
+  // + Retry instead of an infinite "Checking…" or a misleading amber card.
+  const [channelError, setChannelError] = useState(false)
+  const [channelRetry, setChannelRetry] = useState(0)
+  const [engineStatus, setEngineStatus] = useState<'unknown' | 'ok' | 'down'>('unknown')
+  const [engineRetry, setEngineRetry] = useState(0)
 
   // Office preview (?office=preview) — a clearly-labeled simulated floor so
   // the team can be met BEFORE starting a real run (no server work happens).
@@ -312,6 +307,21 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
   const draftRestoredRef = useRef(false)
   const prevRunIdRef = useRef<string | null>(null)
 
+  // FIX 10: latest draft kept in a ref so the effect's CLEANUP can flush the
+  // final keystrokes synchronously — the 300ms debounce timer alone lost
+  // everything typed in its last window on unmount.
+  const draftRef = useRef<WizardDraft>({ step, transcript, scriptMode, voice, speed, music, look, asap, whenLocal, privacy })
+  const saveDraft = useCallback((draft: WizardDraft) => {
+    try {
+      // Never write the draft while a run is active, so the draft kept
+      // from a successful start survives until it is needed.
+      if (window.localStorage.getItem(RUN_ID_KEY)) return
+      window.localStorage.setItem(DRAFT_KEY, JSON.stringify(draft))
+    } catch {
+      /* storage unavailable — in-memory only */
+    }
+  }, [])
+
   const applyDraft = useCallback((draft: WizardDraft) => {
     setStep(draft.step)
     setTranscript(draft.transcript)
@@ -346,22 +356,20 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     }
   }, [applyDraft, toast])
 
-  // Save the draft (debounced 300ms). Never written while a run is active,
-  // so the draft kept from a successful start survives until it is needed.
+  // Save the draft (debounced 300ms). The cleanup ALSO flushes the freshest
+  // state synchronously — it runs on unmount AND between keystrokes, which
+  // guarantees localStorage always holds at least the debounced content
+  // (and never loses the tail end of typing).
   useEffect(() => {
-    const t = setTimeout(() => {
-      try {
-        if (window.localStorage.getItem(RUN_ID_KEY)) return
-        window.localStorage.setItem(
-          DRAFT_KEY,
-          JSON.stringify({ step, transcript, scriptMode, voice, speed, music, look, asap, whenLocal, privacy })
-        )
-      } catch {
-        /* storage unavailable — in-memory only */
-      }
-    }, 300)
-    return () => clearTimeout(t)
-  }, [step, transcript, scriptMode, voice, speed, music, look, asap, whenLocal, privacy])
+    draftRef.current = { step, transcript, scriptMode, voice, speed, music, look, asap, whenLocal, privacy }
+    const t = setTimeout(() => saveDraft(draftRef.current), 300)
+    return () => {
+      clearTimeout(t)
+      // FIX 10: flush the FINAL draft immediately instead of dropping the
+      // pending debounced write.
+      saveDraft(draftRef.current)
+    }
+  }, [step, transcript, scriptMode, voice, speed, music, look, asap, whenLocal, privacy, saveDraft])
 
   // When a run ends and hands the view back to the steps (404 expiry /
   // retry after failure), bring the draft back instead of a blank wizard.
@@ -390,32 +398,50 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     fetch('/api/youtube/settings', { cache: 'no-store' })
       .then((res) => (res.ok ? (res.json() as Promise<ChannelStatusLite & Record<string, unknown>>) : null))
       .then((data) => {
-        if (!cancelled && data) {
+        if (cancelled) return
+        if (data) {
+          setChannelError(false)
           setChannel({ connected: data.connected === true, channelTitle: data.channelTitle ?? null })
+        } else {
+          setChannelError(true) // FIX 13: non-ok ≠ connected-false
         }
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!cancelled) setChannelError(true)
+      })
     return () => {
       cancelled = true
     }
-  }, [step])
+  }, [step, channelRetry])
 
   // ── AI engine (Groq) readiness — re-fetched with the channel on
   //    step 4 so the final review shows an honest overnight-capacity hint
   //    when only the bundled 300/day provider is available ──
+  //    FIX 13: runs on steps 4 AND 5 (the engine card lives on step 5, so
+  //    its Retry button can re-check). engineStatus: 'unknown' = not
+  //    checked yet, 'ok' = checked (engineReady is trustworthy),
+  //    'down' = the check itself failed → neutral line, never amber.
   useEffect(() => {
-    if (step !== 4) return
+    if (step !== 4 && step !== 5) return
     let cancelled = false
     fetch('/api/llm/groq', { cache: 'no-store' })
       .then((res) => (res.ok ? (res.json() as Promise<{ success?: boolean; data?: { configured?: boolean } }>) : null))
       .then((data) => {
-        if (!cancelled) setEngineReady(!!data?.data?.configured)
+        if (cancelled) return
+        if (data?.success === true && data.data) {
+          setEngineStatus('ok')
+          setEngineReady(data.data.configured === true)
+        } else {
+          setEngineStatus('down')
+        }
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!cancelled) setEngineStatus('down')
+      })
     return () => {
       cancelled = true
     }
-  }, [step])
+  }, [step, engineRetry])
 
   // ── AI-studio status pill — polled every 5s while the images stage is
   //    active (fresh login state while generation runs), 12s otherwise ──
@@ -449,23 +475,25 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
     }
   }, [needBridge, imagesStageActive])
 
-  // ── Run snapshot polling (2.5s while live; up to 10 min past completion
-  //    while the automatic publish is pending/seo/thumbnail) ──
+  // ── Run snapshot polling (2.5s while live; 15s while quota-sleeping;
+  //    up to 10 min past completion while the automatic publish is
+  //    pending/seo/thumbnail) ──
   useEffect(() => {
     if (!runId) return
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = async () => {
       let next = true
+      let data: AutopilotSnapshot | null = null
       try {
         const res = await fetch(`/api/autopilot?id=${encodeURIComponent(runId)}`, {
           cache: 'no-store'
         })
         if (res.ok && alive) {
-          const data = (await res.json()) as AutopilotSnapshot
+          data = (await res.json()) as AutopilotSnapshot
           setSnap(data)
           // Mirror into the shared run store (sidebar + dashboard).
-          const info = toRunInfo(data)
+          const info = snapshotToRunInfo(data)
           const serialized = JSON.stringify(info)
           if (serialized !== lastPublishedRef.current) {
             lastPublishedRef.current = serialized
@@ -498,7 +526,10 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
       } catch {
         /* transient network blip — retry */
       }
-      if (alive && next) timer = setTimeout(tick, snap?.status === 'waiting_quota' ? 15_000 : 2500)
+      // FIX 5: schedule from the FRESH response (`data`), never from `snap` —
+      // `snap` is a stale closure (null at effect creation), which made this
+      // ALWAYS 2.5s and hammered quota-sleeping runs ~1400 req/hour.
+      if (alive && next) timer = setTimeout(tick, data?.status === 'waiting_quota' ? 15_000 : 2500)
     }
     void tick()
     return () => {
@@ -1361,7 +1392,10 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                           : 'border-amber-500/30 bg-amber-500/10'
                       }`}
                     >
-                      {channel === null ? (
+                      {channel === null && channelError ? (
+                        /* FIX 13: the check failed — honest error, not a forever-spinner */
+                        <X className="h-5 w-5 text-amber-500" aria-hidden="true" />
+                      ) : channel === null ? (
                         <Loader2 className="h-5 w-5 animate-spin text-neon" aria-hidden="true" />
                       ) : channel.connected ? (
                         <Check className="h-5 w-5 text-emerald-500" aria-hidden="true" />
@@ -1373,12 +1407,30 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       <h3 className="text-sm font-semibold">YouTube channel</h3>
                       <p className="text-xs text-muted-foreground">
                         {channel === null
-                          ? 'Checking your channel…'
+                          ? channelError
+                            ? "Couldn't check your channel — connection unknown right now."
+                            : 'Checking your channel…'
                           : channel.connected
                             ? `Channel: ${channel.channelTitle ?? 'your channel'} — videos upload automatically`
                             : 'Not connected — the video still gets made & saved to Projects; publish later any time'}
                       </p>
                     </div>
+                    {channel === null && channelError && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        className="h-11 border-neon/40 text-neon hover:bg-neon/10"
+                        onClick={() => {
+                          // FIX 13: reset + re-run the fetch (state changes in
+                          // the event handler, never in an effect body).
+                          setChannelError(false)
+                          setChannelRetry((n) => n + 1)
+                        }}
+                      >
+                        <RefreshCw className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                        Retry
+                      </Button>
+                    )}
                     {channel !== null && !channel.connected && (
                       <Button
                         type="button"
@@ -1566,7 +1618,11 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       </dt>
                       <dd className="text-right">
                         {channel === null ? (
-                          <span className="text-muted-foreground">Checking…</span>
+                          channelError ? (
+                            <span className="text-muted-foreground">Couldn&apos;t check</span>
+                          ) : (
+                            <span className="text-muted-foreground">Checking…</span>
+                          )
                         ) : channel.connected ? (
                           <span className="text-emerald-500">
                             Connected · {channel.channelTitle ?? 'your channel'}
@@ -1619,8 +1675,11 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
               )}
 
               {/* AI engine hint — the private engine makes overnight runs
-                  independent of the bundled 300/day quota */}
-              {engineReady === false && (
+                  independent of the bundled 300/day quota.
+                  FIX 13: amber ONLY when the check SUCCEEDED and we KNOW the
+                  provider is the bundled one — a failed check gets the
+                  neutral card below instead of this misleading warning. */}
+              {engineStatus === 'ok' && engineReady === false && (
                 <Card className="border-amber-500/40 bg-amber-500/[0.06]">
                   <CardContent className="flex flex-wrap items-center gap-3 p-4">
                     <Cpu className="h-5 w-5 shrink-0 text-amber-500" aria-hidden="true" />
@@ -1635,6 +1694,34 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
                       onClick={() => onNavigate('dashboard')}
                     >
                       Connect Groq
+                    </Button>
+                  </CardContent>
+                </Card>
+              )}
+
+              {/* FIX 13: the engine check itself failed — a neutral line + a
+                  Retry (never claim "bundled provider only" when we could not
+                  actually look). */}
+              {engineStatus === 'down' && (
+                <Card className="border-border/60">
+                  <CardContent className="flex flex-wrap items-center gap-3 p-4">
+                    <Cpu className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    <p className="min-w-0 flex-1 text-sm text-muted-foreground">
+                      Couldn&apos;t check the AI engine — using the built-in engine for this run.
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-11"
+                      onClick={() => {
+                        // Event-handler state (never in an effect body) —
+                        // reset + re-run the check.
+                        setEngineStatus('unknown')
+                        setEngineRetry((n) => n + 1)
+                      }}
+                    >
+                      <RefreshCw className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                      Retry
                     </Button>
                   </CardContent>
                 </Card>

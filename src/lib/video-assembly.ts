@@ -1014,6 +1014,70 @@ async function probeDuration(filePath: string): Promise<number> {
   return Number.isFinite(dur) && dur > 0 ? dur : 0
 }
 
+// ─── PCM-exact audio duration probe (task fix-2a, FIX 5) ───────────────────────
+//
+// Same technique as the voiceover route's FIX 1: decode the file to forced
+// 24kHz/mono/s16le and COUNT the output bytes — s16le = 2 bytes/sample × 1
+// channel × 24000 samples/sec = 48000 bytes/sec. ffprobe's format=duration on
+// headerless CBR MP3 is a size÷bitrate ESTIMATE (+62ms/chunk measured), which
+// made every -t/window computation inherit the client's rounded guess.
+// Returns null when the decode fails so callers keep their fallback value.
+/**
+ * Probe the TRUE decoded duration of an audio file (seconds) by PCM-decode
+ * byte counting. Exported for the video route (task fix-2a FIX 5): after the
+ * voiceover is staged to disk, the server verifies the file itself instead of
+ * trusting the client-supplied audioDuration. Never throws — resolves null
+ * on any failure (bad path, non-audio, ffmpeg error, timeout).
+ */
+export function probeDecodedAudioDuration(
+  filePath: string,
+  timeoutMs = 30000
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    const proc = spawn(
+      'ffmpeg',
+      [
+        '-i', filePath,
+        '-map', '0:a:0',
+        '-f', 's16le',
+        '-acodec', 'pcm_s16le',
+        '-ac', '1',
+        '-ar', '24000',
+        'pipe:1'
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+    let totalBytes = 0
+    let settled = false
+    const finish = (value: number | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL')
+      } catch {
+        /* already gone */
+      }
+      finish(null)
+    }, timeoutMs)
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length
+    })
+    proc.stderr?.on('data', () => {
+      /* drain — keeps ffmpeg from blocking on a full pipe */
+    })
+    proc.on('error', () => finish(null))
+    proc.on('close', (code) => {
+      // code 0 + real samples → the exact decoded duration; anything else
+      // (or zero bytes) is a failure → null → caller keeps its fallback.
+      finish(code === 0 && totalBytes > 0 ? totalBytes / (2 * 1 * 24000) : null)
+    })
+  })
+}
+
 /** Probe ONE image file's stream parameters (width,height,pix_fmt) — used by
  * the strict timeline-uniformity guard below. Null when the probe fails. */
 async function probeImageParams(filePath: string): Promise<string | null> {
@@ -1794,7 +1858,10 @@ function buildKenBurnsFilter(variant: KenBurnsVariant, totalFrames: number, geo:
  *   - The voiceover is the sidechain key (controls the compressor).
  *   - The music is the main signal (gets compressed when voice is active).
  *   - Mix: voice @ 1.0 + ducked music @ 0.55.
- *   - Final 1s fade-out on the mixed audio so the ending is graceful.
+ *   - Final fade-out (1s / 1.5s with outro) on the MUSIC leg only, before
+ *     amix — so the fade can never duck the narration itself (task fix-2a
+ *     FIX 4: fading the mixed output used to silence the last ~1-1.5s of
+ *     spoken words whenever no outro followed the voiceover).
  *
  * Phase 6 P2 — when `audioDelay > 0` (the title card is enabled), the voiceover
  * audio is delayed by `audioDelay` seconds via the `adelay` filter so the title
@@ -1843,75 +1910,71 @@ function buildConcatArgs(
     // keep `-shortest` as a safety cap).
     baseArgs.push('-stream_loop', '-1', '-i', musicPath)
 
-    // Build the audio filter graph.
+    // Build the audio filter graph (FIX 4, task fix-2a).
     //
     //   [1:a] is the voiceover (also used as the sidechain key).
     //   [2:a] is the music (gets compressed when voice is active).
     //
-    // Voice chain (when title card OR outro is enabled):
-    //   [1:a] --> adelay(delay)  [title card — silent intro]
-    //         --> apad(whole_dur=totalDuration)  [outro — silent tail]
+    // Voice chain (ALWAYS when music is present):
+    //   [1:a] --> adelay(delay)  [title card — silent intro, when enabled]
+    //         --> apad(whole_dur=totalDuration)  [pad to the full timeline]
     //         --> asplit=2 --> [v1] (sidechain key) + [v2] (mix input)
     //
-    // Filter chain:
-    //   [1:a] --> adelay --> apad --> asplit=2 --> [v1] -----+
-    //                                          --> [v2] ---+ (mix input)
-    //                                                         |
-    //   [2:a] --> sidechaincompress(key=[v1]) --> [duck] ----+
-    //                                                         v
-    //                                          amix(1.0, 0.55, duration=first) --> [amix]
-    //                                                                         |
-    //                                                                         v
-    //                                                  afade(out, fadeOutStart, fadeOutDuration) --> [aout]
+    // Music chain:
+    //   [2:a] --> sidechaincompress(key=[v1]) --> afade(out, fadeOutStart)
+    //         --> [duck]
+    //
+    // Mix:
+    //   [v2][duck] --> amix(inputs=2, duration=first, 1.0/0.55) --> [aout]
+    //
+    // The fade-out now lives on the MUSIC leg only — the OLD graph faded the
+    // MIXED output, and without an outro the voiceover ends exactly at
+    // totalDuration, so that fade ducked the final ~1-1.5s of SPOKEN WORDS to
+    // silence. The voice leg is additionally apad'd to totalDuration whenever
+    // music is present (previously outro-only), so amix's duration=first
+    // (voice) runs the full timeline while the looped, faded music carries
+    // the tail.
     //
     // Result: during voiceover, music is auto-ducked (≈1/6 of its makeup-gained
     // volume). During silent intro/outro (incl. title card + outro end card),
     // music plays at full makeup gain (the padded silence is still "voice
     // active = no ducking" because the sidechain key sees silence → no
-    // compression). The final afade gracefully fades the music out over the
-    // last 1.5s of the outro.
-    const voiceLabel = needsVoiceChain ? '[v1]' : '[1:a]'
-    const mixLabel = needsVoiceChain ? '[v2]' : '[1:a]'
-    const filters: string[] = []
-    if (needsVoiceChain) {
-      const delayMs = Math.round(audioDelay * 1000)
-      // Build the voice filter chain. FFmpeg filter graph syntax is:
-      //   [input]filter1,filter2,...[output]
-      // The input label has NO comma after it, filters are comma-separated,
-      // and the output label attaches directly to the LAST filter. (Using
-      // parts.join(',') with the input label as a "part" would insert a
-      // spurious comma after [1:a], which FFmpeg parses as an empty filter
-      // name → "Filter not found" error.)
-      const chainParts: string[] = []
-      if (needsDelay) {
-        // adelay takes per-channel delays in ms, separated by `|`. For stereo
-        // (the common case) we delay both channels by the same amount.
-        chainParts.push(`adelay=${delayMs}|${delayMs}`)
-      }
-      if (needsPad) {
-        // apad pads the voice with silence to exactly `totalDuration` so the
-        // audio stream matches the video length through the outro.
-        chainParts.push(`apad=whole_dur=${totalDuration.toFixed(3)}`)
-      }
-      // asplit=2 clones the (delayed+padded) voice into [v1] (sidechain key)
-      // + [v2] (mix input) — FFmpeg auto-clones INPUT pads but NOT filter
-      // outputs, so we need the explicit asplit before referencing [v1]/[v2].
-      chainParts.push('asplit=2[v1][v2]')
-      filters.push(`[1:a]${chainParts.join(',')}`)
+    // compression). The music gracefully fades out over the last 1s (1.5s with
+    // outro) WITHOUT touching the narration.
+    const delayMs = Math.round(audioDelay * 1000)
+    // Build the voice filter chain. FFmpeg filter graph syntax is:
+    //   [input]filter1,filter2,...[output]
+    // The input label has NO comma after it, filters are comma-separated,
+    // and the output label attaches directly to the LAST filter. (Using
+    // parts.join(',') with the input label as a "part" would insert a
+    // spurious comma after [1:a], which FFmpeg parses as an empty filter
+    // name → "Filter not found" error.)
+    const chainParts: string[] = []
+    if (needsDelay) {
+      // adelay takes per-channel delays in ms, separated by `|`. For stereo
+      // (the common case) we delay both channels by the same amount.
+      chainParts.push(`adelay=${delayMs}|${delayMs}`)
     }
-    filters.push(
-      // Music (2:a) is compressed by the sidechain key (delayed/padded voice).
-      `[2:a]${voiceLabel}sidechaincompress=threshold=0.05:ratio=6:attack=0.02:release=0.4:makeup=2.5[duck]`,
-      // Mix voice + ducked music. weights='1 0.55' = voice 100%, music 55%.
-      // duration=first = end the mix when the FIRST input (voice) ends. With
-      // apad (outro), the padded voice ends at totalDuration, so the mix ends
-      // at totalDuration — the music continues through the outro (mixed with
-      // the padded silence = music at full ducked volume) and ends with the
-      // afade at fadeOutStart.
-      `${mixLabel}[duck]amix=inputs=2:duration=first:weights=1 0.55:normalize=0[amix]`,
-      // Graceful fade-out at the end (1s without outro, 1.5s with outro).
-      `[amix]afade=t=out:st=${fadeOutStart}:d=${fadeOutDuration}[aout]`
-    )
+    // apad ALWAYS when music is present (was: outro-only). The padded voice
+    // ends exactly at totalDuration, so amix duration=first bounds the mix to
+    // the full video length; the padded tail is real silence, never speech.
+    chainParts.push(`apad=whole_dur=${totalDuration.toFixed(3)}`)
+    // asplit=2 clones the (delayed+padded) voice into [v1] (sidechain key)
+    // + [v2] (mix input) — FFmpeg auto-clones INPUT pads but NOT filter
+    // outputs, so we need the explicit asplit before referencing [v1]/[v2].
+    chainParts.push('asplit=2[v1][v2]')
+    const filters: string[] = [
+      `[1:a]${chainParts.join(',')}`,
+      // Music (2:a) is compressed by the sidechain key (delayed/padded voice)
+      // and THEN faded out — the voice never passes through afade, so the
+      // final spoken words are never attenuated.
+      `[2:a][v1]sidechaincompress=threshold=0.05:ratio=6:attack=0.02:release=0.4:makeup=2.5,afade=t=out:st=${fadeOutStart}:d=${fadeOutDuration}[duck]`,
+      // Mix voice + faded ducked music. weights='1 0.55' = voice 100%, music 55%.
+      // duration=first = end the mix when the FIRST input (the padded voice)
+      // ends — at totalDuration, so the music rides through the tail and ends
+      // with the -t cap exactly where its fade completes.
+      `[v2][duck]amix=inputs=2:duration=first:weights=1 0.55:normalize=0[aout]`
+    ]
     const filterComplex = filters.join(';')
 
     baseArgs.push(
@@ -2762,7 +2825,10 @@ function buildFastGlobalAss(opts: FastAssOptions): string {
       const text = wrapAssText(opts.segments[i] || '')
       const win = opts.imageWindows[i]
       if (!text || !win) continue
-      const end = clampEnd(Math.min(win.endSec, win.startSec + 4))
+      // FIX 7 (task fix-2a): hold the caption for the WHOLE image window —
+      // the old `Math.min(win.endSec, win.startSec + 4)` cap made long windows
+      // (>4s) drop their caption early, leaving the narration silent on screen.
+      const end = clampEnd(win.endSec)
       if (end - win.startSec > 0.4) {
         events.push(
           `Dialogue: 0,${assTimestamp(win.startSec)},${assTimestamp(end)},Plain,,0,0,0,,{\\fad(150,0)}${text}`
@@ -2814,6 +2880,14 @@ interface MotionBranch {
   kind: 'image' | 'card' | 'clip'
   /** exact display duration (seconds). */
   durationSec: number
+  /** FIX 2 (task fix-2a): ABSOLUTE window on the video clock — branches are
+   *  pushed in timeline order and each carries its [start, end) window. Frame
+   *  counts are quantized from round(end·fps) − round(start·fps) in
+   *  buildMotionTimelineArgs, so per-branch rounding can never accumulate
+   *  against the chunk-start clock (±0.5 frame/branch → ±1.5s at ~90 branches
+   *  before). */
+  startSec: number
+  endSec: number
   /** image index (anchor + variant rotation) — image branches only. */
   imageIndex?: number
   /** face/body anchor — image branches only. */
@@ -2832,15 +2906,27 @@ function motionInputArgs(b: MotionBranch): string[] {
   return ['-i', b.path]
 }
 
-/** One branch's filter chain → [mN] (30fps, geo-sized, yuv420p). */
-function motionBranchFilter(b: MotionBranch, geo: OutputGeometry, index: number, variant: MotionVariant): string {
+/** One branch's filter chain → [mN] (30fps, geo-sized, yuv420p).
+ * FIX 2 (task fix-2a): `frames` is computed by the CALLER from the branch's
+ * ABSOLUTE timeline boundaries (round(end·fps) − round(start·fps)), NOT from
+ * this branch's own durationSec — each branch rounding independently is what
+ * accumulated the ±1.5s drift. */
+function motionBranchFilter(
+  b: MotionBranch,
+  geo: OutputGeometry,
+  index: number,
+  variant: MotionVariant,
+  frames: number
+): string {
   const out = `[m${index}]`
   const inLabel = `${index}:v`
-  const frames = Math.max(2, Math.round(b.durationSec * geo.fps))
   if (b.kind === 'clip') {
+    // trim=end_frame pins the clip branch to EXACTLY its share of the
+    // timeline — the -t input clamp alone only approximates it (the fps
+    // filter may emit one frame more/less than round(take·fps)).
     return (
       `[${inLabel}]scale=${geo.w}:${geo.h}:force_original_aspect_ratio=increase,` +
-      `crop=${geo.w}:${geo.h},setsar=1,fps=${geo.fps},format=yuv420p${out}`
+      `crop=${geo.w}:${geo.h},setsar=1,fps=${geo.fps},trim=end_frame=${frames},format=yuv420p${out}`
     )
   }
   if (b.kind === 'card') {
@@ -2886,8 +2972,27 @@ function buildMotionTimelineArgs(o: {
 }): string[] {
   const inputArgs: string[] = []
   o.branches.forEach((b) => inputArgs.push(...motionInputArgs(b)))
+  // FIX 2 (task fix-2a): frame counts from ABSOLUTE timeline boundaries.
+  //   frames_k = round(end_k·fps) − round(start_k·fps)   (min 2)
+  // and the LAST branch absorbs the residual (end = round(total·fps)) so
+  // Σframes = round(totalDuration·fps) EXACTLY. The boundaries telescope —
+  // branch k's end IS branch k+1's start — so rounding cannot drift.
+  const totalFrames = Math.max(1, Math.round(o.totalDuration * o.geo.fps))
+  const branchFrames = o.branches.map((b, i) => {
+    const startF = Math.round(b.startSec * o.geo.fps)
+    const endF = i === o.branches.length - 1 ? totalFrames : Math.round(b.endSec * o.geo.fps)
+    return Math.max(2, endF - startF)
+  })
+  const frameSum = branchFrames.reduce((a, b) => a + b, 0)
+  if (frameSum !== totalFrames) {
+    // min-2 clamps on degenerate branches are the only way this can deviate;
+    // log it loudly — the -t cap still bounds the encode to totalDuration.
+    console.warn(
+      `[video] MOTION frame quantization: Σframes=${frameSum} ≠ round(total·fps)=${totalFrames} (Δ${frameSum - totalFrames}) — timeline may be off by that many frames`
+    )
+  }
   const chains = o.branches.map((b, i) =>
-    motionBranchFilter(b, o.geo, i, MOTION_VARIANTS[i % MOTION_VARIANTS.length])
+    motionBranchFilter(b, o.geo, i, MOTION_VARIANTS[i % MOTION_VARIANTS.length], branchFrames[i])
   )
   const concatIn = o.branches.map((_, i) => `[m${i}]`).join('')
   const fadeOutStart = Math.max(0, o.totalDuration - 0.6).toFixed(3)
@@ -3350,8 +3455,18 @@ async function runFastVideoAssembly(
 
   if (useMotion) {
     const branches: MotionBranch[] = []
+    // FIX 2 (task fix-2a): every branch is pushed in timeline order carrying
+    // its ABSOLUTE [startSec, endSec) window (cursor = previous branch's end,
+    // first branch starts at 0). Frame quantization in buildMotionTimelineArgs
+    // then derives each branch's frame count from these absolute boundaries
+    // instead of per-branch round(duration·fps), which accumulated ±0.5-frame
+    // errors against the chunk-start clock (±1.5s at ~90 branches).
+    const pushBranch = (b: Omit<MotionBranch, 'startSec' | 'endSec'>): void => {
+      const startSec = branches.length > 0 ? branches[branches.length - 1].endSec : 0
+      branches.push({ ...b, startSec, endSec: startSec + b.durationSec })
+    }
     if (titleCardEnabled) {
-      branches.push({ path: path.join(normDir, 'title.jpg'), kind: 'card', durationSec: TITLE_CARD_DURATION })
+      pushBranch({ path: path.join(normDir, 'title.jpg'), kind: 'card', durationSec: TITLE_CARD_DURATION })
     }
     for (let i = 0; i < N; i++) {
       const win = imageWindows[i]
@@ -3363,14 +3478,36 @@ async function runFastVideoAssembly(
       if (sp) {
         // B-roll cutaway INSIDE the window: image → clip → image. The take is
         // clamped to the clip's real length; leading/trailing image holds.
-        const take = Math.min(sp.take, sp.clip.durationSec - 0.05)
+        // FIX 3 (task fix-2a): the old `trail = Math.max(0.5, winDur - take -
+        // lead)` made lead+take+trail EXCEED the window whenever
+        // winDur−take ∈ [1.2, 1.3) (the 0.8 lead floor + 0.5 trail floor
+        // out-weigh the available slack) — each such splice STRETCHED the
+        // timeline by up to 0.1s. Now: lead keeps its 0.8 floor, but trail
+        // takes EXACTLY the remaining slack; if even 0.1s doesn't fit, the
+        // take shrinks first (≥1.6s floor), then the lead — lead+take+trail
+        // can never exceed winDur.
+        let take = Math.min(sp.take, sp.clip.durationSec - 0.05)
         if (take >= 1.6 && winDur - take >= 1.2) {
-          const lead = Math.max(0.8, (winDur - take) / 2)
-          const trail = Math.max(0.5, winDur - take - lead)
-          branches.push({ path: imgPath, kind: 'image', durationSec: lead, imageIndex: i, anchor })
-          branches.push({ path: sp.clip.path, kind: 'clip', durationSec: take })
-          branches.push({ path: imgPath, kind: 'image', durationSec: trail, imageIndex: i, anchor })
-          spliced = true
+          let lead = Math.max(0.8, (winDur - take) / 2)
+          let trail = winDur - take - lead
+          if (trail < 0.1) {
+            // Not enough slack for lead floor + 0.1s trail → shrink the take
+            // (respecting the ≥1.6s minimum that gates this splice).
+            take = Math.max(1.6, winDur - lead - 0.1)
+            trail = winDur - take - lead
+            if (trail < 0.1) {
+              // Window still can't fit lead + take + 0.1 trail → shrink the
+              // lead instead. NEVER let lead+take+trail exceed the window.
+              lead = Math.max(0.1, winDur - take - 0.1)
+              trail = winDur - take - lead
+            }
+          }
+          if (lead > 0 && take > 0 && trail > 0) {
+            pushBranch({ path: imgPath, kind: 'image', durationSec: lead, imageIndex: i, anchor })
+            pushBranch({ path: sp.clip.path, kind: 'clip', durationSec: take })
+            pushBranch({ path: imgPath, kind: 'image', durationSec: trail, imageIndex: i, anchor })
+            spliced = true
+          }
         }
       }
       if (!spliced) {
@@ -3380,12 +3517,12 @@ async function runFastVideoAssembly(
         const sliceDur = winDur / slices
         for (let s = 0; s < slices; s++) {
           const dur = s === slices - 1 ? winDur - sliceDur * (slices - 1) : sliceDur
-          branches.push({ path: imgPath, kind: 'image', durationSec: Math.max(0.1, dur), imageIndex: i, anchor })
+          pushBranch({ path: imgPath, kind: 'image', durationSec: Math.max(0.1, dur), imageIndex: i, anchor })
         }
       }
     }
     if (outroEnabled) {
-      branches.push({ path: path.join(normDir, 'outro.jpg'), kind: 'card', durationSec: OUTRO_DURATION })
+      pushBranch({ path: path.join(normDir, 'outro.jpg'), kind: 'card', durationSec: OUTRO_DURATION })
     }
     job.motionApplied = true
     job.kenBurnsApplied = true

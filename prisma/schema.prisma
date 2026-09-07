@@ -99,6 +99,11 @@ model AutopilotRun {
   resumeAt DateTime?
   /** How many quota-wait cycles this run has gone through. */
   quotaWaits Int @default(0)
+  /** AUDIT fix (D6): how many times the recovery scheduler has RE-DRIVEN
+   *  this run from scratch after a restart orphaned it. Capped (3) — an
+   *  unstable box previously re-drove the same run forever, re-synthesizing
+   *  a 454-chunk voiceover each cycle and orphaning all fetched images. */
+  redriveCount Int @default(0)
   /** JSON: AutopilotStage[] snapshot (labels, status, details, progress). */
   stages String
   /** JSON: OfficeEvent[] — the Agent Office feed. */

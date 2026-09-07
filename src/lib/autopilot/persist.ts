@@ -76,8 +76,8 @@ export async function persistRun(job: AutopilotJobInternal): Promise<void> {
     await db.$executeRawUnsafe(
       `INSERT INTO AutopilotRun
          (id, userId, transcript, settings, publishPlan, status, resumeAt, quotaWaits,
-          stages, office, live, artifacts, publish, error, failedStage, createdAt, updatedAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          redriveCount, stages, office, live, artifacts, publish, error, failedStage, createdAt, updatedAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          userId = excluded.userId,
          transcript = excluded.transcript,
@@ -86,6 +86,7 @@ export async function persistRun(job: AutopilotJobInternal): Promise<void> {
          status = excluded.status,
          resumeAt = excluded.resumeAt,
          quotaWaits = excluded.quotaWaits,
+         redriveCount = excluded.redriveCount,
          stages = excluded.stages,
          office = excluded.office,
          live = excluded.live,
@@ -102,6 +103,7 @@ export async function persistRun(job: AutopilotJobInternal): Promise<void> {
       job.status,
       job.resumeAt != null ? new Date(job.resumeAt).toISOString() : null,
       job.quotaWaits ?? 0,
+      job.redriveCount ?? 0,
       JSON.stringify(job.stages),
       JSON.stringify(job.office ?? []),
       JSON.stringify(job.live),
@@ -149,6 +151,43 @@ export async function persistRunNow(job: AutopilotJobInternal): Promise<void> {
   await persistRun(job)
 }
 
+/** AUDIT fix (D16 — the DELETE resurrect race): cancel a run's pending
+ *  debounced persist WITHOUT writing. Called by DELETE /api/autopilot so a
+ *  3s-late debounce flush cannot re-INSERT a just-deleted row (which also
+ *  made the run count toward the 3-run cap). */
+export function cancelPersist(jobId: string): void {
+  const existing = timers.get(jobId)
+  if (existing) {
+    clearTimeout(existing)
+    timers.delete(jobId)
+  }
+}
+
+/** AUDIT fix (C1 — dead "Open project" links): resolve the run id that owns
+ *  a VIDEO-ASSEMBLY job id. The Projects page stores videoJobId on
+ *  scheduled-upload rows, but the Build page polls /api/autopilot?id=<RUN
+ * id> — the namespace mismatch showed "That build expired" for existing
+ *  projects. Mirrors video-ownership.ts's LIKE patterns (live.video.jobId /
+ *  artifacts.video.jobId). Returns null when no run owns the video job. */
+export async function resolveRunIdByVideoJobId(
+  userId: string,
+  videoJobId: string
+): Promise<string | null> {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(videoJobId)) return null
+  try {
+    const jobIdPattern = `%;"jobId":"${videoJobId}"%`
+    const rows = (await db.$queryRawUnsafe(
+      `SELECT id FROM AutopilotRun WHERE userId = ? AND (live LIKE ? OR artifacts LIKE ?) ORDER BY createdAt DESC LIMIT 1`,
+      userId,
+      jobIdPattern,
+      jobIdPattern
+    )) as { id: string }[]
+    return rows[0]?.id ?? null
+  } catch {
+    return null
+  }
+}
+
 /** Raw row shape (strings/Date|number per column — normalized in revive). */
 interface RawRunRow {
   id: string
@@ -166,6 +205,7 @@ interface RawRunRow {
   publish: string | null
   error: string | null
   failedStage: string | null
+  redriveCount?: number | null
   createdAt: unknown
   updatedAt: unknown
 }
@@ -195,6 +235,22 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
   })
   const stages = safeJson<AutopilotStage[]>(row.stages, []).filter((s) =>
     VALID_STAGE_KEYS.has(s.key)
+  )
+  // AUDIT fix (D17 — corrupt rows crashed re-drives): ensure ALL five stage
+  // keys exist after filtering. A row whose stages JSON lost one entry
+  // previously made findStage()'s non-null assertion throw inside
+  // runVideoStage's error path → unhandled rejection from the recovery tick.
+  const stageOrder: AutopilotStageKey[] = ['rewrite', 'voiceover', 'prompts', 'images', 'video']
+  const byKey = new Map(stages.map((s) => [s.key, s]))
+  const normalizedStages: AutopilotStage[] = stageOrder.map(
+    (key) =>
+      byKey.get(key) ?? {
+        key,
+        label: key,
+        status: 'pending' as const,
+        detail: null,
+        progress: null
+      }
   )
   if (stages.length === 0) return null
 
@@ -237,7 +293,7 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
       ? safeJson<PublishState | null>(row.publish, null) ?? undefined
       : undefined,
     office: safeJson<OfficeEvent[]>(row.office, []),
-    stages,
+    stages: normalizedStages,
     live: {
       voiceover: { ...liveDefaults.voiceover, ...liveParsed.voiceover },
       images: { ...liveDefaults.images, ...liveParsed.images },
@@ -251,6 +307,7 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
         : undefined,
     resumeAt,
     quotaWaits: row.quotaWaits ?? 0,
+    redriveCount: row.redriveCount ?? 0,
     transcript: row.transcript
   }
   return job

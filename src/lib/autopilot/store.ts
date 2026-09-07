@@ -72,6 +72,10 @@ export interface AutopilotJobInternal extends AutopilotJob {
    *  never sent to the client, always persisted to the AutopilotRun row so
    *  the recovery scheduler can re-drive the run after a server restart. */
   transcript?: string
+  /** AUDIT fix (D6): times the recovery scheduler has re-driven this run
+   *  from scratch (persisted). Capped at 3 — beyond that the run fails
+   *  honestly instead of looping full remakes forever. */
+  redriveCount?: number
 }
 
 // Shared job store — cached on globalThis so Next dev HMR re-evaluation (new

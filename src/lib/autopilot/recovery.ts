@@ -130,6 +130,7 @@ async function tick(): Promise<void> {
     }
 
     // ── 2. Quota wake-ups + restart orphans ──
+    const REDRIVE_CAP = 3
     for (const job of rows) {
       if (!isRedrivableStatus(job.status)) continue
 
@@ -150,10 +151,45 @@ async function tick(): Promise<void> {
       }
 
       // status running / awaiting_images
-      if (inMemory) continue // this process is actively driving it
+      if (inMemory) {
+        // This process is actively driving it — but AUDIT fix (D7/B3): an
+        // in-memory run used to be INVISIBLE to recovery, so a dead search
+        // engine left it parked in 'awaiting_images' forever (observed for
+        // 2+ days). Watchdog: no live engine run + no progress for 3 min +
+        // pending slots → re-kick the engine (max 2 auto re-kicks, then the
+        // mirrored engine error shows the user exactly what to do).
+        await kickStalledImageEngine(inMemory)
+        continue
+      }
       // ORPHAN: a restart (or crash) killed the driver. Re-drive from the
       // saved transcript — the script + publish plan survive, so the end
       // promise (video made + upload at the scheduled time) holds.
+      //
+      // AUDIT fix (D6 — the infinite redo loop): re-drives are CAPPED (3).
+      // Each re-drive remade the ENTIRE pipeline (a 454-chunk voiceover,
+      // ~24 MB of audio, every LLM prompt) and orphaned all previously
+      // fetched images; on an unstable box (the dev-watchdog restarts on
+      // every crash) this looped forever. Past the cap the run FAILS
+      // honestly instead.
+      if ((job.redriveCount ?? 0) >= REDRIVE_CAP) {
+        log(
+          `orphan ${job.id} hit the re-drive cap (${job.redriveCount}) — failing it honestly instead of remaking forever.`
+        )
+        await db
+          .$executeRawUnsafe(
+            `UPDATE AutopilotRun SET status = 'failed', error = ?, failedStage = 'images', updatedAt = ? WHERE id = ?`,
+            'The server restarted too many times while this video was being made — the run was stopped so it would not restart from scratch forever. Start it again from the Create page (your script is in this run’s transcript field).',
+            new Date().toISOString(),
+            job.id
+          )
+          .catch(() => undefined)
+        continue
+      }
+      job.redriveCount = (job.redriveCount ?? 0) + 1
+      await persistRun(job)
+      log(
+        `orphan ${job.id} re-drive #${job.redriveCount}/${REDRIVE_CAP} — remaking the video automatically.`
+      )
       await driveRun(
         job,
         'The studio power flickered (server restart) — your script and schedule are safe; remaking the video automatically.'
@@ -163,6 +199,78 @@ async function tick(): Promise<void> {
     log(`tick error: ${err instanceof Error ? err.message : String(err)}`)
   } finally {
     gRec.__autopilotRecoveryBusy = false
+  }
+}
+
+// ── AUDIT D7/B3: stalled image-engine watchdog ───────────────────────────────
+// State per run: last seen completed-image count, when it last changed, and
+// how many automatic engine re-kicks this run has consumed (max 2 — after
+// that the mirrored engine error / circuit-breaker message tells the user
+// exactly what happened; the manual restart button stays available).
+const gWatch = globalThis as unknown as {
+  __imageEngineWatch?: Map<
+    string,
+    { lastCompleted: number; lastProgressAt: number; kicks: number }
+  >
+}
+const watchState: Map<string, { lastCompleted: number; lastProgressAt: number; kicks: number }> =
+  (gWatch.__imageEngineWatch ??= new Map())
+
+const STALL_MS = 3 * 60 * 1000
+const MAX_AUTO_KICKS = 2
+
+async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> {
+  if (job.status !== 'awaiting_images') {
+    if (job.status !== 'running') watchState.delete(job.id)
+    return
+  }
+  const completed = job.live?.images?.completed ?? 0
+  const total = job.live?.images?.total ?? 0
+  if (total <= 0) return // image job not created yet — the pipeline is still pre-pause
+  const st = watchState.get(job.id) ?? { lastCompleted: completed, lastProgressAt: Date.now(), kicks: 0 }
+  if (completed !== st.lastCompleted) {
+    st.lastCompleted = completed
+    st.lastProgressAt = Date.now()
+    watchState.set(job.id, st)
+    return // progressing — healthy
+  }
+  watchState.set(job.id, st)
+  if (Date.now() - st.lastProgressAt < STALL_MS) return // not stalled long enough
+  if (st.kicks >= MAX_AUTO_KICKS) return // kicked twice already — the mirrored error explains the pause
+
+  // Is an engine run actually alive? (search engine: searchAutoRuns)
+  try {
+    const searchAuto = await import('@/lib/autopilot/search-auto')
+    const engineRun = searchAuto.getSearchAutoRun(job.id)
+    if (engineRun && (engineRun.status === 'running' || engineRun.status === 'starting')) {
+      st.lastProgressAt = Date.now() // engine is alive — the QA/backoff ladder is just slow
+      watchState.set(job.id, st)
+      return
+    }
+  } catch {
+    /* module load issue — fall through to the kick attempt */
+  }
+
+  st.kicks++
+  st.lastProgressAt = Date.now() // give the re-kick a fresh stall window
+  watchState.set(job.id, st)
+  const imageJobId = job.live?.images?.jobId
+  const pending = (job.live?.images?.slots ?? []).filter((s) => s.status === 'pending').length
+  if (!imageJobId || pending === 0) return
+  try {
+    const searchAuto = await import('@/lib/autopilot/search-auto')
+    const res = await searchAuto.startSearchAuto(job.id)
+    if (res.ok) {
+      log(
+        `watchdog re-kicked the photo engine for ${job.id} (${pending} slot(s) pending, kick #${st.kicks})${res.alreadyRunning ? ' — engine was already running' : ''}`
+      )
+    } else {
+      log(`watchdog could not re-kick the engine for ${job.id}: ${res.error ?? 'unknown'}`)
+    }
+  } catch (err) {
+    log(
+      `watchdog kick failed for ${job.id}: ${err instanceof Error ? err.message : String(err)}`
+    )
   }
 }
 

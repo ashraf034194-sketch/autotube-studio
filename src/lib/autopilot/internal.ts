@@ -16,10 +16,18 @@ export const OWNER_HEADER = 'x-autotube-owner'
 
 /** Resolve the account a worker-route call belongs to: the internal owner
  *  header (orchestrator) first, then the signed-in session (direct browser
- *  calls). Null → unauthenticated caller. */
+ *  calls). Null → unauthenticated caller.
+ *
+ *  SECURITY (audit fix): the owner header is ONLY trusted when the request
+ *  targets our in-process host `autopilot.internal` (what jsonGET/jsonPOST
+ *  build). An EXTERNAL request that merely *sends* the header is ignored —
+ *  previously any unauthenticated client could forge `x-autotube-owner:
+ *  <victim-id>` and act as that user on every worker route. */
 export async function resolveCallerUserId(req: NextRequest): Promise<string | null> {
   const owner = req.headers.get(OWNER_HEADER)?.trim()
-  if (owner && /^[A-Za-z0-9_-]{1,64}$/.test(owner)) return owner
+  const isInternalCall =
+    req.nextUrl.host === 'autopilot.internal' || req.nextUrl.hostname === 'autopilot.internal'
+  if (isInternalCall && owner && /^[A-Za-z0-9_-]{1,64}$/.test(owner)) return owner
   const { requireUserId } = await import('@/lib/auth')
   return requireUserId()
 }

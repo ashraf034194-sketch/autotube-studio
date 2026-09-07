@@ -3,6 +3,7 @@ import path from 'path'
 import { db } from '@/lib/db'
 import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import { THUMBNAIL_ROOT } from '@/lib/youtube/thumbnail'
+import { resolveRunIdByVideoJobId } from '@/lib/autopilot/persist'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -52,21 +53,28 @@ export async function GET() {
       orderBy: { createdAt: 'desc' },
       take: 20
     })
-    const uploads = rows.map((row) => ({
-      id: row.id,
-      // videoJobId lets the dashboard link an upload row back to the
-      // in-memory run that produced it (dedup in the merged feed).
-      videoJobId: row.videoJobId,
-      title: row.title,
-      status: row.status,
-      privacy: row.privacy,
-      youtubeUrl: row.youtubeUrl ?? null,
-      thumbnailUrl: thumbnailUrlFor(row.videoJobId, row.thumbnailPath),
-      createdAt: row.createdAt,
-      uploadedAt: row.uploadedAt ?? null,
-      scheduledAt: row.scheduledAt,
-      error: row.error ?? null
-    }))
+    const uploads = await Promise.all(
+      rows.map(async (row) => ({
+        id: row.id,
+        // videoJobId lets the dashboard link an upload row back to the
+        // in-memory run that produced it (dedup in the merged feed).
+        videoJobId: row.videoJobId,
+        // AUDIT fix (C1): the run id that owns this video job — the Projects
+        // page's "Open project" previously wrote videoJobId into the Build
+        // page's RUN-id localStorage key and landed on a dead "expired"
+        // card. Resolved via the same LIKE scan as GET ?byVideoJobId.
+        autopilotId: await resolveRunIdByVideoJobId(userId, row.videoJobId),
+        title: row.title,
+        status: row.status,
+        privacy: row.privacy,
+        youtubeUrl: row.youtubeUrl ?? null,
+        thumbnailUrl: thumbnailUrlFor(row.videoJobId, row.thumbnailPath),
+        createdAt: row.createdAt,
+        uploadedAt: row.uploadedAt ?? null,
+        scheduledAt: row.scheduledAt,
+        error: row.error ?? null
+      }))
+    )
     return NextResponse.json({ ok: true, uploads })
   } catch (err) {
     return NextResponse.json(

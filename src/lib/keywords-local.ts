@@ -73,6 +73,91 @@ const TITLE_WORDS = new Set([
   'Brother', 'Sister', 'Uncle', 'Aunt', 'Detective', 'Agent', 'Doctor'
 ])
 
+// ── PERSON EVIDENCE (audit fix B2 — the "Hidden Electricity" bug) ──────────
+//
+// PROBLEM: any recurring capitalized phrase qualified as a "character"
+// (midCount≥1 OR totalCount≥3) — so script TOPICS ("Hidden Electricity") and
+// places ("United States") were injected into EVERY chunk's query via the
+// carry/fallback rules ("main character"), poisoning the whole image search
+// (1160/1164 slots failed in the observed run). A real CHARACTER, per the
+// owner's intent, is a PERSON the narration follows. Fix: multi-token names
+// (and single-token carry candidates) need PERSON EVIDENCE — a title word, a
+// given-name token, or a speech-verb co-occurrence ("Einstein explained…").
+// Entities WITHOUT evidence still work for chunks that literally mention them
+// (topical queries — good); they just never ride along as the carry.
+
+/** Common English given names (top ~300) + famous historical surnames that
+ *  scripts narrate about. Lowercase — tokens are compared lowercased. */
+const GIVEN_NAMES = new Set([
+  // top US/UK first names (both genders)
+  'james', 'john', 'robert', 'michael', 'william', 'david', 'richard', 'joseph',
+  'thomas', 'charles', 'christopher', 'daniel', 'matthew', 'anthony', 'mark',
+  'donald', 'steven', 'paul', 'andrew', 'joshua', 'kenneth', 'kevin', 'brian',
+  'george', 'edward', 'ronald', 'timothy', 'jason', 'jeffrey', 'ryan', 'jacob',
+  'gary', 'nicholas', 'eric', 'jonathan', 'stephen', 'larry', 'justin', 'scott',
+  'brandon', 'benjamin', 'samuel', 'gregory', 'frank', 'alexander', 'raymond',
+  'patrick', 'jack', 'dennis', 'jerry', 'tyler', 'aaron', 'jose', 'adam',
+  'nathan', 'henry', 'douglas', 'zachary', 'peter', 'kyle', 'walter', 'ethan',
+  'jeremy', 'harold', 'keith', 'christian', 'roger', 'noah', 'gerald', 'carl',
+  'terry', 'sean', 'austin', 'arthur', 'lawrence', 'jesse', 'dylan', 'bryan',
+  'joe', 'jordan', 'billy', 'bruce', 'albert', 'willie', 'gabriel', 'logan',
+  'alan', 'juan', 'wayne', 'roy', 'ralph', 'randy', 'eugene', 'vincent',
+  'russell', 'elijah', 'louis', 'bobby', 'philip', 'johnny', 'mary', 'patricia',
+  'jennifer', 'linda', 'elizabeth', 'barbara', 'susan', 'jessica', 'sarah',
+  'karen', 'nancy', 'margaret', 'lisa', 'betty', 'dorothy', 'sandra', 'ashley',
+  'kimberly', 'emily', 'donna', 'michelle', 'carol', 'amanda', 'melissa',
+  'deborah', 'stephanie', 'rebecca', 'laura', 'sharon', 'cynthia', 'kathleen',
+  'amy', 'angela', 'shirley', 'anna', 'brenda', 'pamela', 'nicole', 'emma',
+  'samantha', 'katherine', 'christine', 'debra', 'rachel', 'catherine', 'carolyn',
+  'janet', 'ruth', 'maria', 'heather', 'diane', 'julie', 'joyce', 'victoria',
+  'olivia', 'kelly', 'christina', 'lauren', 'joan', 'evelyn', 'judith', 'andrea',
+  'hannah', 'megan', 'cheryl', 'jacqueline', 'martha', 'gloria', 'teresa', 'ann',
+  'sara', 'madison', 'frances', 'kathryn', 'janice', 'jean', 'abigail', 'alice',
+  'judy', 'sophia', 'grace', 'denise', 'amber', 'marilyn', 'danielle', 'beverly',
+  'isabella', 'theresa', 'diana', 'natalie', 'brittany', 'charlotte', 'marie',
+  'kayla', 'alexis', 'lori',
+  // famous figures scripts commonly narrate (surname-only mentions)
+  'napoleon', 'einstein', 'tesla', 'edison', 'franklin', 'churchill', 'lincoln',
+  'darwin', 'newton', 'galileo', 'aristotle', 'plato', 'socrates', 'caesar',
+  'cleopatra', 'gandhi', 'mandela', 'shakespeare', 'mozart', 'beethoven',
+  'daedalus', 'archimedes', 'pythagoras', 'nostradamus', 'machiavelli'
+])
+
+/** Speech/action verbs that, within ~8 words after a name, prove a PERSON
+ *  (things say/recollect/argue — places and concepts don't). */
+const SPEECH_VERB_RE =
+  /\b(?:said|says|saying|told|tells|telling|asked|asks|asking|replied|replies|shouted|shouts|whispered|whispers|whispering|explained|explains|explaining|argued|argues|arguing|claimed|claims|claiming|announced|announces|announcing|wrote|writes|writing|remembered|remembers|recalled|recalls|recalling|described|describes|describing|noted|notes|noting|added|adds|adding|concluded|concludes|concluding|believed|believes|believing|insisted|insists|insisting|warned|warns|warning|promised|promises|promising|declared|declares|declaring|muttered|muttering|sighed|sighing|laughed|laughs|laughing|cried|cries|crying|smiled|smiles|smiling|walked|walks|walked|arrived|arrives|arriving|left|leaves|leaving|born|died|lived|lives|living|grew|grows|worked|works|working|studied|studies|studying|invented|invents|inventing|discovered|discovers|discovering|built|builds|building|founded|founds|founding|led|leads|leading|ruled|rules|ruling|won|wins|winning|lost|loses|losing|fought|fights|fighting)\b/i
+
+/** PERSON EVIDENCE for a detected "character" name in THIS script:
+ *  • any token is a person TITLE (President Lincoln) → person
+ *  • any token is a known given name / famous surname (Albert Einstein,
+ *    Napoleon) → person
+ *  • the name co-occurs with a speech/person verb within ~60 chars after one
+ *    of its mentions ("Einstein explained…") → person
+ *  Used by extractKeywordPairs (carry/fallback) and the search ladder's
+ *  mainCharacterFallback — a place/topic phrase NEVER rides along as a
+ *  character into chunks that never mention it. */
+export function isPersonName(name: string, script: string): boolean {
+  const tokens = name
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length > 1)
+  if (tokens.length === 0) return false
+  for (const rawTok of name.split(/\s+/)) {
+    if (TITLE_WORDS.has(rawTok.replace(/[^A-Za-z]/g, ''))) return true
+  }
+  if (tokens.some((t) => GIVEN_NAMES.has(t))) return true
+  // Speech-verb co-occurrence: find a mention and look at the next ~60 chars.
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const mention = new RegExp(escaped + '[^.\\n]{0,60}', 'gi')
+  let m: RegExpExecArray | null
+  while ((m = mention.exec(script)) !== null) {
+    if (SPEECH_VERB_RE.test(m[0])) return true
+  }
+  return false
+}
+
 interface CapToken {
   raw: string
   lower: string
@@ -398,25 +483,41 @@ export function extractKeywordPair(
  *  detection so queries follow the script's characters. Chunks that name no
  *  character CARRY the nearest mentioned one (backward, then forward; else
  *  the script's main character) — the owner rule "just onhi ki images use hon
- *  gy": when the script has characters, every image is of those characters. */
+ *  gy": when the script has characters, every image is of those characters.
+ *
+ *  AUDIT fix (B2 — the "Hidden Electricity" bug): the carry/fallback rule is
+ *  now PERSON-ONLY, and the returned `characters` list is ordered
+ *  PERSONS-FIRST — so the search ladder's `characters[0]` (mainCharacter) is
+ *  a real person whenever one exists, never a topic phrase like "Hidden
+ *  Electricity" or a place like "United States". Non-person entities still
+ *  lead the queries of chunks that LITERALLY mention them (topical,
+ *  correct) — they just never carry into unrelated chunks. */
 export function extractKeywordPairs(
   chunks: { text: string }[],
   script?: string
 ): { primaries: string[]; alternates: string[]; characters: string[] } {
   const source = script && script.trim().length >= 40 ? script : chunks.map((c) => c.text ?? '').join(' ')
-  const characters = extractCharacterNames(source)
+  const detected = extractCharacterNames(source)
+  // Person evidence on the FULL script — a name needs a title, a given-name
+  // token, or a speech-verb co-occurrence to be carryable as a character.
+  const personSet = new Set(detected.filter((c) => isPersonName(c, source)))
+  // PERSONS FIRST (strongest first within each group) — characters[0] is the
+  // main PERSON whenever the script has one.
+  const characters = [
+    ...detected.filter((c) => personSet.has(c)),
+    ...detected.filter((c) => !personSet.has(c))
+  ]
   const mentions = chunks.map((c) => charactersInChunk(c.text ?? '', characters))
-  const mainCharacter = characters[0]
-  /** The character this chunk's image should show when the chunk names no
-   *  PERSON: the nearest PREVIOUS person mention (the narration's current
-   *  subject), then the nearest FORWARD one, else the script's main
-   *  character. Chunks naming a person (full or by surname) need no carry;
-   *  chunks naming only a PLACE still get the person carry (person-first
-   *  rule — the owner's characters carry the story, places are settings). */
+  const mainCharacter = characters.find((c) => personSet.has(c))
+  /** The PERSON this chunk's image should show when the chunk names no
+   *  person: the nearest PREVIOUS person mention (the narration's current
+   *  subject), then the nearest FORWARD one, else the script's main person.
+   *  Place/topic entities never carry (audit fix) — a chunk naming only a
+   *  PLACE keeps its own place mention. */
   const personAt = (j: number): string | undefined =>
-    mentions[j].find((m) => m.includes(' '))
+    mentions[j].find((m) => personSet.has(m))
   const carryFor = (i: number): string | undefined => {
-    if (characters.length === 0) return undefined
+    if (personSet.size === 0) return undefined
     if (personAt(i)) return undefined
     for (let j = i - 1; j >= 0; j--) if (personAt(j)) return personAt(j)
     for (let j = i + 1; j < chunks.length; j++) if (personAt(j)) return personAt(j)

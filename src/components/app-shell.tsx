@@ -35,8 +35,16 @@ import { ProjectsView } from '@/components/views/projects-view'
 import { WizardView } from '@/components/views/wizard-view'
 import { YoutubeView } from '@/components/views/youtube-view'
 import { WhyUsView } from '@/components/views/why-us-view'
-import { publishRun, subscribeRun, type RunInfo } from '@/lib/ui/run-store'
+import {
+  getRun,
+  publishRun,
+  publishRunGuarded,
+  snapshotToRunInfo,
+  subscribeRun,
+  type RunInfo
+} from '@/lib/ui/run-store'
 import type { AppPage } from '@/lib/ui/pages'
+import type { AutopilotSnapshot } from '@/lib/autopilot/types'
 
 const PAGE_KEY = 'autotube_page'
 
@@ -46,6 +54,7 @@ const USER_SCOPED_LS_KEYS = [
   'autotube.wizard.runId',
   'autotube.wizard.draft.v1',
   'autotube.build.runId',
+  'autotube.studio.runId',
   PAGE_KEY
 ]
 
@@ -111,6 +120,58 @@ function formatElapsed(seconds: number): string {
   return `${m}:${String(s % 60).padStart(2, '0')}`
 }
 
+// ── Global run watchdog (task fix-2b, FIX 4) ──────────────────────────────
+// Pages that OWN a run poller: 'create' (wizard), 'build' (build page) and
+// 'google'/'flow' (the studio — always mounted, polls its own run). On every
+// OTHER page (and right after a page refresh) nothing polls, so the sidebar
+// chip used to freeze on its last snapshot — "Run in progress" forever, even
+// after the run completed or failed server-side. The watchdog below keeps
+// the chip truthful without fighting the owning pages:
+//   a) on mount / sign-in it re-discovers the newest active run and
+//      publishes it, so the chip comes back after a refresh;
+//   b) while the current page does NOT own a poller and the store's run is
+//      live, it polls that run every 5s and publishes fresh snapshots
+//      (equality-guarded — unchanged data notifies nobody);
+//   c) it NEVER polls while an owning page is mounted (its view polls +
+//      publishes already).
+
+/** One run row from GET /api/autopilot?list=1 (same parsing the dashboard /
+ *  projects feeds use — see buildRunSummary in that route). */
+interface RunListRow {
+  id: string
+  status: RunInfo['status']
+  imageSource: string
+  createdAt: number
+  doneAt: number | null
+  stageLabel: string | null
+  imagesCompleted: number
+  imagesTotal: number
+  error: string | null
+}
+
+/** Map a lean list row into the shared store shape — bootstrap only; the
+ *  5s heartbeat replaces it with the full snapshot mapping immediately. */
+function listRowToRunInfo(row: RunListRow): RunInfo {
+  return {
+    runId: row.id,
+    status: row.status,
+    imageSource: row.imageSource,
+    stage: null,
+    stageLabel: row.stageLabel ?? null,
+    createdAt: row.createdAt,
+    doneAt: row.doneAt ?? null,
+    error: row.error ?? null,
+    imagesDone: row.imagesCompleted ?? 0,
+    imagesTotal: row.imagesTotal ?? 0,
+    publishScheduledAt: null,
+    resumeAt: null
+  }
+}
+
+const RUN_WATCH_POLL_MS = 5000
+const RUN_WATCH_ACTIVE: RunInfo['status'][] = ['running', 'awaiting_images', 'waiting_quota']
+const RUN_WATCH_OWNER_PAGES: AppPage[] = ['create', 'build', 'google', 'flow']
+
 export function AppShell() {
   const { data: session, status } = useSession()
   // DIRECT DASHBOARD (owner request): after sign-in / sign-up the app opens
@@ -162,6 +223,89 @@ export function AppShell() {
   // The studio instance stays mounted across page switches (hidden via CSS)
   // so an active run keeps polling + reporting even while you read the guide.
   const onStudioPage = page === 'google' || page === 'flow'
+
+  // ── Run watchdog state (kept in a REF, not state: the store already
+  //    re-renders the sidebar; mirroring it into AppShell state would
+  //    re-render the whole app tree on every publish). ──
+  const storeRunRef = useRef<RunInfo | null>(null)
+  const runWatchLastRef = useRef<string | null>(null)
+  useEffect(() => subscribeRun((info) => { storeRunRef.current = info }), [])
+
+  // (a) Discovery — on mount / sign-in / refresh, bring the chip back for
+  //     the newest ACTIVE run if no owning view has published anything newer.
+  useEffect(() => {
+    if (!user?.id) return
+    let cancelled = false
+    void (async () => {
+      try {
+        const res = await fetch('/api/autopilot?list=1', { cache: 'no-store' })
+        if (!res.ok) return
+        const data = (await res.json()) as { ok?: boolean; runs?: RunListRow[] }
+        // Rows are newest-first — the first ACTIVE row is the newest live run.
+        const newestActive = (data.runs ?? []).find((r) => RUN_WATCH_ACTIVE.includes(r.status))
+        if (cancelled || !newestActive) return
+        // Never clobber a run an owning view already published while we
+        // were fetching (e.g. the wizard just started a brand-new run).
+        const current = getRun()
+        if (current && current.createdAt >= newestActive.createdAt) return
+        runWatchLastRef.current = publishRunGuarded(
+          listRowToRunInfo(newestActive),
+          runWatchLastRef.current
+        )
+      } catch {
+        /* offline — nothing to restore; the 5s heartbeat retries */
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [user?.id])
+
+  // (b) Heartbeat — while THIS page does not own a poller and the store's
+  //     run is live, refresh its snapshot every 5s (guarded publish; the
+  //     terminal snapshot is published by the same tick that saw it end).
+  //     (c): on owning pages the effect returns immediately — no polling.
+  useEffect(() => {
+    if (!user?.id) return
+    if (RUN_WATCH_OWNER_PAGES.includes(page)) return
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const tick = async () => {
+      const run = storeRunRef.current
+      if (run && RUN_WATCH_ACTIVE.includes(run.status)) {
+        try {
+          const res = await fetch(`/api/autopilot?id=${encodeURIComponent(run.runId)}`, {
+            cache: 'no-store'
+          })
+          if (res.ok) {
+            const data = (await res.json()) as AutopilotSnapshot
+            // The store may have moved on while we fetched — only publish
+            // if this is still the run we asked about.
+            if (storeRunRef.current?.runId === run.runId) {
+              runWatchLastRef.current = publishRunGuarded(
+                snapshotToRunInfo(data),
+                runWatchLastRef.current
+              )
+            }
+          } else if (res.status === 404) {
+            // Expired even from SQLite — clear the chip IF it still points
+            // at this run (never clobber a newer run another view published).
+            if (storeRunRef.current?.runId === run.runId) {
+              runWatchLastRef.current = publishRunGuarded(null, runWatchLastRef.current)
+            }
+          }
+        } catch {
+          /* transient network blip — the next tick retries */
+        }
+      }
+      if (alive) timer = setTimeout(tick, RUN_WATCH_POLL_MS)
+    }
+    void tick()
+    return () => {
+      alive = false
+      if (timer) clearTimeout(timer)
+    }
+  }, [user?.id, page])
 
   // ── Session gate ──
   // The ONLY user-visible route is "/" — so the auth gate lives here: a
@@ -273,7 +417,9 @@ function SidebarContent({
 
   useEffect(() => subscribeRun(setRun), [])
 
-  const runLive = run !== null && (run.status === 'running' || run.status === 'awaiting_images')
+  const runLive =
+    run !== null &&
+    (run.status === 'running' || run.status === 'awaiting_images' || run.status === 'waiting_quota')
   useEffect(() => {
     if (!runLive) return
     const id = setInterval(() => setNowTick(Date.now()), 1000)
@@ -350,7 +496,14 @@ function SidebarContent({
             aria-label="Active run — open the live build page"
           >
             {runLive ? (
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-neon" aria-hidden="true" />
+              run.status === 'waiting_quota' ? (
+                <span
+                  className="h-2 w-2 shrink-0 rounded-full bg-amber-500"
+                  aria-hidden="true"
+                />
+              ) : (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-neon" aria-hidden="true" />
+              )
             ) : (
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${run.status === 'completed' ? 'bg-emerald-500' : 'bg-destructive'}`}
@@ -359,13 +512,25 @@ function SidebarContent({
             )}
             <span className="min-w-0 flex-1">
               <span className="block truncate text-xs font-semibold">
-                {run.status === 'completed' ? 'Video ready' : run.status === 'failed' ? 'Run failed' : 'Run in progress'}
+                {run.status === 'completed'
+                  ? 'Video ready'
+                  : run.status === 'failed'
+                    ? 'Run failed'
+                    : run.status === 'waiting_quota'
+                      ? 'Run sleeping — auto-resumes'
+                      : 'Run in progress'}
               </span>
               <span className="block truncate text-[10px] text-muted-foreground">
-                {runLive ? (run.stageLabel ?? 'Working…') : run.imageSource === 'search' ? 'Google Images' : 'Flow Studio'}
+                {runLive
+                  ? run.status === 'waiting_quota'
+                    ? 'Daily AI quota used — wakes up on its own'
+                    : (run.stageLabel ?? 'Working…')
+                  : run.imageSource === 'search'
+                    ? 'Google Images'
+                    : 'Flow Studio'}
               </span>
             </span>
-            {runLive && (
+            {runLive && run.status !== 'waiting_quota' && (
               <span className="shrink-0 text-[10px] font-medium tabular-nums text-neon">
                 {formatElapsed(elapsed)}
               </span>

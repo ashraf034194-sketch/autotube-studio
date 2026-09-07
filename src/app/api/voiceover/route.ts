@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts'
-import { execFile } from 'child_process'
+import { execFile, spawn } from 'child_process'
 import { promisify } from 'util'
 import { mkdtemp, writeFile, readFile, rm } from 'fs/promises'
 import { tmpdir } from 'os'
@@ -78,6 +78,10 @@ type Voice = (typeof ALLOWED_VOICES)[number]
 
 /** Finished jobs are kept for this long, then garbage-collected. */
 const JOB_TTL_MS = 60 * 60 * 1000 // 1 hour
+/** FIX 6 (task fix-2a): terminal jobs (done/error) stay readable for this long
+ *  after they finished — the GET poll is non-consuming now, so a single failed
+ *  poll (JSON hiccup) can re-read a multi-minute synthesis result. */
+const TERMINAL_JOB_GRACE_MS = 10 * 60 * 1000 // 10 minutes
 
 // ─── Word-level timing (Edge TTS WordBoundary metadata) ──────────────────────
 //
@@ -217,6 +221,9 @@ interface VoiceoverJob {
   id: string
   status: 'processing' | 'done' | 'error'
   createdAt: number
+  /** FIX 6 (task fix-2a): when the job reached its terminal state (done/error)
+   *  — drives the 10-minute terminal grace period in the sweeper. */
+  doneAt?: number
   totalChunks: number
   completedChunks: number
   currentLabel?: string
@@ -224,12 +231,35 @@ interface VoiceoverJob {
   error?: string
 }
 
-const jobs = new Map<string, VoiceoverJob>()
+// FIX 6 (task fix-2a): cache the Map on globalThis (same pattern as the images
+// route / video-assembly store). A plain module Map was WIPED by dev
+// hot-reload mid-synthesis — an in-flight edit to any module re-evaluated this
+// one, the Map came back empty, and a multi-minute 454-chunk synthesis result
+// was lost forever (every subsequent poll 404'd). globalThis survives module
+// re-evaluation; in production there is a single instance anyway.
+const gVoiceoverStore = globalThis as unknown as {
+  __voiceoverJobs?: Map<string, VoiceoverJob>
+}
+const jobs: Map<string, VoiceoverJob> = (gVoiceoverStore.__voiceoverJobs ??=
+  new Map<string, VoiceoverJob>())
 
 function cleanupExpiredJobs(): void {
   const now = Date.now()
   for (const [id, job] of jobs) {
-    if (now - job.createdAt > JOB_TTL_MS) jobs.delete(id)
+    if (now - job.createdAt > JOB_TTL_MS) {
+      jobs.delete(id)
+      continue
+    }
+    // FIX 6 (task fix-2a): terminal jobs are kept for the grace period after
+    // doneAt (NOT deleted on read) so the orchestrator can retry a failed
+    // poll; the request-driven sweeper below runs at least on every GET/POST.
+    if (
+      job.status !== 'processing' &&
+      job.doneAt !== undefined &&
+      now - job.doneAt > TERMINAL_JOB_GRACE_MS
+    ) {
+      jobs.delete(id)
+    }
   }
 }
 
@@ -294,6 +324,140 @@ async function getAudioDuration(filePath: string): Promise<number> {
     throw new Error('Could not determine the duration of the generated audio.')
   }
   return duration
+}
+
+// ─── PCM-exact duration measurement (task fix-2a, FIX 1) ──────────────────────
+//
+// ffprobe's `format=duration` on the headerless CBR MP3 Edge-TTS emits is a
+// size÷bitrate ESTIMATE — measured +62ms/chunk of drift, which compounds to
+// 20+ SECONDS of timeline error at 454 chunks (captions + image windows
+// progressively desync from the actual decoded audio). Decoding to forced
+// 24kHz mono s16le and counting the output bytes measures the audio's TRUE
+// duration: s16le = 2 bytes/sample × 1 channel × 24000 samples/sec → exactly
+// 48000 bytes per second of audio.
+const PCM_BYTES_PER_SEC = 2 * 1 * 24000
+
+/**
+ * Decode an audio file to forced 24kHz/mono/s16le PCM, feeding each stdout
+ * chunk to `onBytes` (optional) and resolving with the TOTAL decoded byte
+ * count. Rejects on non-zero ffmpeg exit. Edge-TTS output is already 24kHz
+ * mono MP3, but -ac 1 -ar 24000 are forced on decode anyway (spec-safety).
+ */
+function runPcmDecode(
+  filePath: string,
+  onBytes?: (chunk: Buffer) => void
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(
+      'ffmpeg',
+      [
+        '-i', filePath,
+        '-map', '0:a:0',
+        '-f', 's16le',
+        '-acodec', 'pcm_s16le',
+        '-ac', '1',
+        '-ar', '24000',
+        'pipe:1'
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    )
+    let totalBytes = 0
+    let stderrTail = ''
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length
+      onBytes?.(chunk)
+    })
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString()).slice(-2000)
+    })
+    proc.on('error', (err) => reject(err))
+    proc.on('close', (code) => {
+      if (code === 0 && totalBytes > 0) {
+        resolve(totalBytes)
+      } else {
+        reject(
+          new Error(
+            `PCM decode exited with code ${code} (${totalBytes} bytes): ${stderrTail.slice(-300).trim()}`
+          )
+        )
+      }
+    })
+  })
+}
+
+/**
+ * PCM-exact duration of an audio file (seconds). Pipes ffmpeg stdout, counts
+ * bytes and divides by 48000 (s16le 2 bytes/sample, mono, 24kHz). Falls back
+ * to the existing ffprobe estimate whenever the decode fails (exit ≠ 0).
+ */
+async function measureDecodedDurationSec(filePath: string): Promise<number> {
+  try {
+    const bytes = await runPcmDecode(filePath)
+    return bytes / PCM_BYTES_PER_SEC
+  } catch (err) {
+    console.warn(
+      '[voiceover] PCM decode failed — falling back to the ffprobe duration estimate:',
+      err instanceof Error ? err.message : String(err)
+    )
+    return getAudioDuration(filePath)
+  }
+}
+
+/**
+ * Decode an audio file to an in-memory 24kHz/mono/s16le PCM Buffer — the
+ * sample-exact building block for the merged-audio encode (FIX 1b) and for
+ * per-chunk duration measurement (FIX 1c).
+ */
+async function decodeToPcmBuffer(filePath: string): Promise<Buffer> {
+  const parts: Buffer[] = []
+  await runPcmDecode(filePath, (chunk) => parts.push(chunk))
+  return Buffer.concat(parts)
+}
+
+/**
+ * Encode ONE raw s16le/24kHz/mono PCM buffer to MP3 via ffmpeg stdin. Output
+ * format is IDENTICAL to the legacy concat merge: libmp3lame, 128k, 24kHz,
+ * mono (+ Xing/gapless header so decoders report the exact sample count).
+ */
+function encodePcmToMp3(pcm: Buffer, outPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(
+      'ffmpeg',
+      [
+        '-y',
+        '-f', 's16le',
+        '-ar', '24000',
+        '-ac', '1',
+        '-i', 'pipe:0',
+        '-codec:a', 'libmp3lame',
+        '-b:a', '128k',
+        '-ar', '24000',
+        '-ac', '1',
+        '-write_xing', '1',
+        outPath
+      ],
+      { stdio: ['pipe', 'ignore', 'pipe'] }
+    )
+    let stderrTail = ''
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString()).slice(-2000)
+    })
+    // EPIPE (ffmpeg exits early) is surfaced by the close handler below.
+    proc.stdin?.on('error', () => {})
+    proc.on('error', (err) => reject(err))
+    proc.on('close', (code) => {
+      if (code === 0) {
+        resolve()
+      } else {
+        reject(
+          new Error(
+            `MP3 encode exited with code ${code}: ${stderrTail.slice(-300).trim()}`
+          )
+        )
+      }
+    })
+    proc.stdin?.end(pcm)
+  })
 }
 
 /**
@@ -413,6 +577,10 @@ async function processVoiceoverJob(
       buffer: Buffer
       filePath: string
       durSec: number
+      /** FIX 1 (task fix-2a): the chunk decoded to 24kHz/mono/s16le PCM —
+       *  sample-exact duration source AND the merge building block (null when
+       *  the decode failed; the merge then falls back to the concat demuxer). */
+      pcm: Buffer | null
       words: { text: string; startMs: number; durMs: number }[]
     }
     const results: (SynthResult | null)[] = new Array(chunks.length).fill(null)
@@ -438,18 +606,31 @@ async function processVoiceoverJob(
         await writeFile(filePath, buffer)
 
         // Measure this chunk's exact duration so we can map audio offsets → script text.
+        // FIX 1 (task fix-2a): PCM-EXACT measurement. ffprobe's estimate on
+        // headerless CBR MP3 drifts ~+62ms per chunk (→ 20s+ at 454 chunks,
+        // desyncing every downstream caption/image window). Decoding to
+        // 24kHz mono s16le and counting samples is exact — and the PCM buffer
+        // is reused below for the single-encode merge (one libmp3lame pass,
+        // zero concat-boundary drift).
+        let pcm: Buffer | null = null
         let durSec = 0
         try {
-          durSec = await getAudioDuration(filePath)
-        } catch (err) {
-          // Fall back to a rough estimate (Edge TTS @ ~16 chars/sec @ 1.0× speed).
-          durSec = Math.max(2, chunks[i].length / 16)
-          console.warn(
-            `[voiceover] Job ${job.id} chunk ${i + 1} duration probe failed — estimating ${durSec.toFixed(1)}s:`,
-            err instanceof Error ? err.message : String(err)
-          )
+          pcm = await decodeToPcmBuffer(filePath)
+          durSec = pcm.length / PCM_BYTES_PER_SEC
+        } catch {
+          try {
+            // PCM decode failed → existing ffprobe estimate
+            durSec = await getAudioDuration(filePath)
+          } catch (err) {
+            // Fall back to a rough estimate (Edge TTS @ ~16 chars/sec @ 1.0× speed).
+            durSec = Math.max(2, chunks[i].length / 16)
+            console.warn(
+              `[voiceover] Job ${job.id} chunk ${i + 1} duration probe failed — estimating ${durSec.toFixed(1)}s:`,
+              err instanceof Error ? err.message : String(err)
+            )
+          }
         }
-        results[i] = { buffer, filePath, durSec, words }
+        results[i] = { buffer, filePath, durSec, pcm, words }
         completed++
         job.completedChunks = completed
         const fi = inFlight.indexOf(i)
@@ -467,6 +648,9 @@ async function processVoiceoverJob(
     const mp3Files = results.map((r) => r!.filePath)
     const chunkMetadata: VoiceoverChunk[] = []
     let runningMs = 0
+    // FIX 1c (task fix-2a): runningMs advances by the PCM-DECODED durations
+    // (samples / 24000), not ffprobe estimates — word/chunk timings are
+    // shifted by a clock the actual decoded audio agrees with.
     for (let i = 0; i < chunks.length; i++) {
       const r = results[i]!
       const chunkDurMs = Math.round(r.durSec * 1000)
@@ -491,11 +675,25 @@ async function processVoiceoverJob(
 
     job.currentLabel = 'Merging audio segments'
 
-    // ── Merge MP3 chunks with re-encode (gapless, uniform output) ──
+    // ── Merge MP3 chunks (FIX 1, task fix-2a: decode-PCM single encode) ──
+    // The concat demuxer + re-encode merge treated each chunk's ESTIMATED
+    // boundaries as real; now the merged audio is built from the DECODED PCM
+    // buffers themselves — the merged sample count is EXACTLY the sum of the
+    // chunk sample counts that runningMs was computed from, so the timing map
+    // and the actual audio cannot disagree. Falls back to the legacy concat
+    // demuxer only when some chunk failed to decode.
     let mergedPath: string
-    if (mp3Files.length === 1) {
+    const allPcm =
+      mp3Files.length > 1 && results.every((r) => r!.pcm !== null && r!.pcm!.length > 0)
+    if (allPcm) {
+      const mergedPcm = Buffer.concat(results.map((r) => r!.pcm!))
+      mergedPath = path.join(workDir, 'voiceover-merged.mp3')
+      await encodePcmToMp3(mergedPcm, mergedPath)
+    } else if (mp3Files.length === 1) {
       mergedPath = mp3Files[0]
     } else {
+      // Legacy fallback (a PCM decode failed somewhere) — concat demuxer +
+      // re-encode, byte-identical output format to the PCM encode above.
       const concatListPath = path.join(workDir, 'list.txt')
       const listContent = mp3Files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n')
       await writeFile(concatListPath, listContent, 'utf-8')
@@ -516,8 +714,19 @@ async function processVoiceoverJob(
 
     job.currentLabel = 'Measuring final duration'
 
-    // ── Measure exact duration ──
-    const durationSeconds = await getAudioDuration(mergedPath)
+    // ── Measure exact duration (FIX 1: PCM-decode count, ffprobe fallback) ──
+    const durationSeconds = await measureDecodedDurationSec(mergedPath)
+
+    // FIX 1d: verify the merged audio really is the chunk timeline's sum
+    // (warn only — never fail a finished synthesis over a sub-50ms miss).
+    const timelineSumSec = chunkMetadata.length > 0
+      ? chunkMetadata[chunkMetadata.length - 1].endMs / 1000
+      : 0
+    if (Math.abs(durationSeconds - timelineSumSec) > 0.05) {
+      console.warn(
+        `[voiceover] merged duration mismatch: decoded=${durationSeconds.toFixed(3)}s vs chunk-timeline sum=${timelineSumSec.toFixed(3)}s (Δ${(durationSeconds - timelineSumSec).toFixed(3)}s)`
+      )
+    }
 
     // ── Read final MP3 ──
     const mp3Buffer = await readFile(mergedPath)
@@ -536,12 +745,14 @@ async function processVoiceoverJob(
       chunks: chunkMetadata
     }
     job.status = 'done'
+    job.doneAt = Date.now()
     job.currentLabel = undefined
     console.log(
       `[voiceover] Job ${job.id} done: ${chunks.length} chunk(s), voice=${voice}, rate=${rateString}, duration=${durationSeconds.toFixed(1)}s, size=${mp3Buffer.length}B`
     )
   } catch (error) {
     job.status = 'error'
+    job.doneAt = Date.now()
     const raw = error instanceof Error && error.message ? error.message : String(error)
     job.error = `${friendlyErrorMessage(raw)} (Details: ${raw.slice(0, 200)})`
     console.error(`[voiceover] Job ${job.id} failed:`, raw)
@@ -693,7 +904,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        error: 'Voiceover job not found. It may have expired (jobs are kept for 1 hour) — please start again.'
+        error:
+          'Voiceover job not found. It may have expired (processing jobs are kept for 1 hour, results for 10 minutes) — please start again.'
       },
       { status: 404 }
     )
@@ -712,17 +924,20 @@ export async function GET(req: NextRequest) {
   }
 
   if (job.status === 'error') {
-    // Job consumed — clean it up
-    jobs.delete(job.id)
+    // FIX 6 (task fix-2a): NON-CONSUMING — the job used to be deleted on the
+    // first read, so one failed poll (JSON hiccup) lost the failure reason
+    // forever. The error stays readable for the 10-minute grace period; the
+    // request-driven TTL sweeper (cleanupExpiredJobs) reclaims it after.
     return NextResponse.json({
       success: false,
       error: job.error ?? 'Voiceover generation failed. Please try again.'
     })
   }
 
-  // done — return the result and clean up
+  // done — FIX 6 (task fix-2a): return the result WITHOUT consuming it. The
+  // job stays in the Map for the 10-minute grace period so a dropped poll can
+  // re-read a multi-minute synthesis result; cleanupExpiredJobs reclaims it.
   const result = job.result!
-  jobs.delete(job.id)
   return NextResponse.json({
     success: true,
     data: {
