@@ -2243,6 +2243,7 @@ function ConnectFlowStudio() {
 interface AgentFormState {
   enabled: boolean
   projectUrl: string
+  freshProject: boolean
   batchSize: string
   model: string
   aspectRatio: string
@@ -2253,6 +2254,7 @@ interface AgentFormState {
 const AGENT_FORM_DEFAULTS: AgentFormState = {
   enabled: true,
   projectUrl: '',
+  freshProject: true,
   batchSize: '20',
   model: 'Nano Banana 2 Lite',
   aspectRatio: '16:9',
@@ -2267,6 +2269,7 @@ const AGENT_CONFIRM_MODES = ['Never', 'Always ask']
 interface AgentConfigClient {
   enabled?: boolean
   projectUrl?: string
+  freshProject?: boolean
   batchSize?: number
   model?: string
   aspectRatio?: string
@@ -2280,6 +2283,7 @@ function agentFormFromConfig(c: AgentConfigClient): AgentFormState {
   return {
     enabled: c.enabled ?? true,
     projectUrl: typeof c.projectUrl === 'string' ? c.projectUrl : '',
+    freshProject: c.freshProject ?? true,
     batchSize: String(c.batchSize ?? 20),
     model: typeof c.model === 'string' && c.model.trim() ? c.model : AGENT_FORM_DEFAULTS.model,
     aspectRatio: AGENT_ASPECT_RATIOS.includes(c.aspectRatio ?? '')
@@ -2354,6 +2358,7 @@ export function AgentSettingsCard() {
         body: JSON.stringify({
           enabled: form.enabled,
           projectUrl: form.projectUrl.trim(),
+          freshProject: form.freshProject,
           batchSize: batchNum,
           model: form.model.trim(),
           aspectRatio: form.aspectRatio,
@@ -2452,6 +2457,27 @@ export function AgentSettingsCard() {
                 />
               </div>
 
+              {/* Fresh project per batch — the no-old-history rule */}
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-border/60 bg-muted/30 px-3 py-3">
+                <div className="min-w-0">
+                  <Label htmlFor="agent-fresh-project" className="text-sm">
+                    Fresh project per batch
+                  </Label>
+                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                    Every batch opens a brand-new Flow project — no old history, no
+                    repeated scenes, no stale captures. Falls back to the saved project
+                    only if creation fails.
+                  </p>
+                </div>
+                <Switch
+                  id="agent-fresh-project"
+                  checked={form.freshProject}
+                  onCheckedChange={(v) => setForm((prev) => ({ ...prev, freshProject: v }))}
+                  disabled={saving}
+                  aria-label="Toggle fresh Flow project per batch (no old history)"
+                />
+              </div>
+
               <div className="grid gap-3.5 sm:grid-cols-2">
                 {/* Flow project URL — full width (it is long) */}
                 <div className="space-y-1.5 sm:col-span-2">
@@ -2470,7 +2496,7 @@ export function AgentSettingsCard() {
                     spellCheck={false}
                   />
                   <p className="text-[11px] leading-relaxed text-muted-foreground">
-                    The Google Flow project the agent works in.
+                    The fallback Flow project (used only when fresh-project creation fails).
                   </p>
                 </div>
 

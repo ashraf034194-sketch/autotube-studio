@@ -35,6 +35,7 @@
   "poolIdleCloseMs": 600000,
   "_comment_agent": "AGENT-BATCH ENGINE (Task 39) \u2014 the user's own manual workflow, automated: paste a WHOLE BLOCK of prompts (one per line) into the Flow Agent input, set the agent settings once (Confirm=Never, 16:9, Nano Banana 2 Lite), press the white Agent button ONCE, scroll-wait until every image renders, capture, press Back, next batch. All of these are DEFAULTS \u2014 the app's Settings card (POST /api/agent-config) persists user edits to agent-config.json which OVERRIDES these values. Serve the mock page at /mock for offline engine tests.",
   "agentEnabled": true,
+  "agentFreshProject": 1,
   "agentBatchSize": 20,
   "agentModel": "Nano Banana 2 Lite",
   "agentAspectRatio": "16:9",
@@ -95,6 +96,17 @@
     "button[aria-label*='Back' i]",
     "a[aria-label*='Back' i]",
     "button[aria-label*='Go back' i]"
+  ],
+  "_comment_newProject": "FRESH PROJECT PER JOB (owner rule 2026-09-08 - flow agents must NOT reuse old history): every job clicks New Project on Flow's home so the agent conversation starts EMPTY. Exact texts are tried first (no false positives), then the fuzzy list. Edit HERE when Google renames the button.",
+  "agentNewProjectExactTexts": [
+    "new project"
+  ],
+  "agentNewProjectTexts": [
+    "new project",
+    "create new project",
+    "start a new project",
+    "new video",
+    "+ new"
   ],
   "backButtonTexts": [
     "back"

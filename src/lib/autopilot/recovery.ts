@@ -131,8 +131,41 @@ async function tick(): Promise<void> {
 
     // ── 2. Quota wake-ups + restart orphans ──
     const REDRIVE_CAP = 3
+
+    // ── ONE FLOW ENGINE PER STUDIO (owner rule 2026-09-08: "flow agents
+    // porani history use kar rahe hain") ── live-observed: the recovery
+    // scheduler re-drove EVERY paused flow run (old ones included) after a
+    // restart, so OLD runs' prompts kept generating alongside the newest
+    // run. Only the NEWEST paused flow run may be re-kicked / re-driven;
+    // older ones stay honestly paused for the user to resume manually from
+    // the UI. Search runs keep the old behavior — they never touch the Flow
+    // agent. (In-memory jobs count too: a run created this very tick has no
+    // DB row in `rows` yet, and it must still win the newest contest.)
+    const tsOf = (v: unknown): number => {
+      const t = v instanceof Date ? v.getTime() : Number(v)
+      return Number.isFinite(t) && t > 0 ? t : 0
+    }
+    let newestFlowAt = 0
+    let newestFlowRunId: string | null = null
+    const consider = (j: { id: string; status: string; settings?: { imageSource?: string }; createdAt?: unknown }) => {
+      if (j.status !== 'awaiting_images' || (j.settings?.imageSource ?? '') !== 'flow') return
+      const at = tsOf(j.createdAt)
+      if (at >= newestFlowAt) {
+        newestFlowAt = at
+        newestFlowRunId = j.id
+      }
+    }
+    for (const j of rows) consider(j)
+    for (const j of autopilotJobs.values()) consider(j)
+
     for (const job of rows) {
       if (!isRedrivableStatus(job.status)) continue
+      const isOlderFlowRun =
+        job.status === 'awaiting_images' &&
+        (job.settings?.imageSource ?? '') === 'flow' &&
+        newestFlowRunId !== null &&
+        job.id !== newestFlowRunId
+      if (isOlderFlowRun) continue // strict one-engine rule: the newest run owns the Flow agent
 
       const inMemory = getAutopilotJob(job.id)
 

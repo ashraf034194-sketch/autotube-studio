@@ -122,10 +122,25 @@ export interface EnqueueResult {
   position: number
 }
 
+/** The image-job prefix of a task id — the app mints ids as
+ *  `${imageJobId}-${slotIndex}`, so the prefix identifies the RUN that owns
+ *  the item ("img-1788…-abc12-3" → "img-1788…-abc12"). */
+function taskPrefix(taskId: string): string {
+  return taskId.replace(/-[0-9]+$/, '')
+}
+
 /**
  * Enqueue a batch (or MERGE into the user's appendable job). Never blocks on
  * the browser — a handful of indexed writes, so the HTTP response is ~O(1)
  * even with thousands of items queued per second.
+ *
+ * CROSS-RUN MERGE GUARD (owner rule 2026-09-08, live-observed): the app's
+ * strict engine hands the bridge EXACTLY ONE batch of N prompts per job —
+ * but a NEW run enqueuing while an older run's job was still appendable got
+ * MERGED into it (one job then carried two runs' items: the engine kept
+ * generating the OLD run's prompts — the owner's "porani history" — and
+ * the job stopped being exactly-N). A job may now only take items from the
+ * SAME image job (same task-id prefix). Anything else gets its own job.
  */
 export function enqueueBatch(
   userId: string,
@@ -140,14 +155,27 @@ export function enqueueBatch(
     )
     .get(userId)
   if (appendable) {
-    insertItems(appendable.job_id, items)
-    extendDeadline(appendable.job_id, Math.max(appendable.deadline_at, now + 90_000 + 60_000 * items.length))
-    return {
-      jobId: appendable.job_id,
-      merged: true,
-      total: itemCount(appendable.job_id),
-      position: 0
+    const existing = db
+      .query<{ task_id: string }>('SELECT task_id FROM items WHERE job_id = ? ORDER BY rowid LIMIT 1')
+      .get(appendable.job_id)
+    const sameRun =
+      !existing || items.every((it) => taskPrefix(it.id) === taskPrefix(existing.task_id))
+    if (sameRun) {
+      insertItems(appendable.job_id, items)
+      extendDeadline(appendable.job_id, Math.max(appendable.deadline_at, now + 90_000 + 60_000 * items.length))
+      return {
+        jobId: appendable.job_id,
+        merged: true,
+        total: itemCount(appendable.job_id),
+        position: 0
+      }
     }
+    console.warn(
+      `[flow-queue] cross-run merge REFUSED — job ${appendable.job_id} belongs to run "${taskPrefix(
+        existing?.task_id ?? '?'
+      )}" while the new items belong to "${taskPrefix(items[0]?.id ?? '?')}" (strict exactly-N batches, no old-history mixing)`
+    )
+    // fall through: the new run gets its OWN job
   }
 
   const jobId = `job-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`
@@ -421,6 +449,34 @@ export function requeueInterruptedJobs(excludeJobId: string | null): number {
     console.warn('[flow-queue] recovery failed:', err instanceof Error ? err.message : String(err))
   }
   if (n > 0) console.log(`[flow-queue] boot recovery — requeued ${n} interrupted job(s)`)
+  return n
+}
+
+/** QUEUE HYGIENE (owner rule 2026-09-08): terminal jobs (done / error /
+ *  stalled / canceled) older than the window are deleted with their items —
+ *  the 1135 dead items of old history should not linger in the queue view
+ *  forever. Done items' files stay on disk (served until purged); the app
+ *  saves every image it needs the moment it lands, so the 6h window is far
+ *  beyond any real consumer. Called at boot and from the scheduler. */
+export function purgeTerminalJobs(olderThanMs = 6 * 3_600_000): number {
+  let n = 0
+  try {
+    const cutoff = Date.now() - olderThanMs
+    const rows = db
+      .query<{ job_id: string; created_at: number }>(
+        `SELECT job_id, created_at FROM jobs WHERE phase IN ('done','error','stalled','canceled')`
+      )
+      .all()
+    for (const row of rows) {
+      if (row.created_at >= cutoff) continue
+      db.run('DELETE FROM items WHERE job_id = ?', [row.job_id])
+      db.run('DELETE FROM jobs WHERE job_id = ?', [row.job_id])
+      n++
+    }
+    if (n > 0) console.log(`[flow-queue] purged ${n} terminal job(s) older than ${Math.round(olderThanMs / 3_600_000)}h`)
+  } catch (err) {
+    console.warn('[flow-queue] purge failed:', err instanceof Error ? err.message : String(err))
+  }
   return n
 }
 

@@ -222,6 +222,24 @@ interface BridgeState {
   agentSettingsDone?: boolean
   /** UA the persistent context launched with (reused for yt-dlp cookie parity). */
   launchUA?: string
+  /** HONEST LOGIN (2026-09-08): the last time a generation died with the
+   *  login-required signature. The URL classifier can say 'ready' while the
+   *  SPA shell renders from cache on a DEAD session (1135 items died this
+   *  way while /api/status kept answering loginState:'ready' — the app's
+   *  recovery watchdog then reset its kick budget and re-drove every paused
+   *  run forever). A death NEWER than loginRevivedAt wins over the URL. */
+  lastLoginDeathAt?: number
+  /** proof the session works again: a successful cookie import, a completed
+   *  Google sign-in, or a real image landing after a death. */
+  loginRevivedAt?: number
+  /** SINGLE-ENGINE MUTEX (owner rule 2026-09-08): set SYNCHRONOUSLY at
+   *  runDefaultJob entry so the scheduler's claim and enqueueForUser's
+   *  direct dispatch can never start TWO engines on the ONE shared page
+   *  (live-observed: two engines started 1s apart, ping-ponged the page
+   *  between /mock-list and the project, killed each other's evaluates
+   *  with "Execution context destroyed", and both died with false
+   *  "composer not found" errors). */
+  engineBusy?: boolean
 }
 
 /** One per-user Chromium context in the multi-tenant pool (Task 35). */
@@ -267,6 +285,9 @@ if (S.statusRebuild === undefined) S.statusRebuild = null
 if (S.statusCache === undefined) S.statusCache = null
 if (S.agentProgress === undefined) S.agentProgress = new Map<string, AgentBatchProgress>()
 if (S.agentSettingsDone === undefined) S.agentSettingsDone = false
+if (S.lastLoginDeathAt === undefined) S.lastLoginDeathAt = 0
+if (S.loginRevivedAt === undefined) S.loginRevivedAt = 0
+if (S.engineBusy === undefined) S.engineBusy = false
 
 // Mode persistence (Task 35): a cold restart must not forget the operator's
 // simulation switch — otherwise a recovered sim job would launch real
@@ -306,6 +327,14 @@ try {
 interface AgentConfig {
   enabled: boolean
   projectUrl: string
+  /** FRESH PROJECT PER JOB (owner rule 2026-09-08: "flow agents purani
+   *  history use kar rahe hain"): every job opens a BRAND-NEW Flow project
+   *  instead of piling prompts into one ever-growing one. Kills BOTH
+   *  old-history vectors — the agent conversation's accumulated context
+   *  (repetitive scenes) and the 466-tile grid whose old images get
+   *  re-captured as "fresh". The configured projectUrl stays as the
+   *  fallback when project creation fails. */
+  freshProject: boolean
   batchSize: number
   model: string
   aspectRatio: string
@@ -324,6 +353,7 @@ function agentConfigDefaults(): AgentConfig {
   return {
     enabled: selNum('agentEnabled', 1) === 1,
     projectUrl: selStr('flowProjectUrl', ''),
+    freshProject: selNum('agentFreshProject', 1) === 1,
     batchSize: Math.min(100, Math.max(1, Math.round(selNum('agentBatchSize', 20)))),
     model: selStr('agentModel', 'Nano Banana 2 Lite'),
     aspectRatio: selStr('agentAspectRatio', '16:9'),
@@ -346,6 +376,7 @@ function getAgentConfig(): AgentConfig {
     merged = {
       enabled: typeof saved.enabled === 'boolean' ? saved.enabled : dflt.enabled,
       projectUrl: typeof saved.projectUrl === 'string' && saved.projectUrl ? saved.projectUrl : dflt.projectUrl,
+      freshProject: typeof saved.freshProject === 'boolean' ? saved.freshProject : dflt.freshProject,
       batchSize:
         typeof saved.batchSize === 'number' && Number.isFinite(saved.batchSize)
           ? Math.min(100, Math.max(1, Math.round(saved.batchSize)))
@@ -381,6 +412,7 @@ function saveAgentConfig(patch: Record<string, unknown>): { config: AgentConfig;
   const cur = getAgentConfig()
   const next: AgentConfig = { ...cur }
   if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled
+  if (typeof patch.freshProject === 'boolean') next.freshProject = patch.freshProject
   if (typeof patch.projectUrl === 'string') {
     const u = patch.projectUrl.trim()
     if (u && !/^https?:\/\//i.test(u)) return { config: cur, error: 'projectUrl must be a http(s) URL.' }
@@ -422,6 +454,11 @@ interface AgentBatchProgress {
   toImage: number
   label: string
   at: number
+  /** fresh ok tiles the wait has SEEN (live-observed 2026-09-08: the 300s
+   *  zero-image rule killed a batch that was generating 1 img/40s — done
+   *  count stays 0 until capture, so seen-tiles is the honest productivity
+   *  signal the scheduler's rule needs). */
+  seenTiles?: number
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -592,6 +629,32 @@ async function launch(target: 'flow' | 'signin' = 'flow'): Promise<void> {
     }
     S.page = S.context.pages()[0] ?? (await S.context.newPage())
     S.page.on('download', (d) => void onDownload(d))
+    // NAVIGATION LOGGER (debugging the "/mock-list mystery", 2026-09-08): log
+    // EVERY main-frame navigation so any unexpected page movement (idle guard,
+    // status probe, second engine, mock back-button) is attributable.
+    S.page.on('framenavigated', (f) => {
+      try {
+        if (f === S.page?.mainFrame()) console.log(`[flow-bridge] nav → ${f.url()}`)
+      } catch {
+        /* page closing */
+      }
+    })
+    // CRASHED-PAGE RECOVERY (live-observed 2026-09-08): a renderer crash
+    // leaves S.page set but unusable ("goto: Page crashed" on every action)
+    // — ensureBrowser's early return then never relaunches. Null the refs
+    // HERE so the next ensureBrowser builds a fresh Chromium.
+    S.page.on('crash', () => {
+      console.warn('[flow-bridge] page RENDERER CRASHED — refs dropped, browser relaunches on next use')
+      S.page = null
+      S.context = null
+      try {
+        void S.context?.close()
+      } catch {
+        /* already gone */
+      }
+      // best-effort: actually close the wedged context so Chromium exits
+      killDeadBrowser()
+    })
     S.context.on('close', () => {
       S.context = null
       S.page = null
@@ -677,7 +740,13 @@ async function launch(target: 'flow' | 'signin' = 'flow'): Promise<void> {
 }
 
 async function ensureBrowser(target: 'flow' | 'signin' = 'flow'): Promise<void> {
-  if (S.context && S.page) return
+  // A CLOSED page (crash aftermath / cross-run close) must not satisfy the
+  // early return — relaunch instead (durable crashed-page recovery).
+  if (S.context && S.page && !S.page.isClosed?.()) return
+  if (S.context && (!S.page || S.page.isClosed?.())) {
+    console.warn('[flow-bridge] ensureBrowser: the page is closed/dead — relaunching the browser')
+    await killDeadBrowser()
+  }
   if (!S.launching) S.launching = launch(target).finally(() => (S.launching = null))
   await S.launching
   if (!S.page) throw new Error(S.lastError || 'Browser is not running.')
@@ -797,6 +866,22 @@ async function healBlockedProfile(force = false): Promise<void> {
   }
 }
 
+/** HONEST LOGIN (2026-09-08): a generation just died with the login-required
+ *  signature — remember it. The URL classifier's 'ready' (SPA shell renders
+ *  from cache on a dead session) must NEVER beat this proof until something
+ *  revives the session (cookie import / sign-in / a real image landing). */
+function markLoginDeath(): void {
+  S.lastLoginDeathAt = Date.now()
+  S.loginCache = { value: 'needs-login', at: Date.now() }
+}
+
+/** The session PROVEN alive again after a death (fresh cookie import,
+ *  completed sign-in, or an image actually landing). */
+function markLoginRevived(): void {
+  S.loginRevivedAt = Date.now()
+  if (S.loginCache.value === 'needs-login') S.loginCache = { value: 'ready', at: Date.now() }
+}
+
 async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
   if (!S.page) {
     // NO BROWSER + SAVED SESSION = ready. The persistent profile (and the
@@ -843,13 +928,52 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
       value = 'unknown'
     } else if (url.includes('flow.google.com')) {
       // Inside the actual Flow app (project/workspace) — Google SSO accepted.
-      value = 'ready'
+      // HONEST-LOGIN GUARD: the SPA shell renders from cache even on a DEAD
+      // session (live-observed: loginState 'ready' while 1135 items died
+      // with login-required). A login death NEWER than any revival proof
+      // wins over the URL — UNLESS the signed-in account chip is actually
+      // rendered in the DOM (Google only draws the avatar for a live SSO
+      // session). That DOM proof is the honest way back to 'ready' after an
+      // interactive reconnect.
+      value = S.lastLoginDeathAt && S.lastLoginDeathAt > (S.loginRevivedAt ?? 0) ? 'needs-login' : 'ready'
+      if (value === 'needs-login') {
+        try {
+          const chip = await withTimeout(
+            S.page.evaluate(() =>
+              Array.from(document.querySelectorAll('button, a, img, [role="button"]')).some((el) => {
+                const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('alt') || ''}`.toLowerCase()
+                return label.includes('google account')
+              })
+            ),
+            8000,
+            'login-state account-chip probe'
+          )
+          if (chip === true) {
+            markLoginRevived()
+            value = 'ready'
+            console.log('[flow-bridge] login-state: Google account chip visible — session revived')
+          }
+        } catch {
+          /* keep the honest needs-login */
+        }
+      }
     } else if (url.includes('labs.google') || !/^https?:/i.test(url)) {
       // Marketing landing page / blank tab — no signal either way.
       value = 'unknown'
     } else {
-      const content = await withTimeout(S.page.content(), 10_000, 'login-state probe')
-      value = /sign in|log in|sign-in/i.test(content) ? 'needs-login' : 'ready'
+      // ENGINE OWNERSHIP (live-observed 2026-09-08): while a batch runs, the
+      // ENGINE owns the page — this branch's S.page.content() probe (10s CDP
+      // call) fired every 5s from the status poller and PILED UP against the
+      // engine's own evaluates, starving them into multi-minute hangs (the
+      // mock config exposed it; any non-flow URL lands here). While the
+      // engine is driving, answer from the cache — the engine's own login
+      // gate + death handling keep the truth fresh.
+      if (S.batch && S.loginCache.at > 0) {
+        value = S.loginCache.value
+      } else {
+        const content = await withTimeout(S.page.content(), 10_000, 'login-state probe')
+        value = /sign in|log in|sign-in/i.test(content) ? 'needs-login' : 'ready'
+      }
     }
   } catch {
     value = 'unknown'
@@ -1191,6 +1315,7 @@ async function importCookies(mapped: PwCookie[]): Promise<Response> {
       S.sessionValid = true
       S.loginCache = { value: 'ready', at: 0 }
       S.lastError = null
+      markLoginRevived() // fresh cookies = the death proof is obsolete
       console.log('[flow-bridge] cookie transfer SUCCEEDED — logged in as', email ?? '(account chip)')
       try {
         await withTimeout(
@@ -1654,7 +1779,11 @@ async function fetchTilesB64(page: Page | null, srcs: string[]): Promise<Map<str
   const uniq = [...new Set(srcs.filter((s) => s && !s.startsWith('data:')))]
   if (uniq.length === 0) return out
   try {
-    const pairs = (await page.evaluate(async (urls: string[]) => {
+    // WALK-ARMOR sibling: the evaluate can hang on a zombie page (context
+    // closed mid-call) — cap the whole fan-out; a timeout returns what we
+    // have (the per-tile screenshot fallback owns the rest).
+    const pairs = (await withTimeout(
+      page.evaluate(async (urls: string[]) => {
       const one = async (u: string): Promise<[string, string | null]> => {
         try {
           const res = await fetch(u, { credentials: 'include', signal: AbortSignal.timeout(20_000) })
@@ -1677,9 +1806,12 @@ async function fetchTilesB64(page: Page | null, srcs: string[]): Promise<Map<str
       }
       const settled = await Promise.allSettled(urls.map(one))
       return settled.map((r) => (r.status === 'fulfilled' ? r.value : (['', null] as [string, null])))
-    }, uniq)) as Array<[string, string | null]>
-    for (const [u, b64] of pairs ?? []) if (u && b64 && b64.length > 3000) out.set(u, b64)
-  } catch {
+    }, uniq),
+      45_000,
+      'the parallel image fetch fan-out',
+      { killOnTimeout: true }
+    )) as Array<[string, string | null]>
+    for (const [u, b64] of pairs ?? []) if (u && b64 && b64.length > 3000) out.set(u, b64)  } catch {
     /* page closed mid-fan-out — the per-tile fallback handles the rest */
   }
   return out
@@ -2011,6 +2143,9 @@ async function runBatch(): Promise<void> {
   } catch (err) {
     job.phase = 'error'
     job.error = err instanceof Error ? err.message : String(err)
+    // HONEST LOGIN: a login-required death must also beat the URL
+    // classifier (same rule as abortAgentJobDead above).
+    if (/login required|session ended|may not be secure/i.test(job.error)) markLoginDeath()
     // remaining non-terminal tasks fail with the batch's honest reason
     for (const id of job.ids) {
       const t = S.tasks.get(id)
@@ -2639,9 +2774,16 @@ async function agentSubmitBlock(page: Page, prompts: string[]): Promise<boolean>
           }
         }
         // 2) OLD UI / mock: submit button selectors (type=submit etc.).
+        // NEVER click the settings GEAR: `button[aria-label*='Agent' i]`
+        // matches BOTH the submit ("Agent") and the gear ("Agent
+        // settings") — DOM order put the gear FIRST (live-observed E2E:
+        // the submit "succeeded", the settings panel popped open instead,
+        // zero tiles ever rendered). Skip settings/gear/back/cancel aria.
         for (const sel of oldSels) {
           for (const b of Array.from(document.querySelectorAll(sel))) {
             if (!vis(b)) continue
+            const aria = (b.getAttribute('aria-label') || '').toLowerCase()
+            if (/settings|gear|back|cancel|close/.test(aria)) continue
             ;(b as HTMLElement).click()
             return 'sel:' + sel
           }
@@ -2695,17 +2837,41 @@ async function agentSubmitBlock(page: Page, prompts: string[]): Promise<boolean>
 async function agentScrollCollect(
   page: Page,
   opts: { knownSrcs?: Set<string>; wantFresh?: number; maxPx?: number } = {}
+): Promise<{ tiles: AgentTileSnapshot[]; failedTexts: string[]; softFailedTexts: string[]; walkedMs: number; timedOut?: boolean }> {
+  // WALK ARMOR (live-observed 2026-09-08): the page.evaluate below can HANG
+  // — for minutes on a live page (CDP pile-up) and FOREVER on a zombie page
+  // (context closed mid-evaluate: the engine then sat in 'submitting' with
+  // zero progress until the stall watchdog). EVERY walk is now capped at
+  // walkTimeoutMs; a true timeout kills the wedged browser (the next
+  // ensureBrowser relaunches fresh) and returns an honest empty walk.
+  const walkTimeoutMs = Math.max(10_000, selNum("agentWalkTimeoutMs", 30_000)) // v6
+  const capped = typeof opts.maxPx === 'number' && opts.maxPx > 0
+  const stepPxRaw = Math.max(200, selNum('agentScrollStepPx', 600))
+  const step = capped ? stepPxRaw * 2 : stepPxRaw
+  const settleRaw = Math.max(100, selNum('agentScrollSettleMs', 350))
+  const settle = capped ? Math.min(150, settleRaw) : settleRaw
+  try {
+    return await withTimeout(agentScrollCollectRaw(page, opts, capped, step, settle), walkTimeoutMs, 'the tile walk', {
+      killOnTimeout: true
+    })
+  } catch {
+    console.warn(`[flow-bridge] agent walk ARMORED: timed out after ${walkTimeoutMs}ms — returning an empty walk (the browser relaunches on next use)`)
+    return { tiles: [], failedTexts: [], softFailedTexts: [], walkedMs: walkTimeoutMs, timedOut: true }
+  }
+}
+
+async function agentScrollCollectRaw(
+  page: Page,
+  opts: { knownSrcs?: Set<string>; wantFresh?: number; maxPx?: number },
+  capped: boolean,
+  step: number,
+  settle: number
 ): Promise<{ tiles: AgentTileSnapshot[]; failedTexts: string[]; softFailedTexts: string[]; walkedMs: number }> {
   // CAPPED WALK (the 71-minute crawl fix, live-measured: the full-grid walk
   // took ~105s at 466 tiles and ran at EVERY poll + every batch start).
   // Flow prepends the newest batch at the TOP (selectors.json ground
   // truth), so a top-region walk sees every fresh tile; the accumulated
   // known set only has to cover the same depth. maxPx caps the walk.
-  const capped = typeof opts.maxPx === 'number' && opts.maxPx > 0
-  const stepPxRaw = Math.max(200, selNum('agentScrollStepPx', 600))
-  const step = capped ? stepPxRaw * 2 : stepPxRaw
-  const settleRaw = Math.max(100, selNum('agentScrollSettleMs', 350))
-  const settle = capped ? Math.min(150, settleRaw) : settleRaw
   const startedAt = Date.now()
   const empty = { tiles: [] as AgentTileSnapshot[], failedTexts: [] as string[], softFailedTexts: [] as string[], walkedMs: 0 }
   try {
@@ -2929,10 +3095,25 @@ async function agentWaitForTiles(
   const walkMaxPx = Math.max(2000, selNum('agentWaitPollMaxPx', 12_000))
   let instantEmptyWalks = 0
   let softLogged = false
+  let armoredWalks = 0 // consecutive 30s-timeout walks — the page/browser is wedged
+  let lastOkCount = 0 // for the progress-based deadline extension
   for (;;) {
     if (job.stopped) return { ok: [], broken: [], all: [], dead: false } // watchdog/external stop — exit NOW
     job.aliveAt = Date.now() // heartbeat — the merge gate + zombie gate watch this
     const snap = await agentScrollCollect(page, { knownSrcs: known, wantFresh: want, maxPx: walkMaxPx })
+    if (snap.timedOut) {
+      // The walk's evaluate hung past the armor cap AND the browser was
+      // killed — grinding more walks on the dead page object just burns 30s
+      // per poll (the live-observed death spiral). Two in a row → honest
+      // dead-session abort; the items rejoin via the app's hard-retry and a
+      // FRESH browser+engine takes over.
+      if (++armoredWalks >= 2) {
+        console.warn('[flow-bridge] agent: 2 armored (wedged) walks in a row — aborting the wait honestly (fresh engine takes over)')
+        return { ok: [], broken: [], all: [], dead: true }
+      }
+    } else {
+      armoredWalks = 0
+    }
     if (snap.tiles.length === 0 && snap.walkedMs < 50) {
       // The evaluate threw INSTANTLY — the browser/context is GONE (cross-run
       // cleanup closed it / it crashed). Never grind silently (the observed
@@ -2949,6 +3130,31 @@ async function agentWaitForTiles(
     const ok = fresh.filter((t) => t.status === 'ok')
     const broken = fresh.filter((t) => t.status === 'broken')
     const pending = fresh.length - ok.length - broken.length
+    // PRODUCTIVITY TELEMETRY: tell the scheduler's zero-image rule how many
+    // ok tiles the wait has SEEN — a slow-but-working generation (1 img/40s,
+    // live-observed on the real Flow) must not be killed at 300s when its
+    // images are visibly landing.
+    if (jobId && ok.length > 0) {
+      const prog = S.agentProgress?.get(jobId)
+      if (prog && (prog.seenTiles ?? 0) < ok.length) {
+        prog.seenTiles = ok.length
+        S.agentProgress?.set(jobId, prog)
+      }
+    }
+    // PROGRESS-BASED DEADLINE EXTENSION: every newly-landed ok tile buys the
+    // batch more time (Google generates at its own pace). No tiles → the
+    // original deadline stands (honest aborts keep working).
+    if (ok.length > lastOkCount) {
+      lastOkCount = ok.length
+      deadline = Math.max(deadline, Date.now() + 120_000)
+      if (jobId) q.touchJobProgress(jobId)
+    }
+    // DEBUG: one line per ~30s so the walk's actual view is visible.
+    if (Date.now() - waitStartedAt > 30_000 && Date.now() % 30_000 < 3_300) {
+      console.log(
+        `[flow-bridge] agent wait debug — fresh=${fresh.length} ok=${ok.length} pending=${pending}, walkedMs=${snap.walkedMs}`
+      )
+    }
     // SOFT single-tile failures ("Sorry, this image failed to generate.")
     // are NORMAL and retryable per-image — log once per wait, never abort.
     if (snap.softFailedTexts.length > 0 && !softLogged) {
@@ -3049,6 +3255,84 @@ async function agentGoBack(page: Page): Promise<boolean> {
   return agentClickByText(page, selList('backButtonTexts'))
 }
 
+/** FRESH PROJECT PER JOB (owner rule 2026-09-08: "flow agents purani history
+ *  use kar raha ha"). Every job opens a BRAND-NEW Flow project so the agent
+ *  conversation starts EMPTY — no old prompts steering the generations, no
+ *  466 old tiles for the known-walk to misread, no stale captures. Flow's
+ *  home lists the projects and has a "New project" control; after the click
+ *  the app navigates to /project/{new-id}. All texts are configurable in
+ *  selectors.json (agentNewProjectExactTexts / agentNewProjectTexts).
+ *  Returns the fresh project URL, or null (honest fallback: the caller uses
+ *  the configured projectUrl and logs why). */
+async function agentNewProject(page: Page, homeUrl: string): Promise<string | null> {
+  try {
+    await withTimeout(
+      page.goto(homeUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+      35_000,
+      'opening Flow home to create a fresh project'
+    )
+    await sleep(1500)
+    // A signed-out bounce kills the plan here — the caller's login gate
+    // already reported it, so just return null (fallback project path).
+    const bounced = (page.url() ?? '').includes('accounts.google.com')
+    if (bounced) return null
+
+    const exact = selList('agentNewProjectExactTexts').map((t) => t.toLowerCase())
+    const fuzzy = selList('agentNewProjectTexts').map((t) => t.toLowerCase())
+    const clicked = await page
+      .evaluate(
+        ({ exactTexts, fuzzyTexts }: { exactTexts: string[]; fuzzyTexts: string[] }) => {
+          const vis = (el: Element) => !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+          const nodes = Array.from(document.querySelectorAll('button, a, [role="button"], [aria-label]')).filter(vis) as HTMLElement[]
+          const label = (el: HTMLElement) =>
+            `${el.textContent || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim().toLowerCase()
+          // 1) EXACT text/aria match — "New project" (no false positives).
+          for (const el of nodes) {
+            const l = label(el)
+            if (l && exactTexts.includes(l)) {
+              el.click()
+              return 'exact'
+            }
+          }
+          // 2) CONTAINS match (Google renames things) — carefully ordered.
+          for (const el of nodes) {
+            const l = label(el)
+            if (l && fuzzyTexts.some((t) => l.includes(t)) && !/open|delete|remove|share|rename/i.test(l)) {
+              el.click()
+              return 'fuzzy'
+            }
+          }
+          return null
+        },
+        { exactTexts: exact, fuzzyTexts: fuzzy }
+      )
+      .catch(() => null)
+    if (!clicked) {
+      console.warn(`[flow-bridge] agent: no "New project" control found on Flow home (${page.url()}) — falling back to the configured project`)
+      return null
+    }
+    // Wait for the workspace URL (Flow creates + navigates, 1-10s).
+    const deadline = Date.now() + 25_000
+    for (;;) {
+      const url = page.url() ?? ''
+      if (/\/project\/[A-Za-z0-9-]{6,}/.test(url) || /\/mock\?/.test(url)) {
+        console.log(`[flow-bridge] agent: FRESH project opened (${clicked} click) — ${url.split('?')[0]}`)
+        return url.split('#')[0]
+      }
+      if (Date.now() > deadline) {
+        console.warn(`[flow-bridge] agent: "New project" click did not navigate (still ${url}) — falling back to the configured project`)
+        return null
+      }
+      await sleep(500)
+    }
+  } catch (err) {
+    console.warn(
+      `[flow-bridge] agent: fresh-project creation failed (${err instanceof Error ? err.message : String(err)}) — falling back to the configured project`
+    )
+    return null
+  }
+}
+
 function setAgentProgress(jobId: string | null, p: AgentBatchProgress): void {
   if (!jobId) return
   S.agentProgress?.set(jobId, p)
@@ -3065,6 +3349,7 @@ function setAgentProgress(jobId: string | null, p: AgentBatchProgress): void {
 function abortAgentJobDead(job: BatchJob, jobId: string | null, where: string): void {
   const msg =
     'Google login required — the Flow session ended. Reconnect Google Flow from the app (one-time, ~2 minutes); the run stays paused for AI images (strict AI mode).'
+  markLoginDeath() // HONEST LOGIN: this death beats the URL classifier until proven revived
   let failed = 0
   for (const id of job.ids) {
     const t = S.tasks.get(id)
@@ -3081,8 +3366,15 @@ function abortAgentJobDead(job: BatchJob, jobId: string | null, where: string): 
   job.stopped = true // every engine loop exits gracefully
   job.phase = 'stalled'
   S.lastError = msg
+  // UNWIND THE HUNG ENGINE (live-observed 2026-09-08): a job that died this
+  // way usually leaves the engine loop wedged inside a page.evaluate that
+  // will NEVER resolve (zombie page / CDP pile-up) — the single-engine mutex
+  // then stays held and every later job waits forever. Killing the browser
+  // REJECTS that evaluate, the engine's catch paths unwind, runBatch
+  // returns, and the mutex releases. The next ensureBrowser relaunches.
+  void killDeadBrowser()
   console.warn(
-    `[flow-bridge] agent: ${where} — dead-session signature; ${failed} pending item(s) failed HONESTLY, job marked 'stalled'`
+    `[flow-bridge] agent: ${where} — dead-session signature; ${failed} pending item(s) failed HONESTLY, job marked 'stalled' (browser reset to unwind the engine)`
   )
 }
 
@@ -3143,6 +3435,27 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
   if (jobId) q.setJobPhase(jobId, 'submitting')
   job.phase = 'submitting'
 
+  // ── FRESH PROJECT PER JOB (owner rule 2026-09-08: "flow agents porani
+  //  history use kar rahe hain") — this job opens a BRAND-NEW Flow project.
+  // One job = one batch of exactly `size` prompts from the app's strict
+  // engine, so a fresh project per job == a fresh project PER BATCH: the
+  // agent conversation starts empty (no old scenes steering generations)
+  // and the grid holds ONLY this batch's tiles (no stale captures, no
+  // 466-tile crawl). Fallback: the configured projectUrl, honestly logged. ──
+  let jobUrl = projectUrl
+  if (cfg.freshProject) {
+    const home = isMock ? `${new URL(projectUrl).origin}/mock-list` : selStr('flowAppUrl', 'https://flow.google.com/')
+    const fresh = await agentNewProject(page, home)
+    if (fresh) {
+      jobUrl = fresh
+      console.log(`[flow-bridge] agent: this job runs in a FRESH project — zero old history (${jobUrl})`)
+    } else {
+      console.warn(
+        `[flow-bridge] agent: fresh-project unavailable — using the configured project (old-history risk: ${projectUrl})`
+      )
+    }
+  }
+
   let settingsApplied = false
   let doneTotal = 0
 
@@ -3192,7 +3505,7 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
     const needGoto = b === 0 || freshPage
     if (needGoto) {
       await withTimeout(
-        page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+        page.goto(jobUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
         35_000,
         `opening the Flow project (batch ${b + 1})`
       )
@@ -3212,12 +3525,13 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
       // RENDER WAIT: the Angular SPA grid must actually exist before the
       // known-walk — otherwise 0 tiles are "known" and every OLD tile looks
       // fresh (the stale-capture race, live-observed 3×).
-      if (!isMock) await uiWaitForGrid(page)
+      if (!isMock) await withTimeout(uiWaitForGrid(page), 15_000, 'waiting for the Flow grid', { killOnTimeout: false })
 
       // STEP 2: settings once per run (the tune knobs persist account-wide);
-      // Agent MODE is re-ensured per batch by agentSubmitBlock.
+      // Agent MODE is re-ensured per batch by agentSubmitBlock. ARMORED: a
+      // hung evaluate inside the settings walk must not wedge the engine.
       if (!settingsApplied) {
-        await agentApplySettings(page, cfg)
+        await withTimeout(agentApplySettings(page, cfg), 45_000, 'applying the agent settings', { killOnTimeout: true })
         settingsApplied = true
       }
     }
@@ -3262,11 +3576,11 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
       console.warn(`[flow-bridge] agent batch ${b + 1}: submit failed — resetting the workspace (goto) and retrying once`)
       try {
         await withTimeout(
-          page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
+          page.goto(jobUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 }),
           35_000,
           `opening the Flow project (batch ${b + 1} retry)`
         )
-        if (!isMock) await uiWaitForGrid(page)
+        if (!isMock) await withTimeout(uiWaitForGrid(page), 15_000, 'waiting for the Flow grid (retry)', { killOnTimeout: false })
         const snap2 = await agentScrollCollect(page, { maxPx: knownMaxPx })
         for (const t of snap2.tiles) known.add(t.tileId)
         job.knownAll = known
@@ -3359,7 +3673,14 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
         captured.push({ item: batchItems[itemIdx], b64: quick, ext: sniffImageExt(quick), via: false })
         continue
       }
-      const cap = await agentCaptureTile(page, tile)
+      // CAPTURE ARMOR: the evaluateHandle inside can hang on a zombie page —
+      // cap each capture; a timeout skips the tile (the retry path owns it).
+      let cap: Awaited<ReturnType<typeof agentCaptureTile>> = null
+      try {
+        cap = await withTimeout(agentCaptureTile(page, tile), 20_000, 'capturing a tile', { killOnTimeout: false })
+      } catch {
+        cap = null
+      }
       if (!cap) continue
       captured.push({ item: batchItems[itemIdx], b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot })
     }
@@ -3391,6 +3712,7 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
         c.item.ext = c.ext
         c.item.status = 'done'
         c.item.doneAt = Date.now()
+        markLoginRevived() // an image LANDING is the strongest proof the session works
         if (jobId) {
           q.itemDone(c.item.id, file, c.ext)
           q.touchJobProgress(jobId)
@@ -3426,7 +3748,12 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
             .filter((x) => !known.has(x.tileId) && x.status === 'ok')
             .find((x) => descMatchesPrompt(x.desc ?? '', t.prompt))
           if (cand) {
-            const cap = await agentCaptureTile(page, cand)
+            let cap: Awaited<ReturnType<typeof agentCaptureTile>> = null
+            try {
+              cap = await withTimeout(agentCaptureTile(page, cand), 20_000, 'capturing a recovered tile (recheck)', { killOnTimeout: false })
+            } catch {
+              cap = null
+            }
             if (cap) {
               persistCaptured([{ item: t, b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot }])
               break
@@ -3454,7 +3781,12 @@ async function runAgentBatches(job: BatchJob, cfg: AgentConfig, page: Page, proj
           }
           if (again.ok.length === 0) continue
           const tile = again.ok.find((x) => descMatchesPrompt(x.desc ?? '', t.prompt)) ?? again.ok[0]
-          const cap = await agentCaptureTile(page, tile)
+          let cap: Awaited<ReturnType<typeof agentCaptureTile>> = null
+          try {
+            cap = await withTimeout(agentCaptureTile(page, tile), 20_000, 'capturing a recovered tile', { killOnTimeout: false })
+          } catch {
+            cap = null
+          }
           if (cap) {
             persistCaptured([{ item: t, b64: cap.b64, ext: cap.ext, via: cap.viaScreenshot }])
             break
@@ -3526,6 +3858,13 @@ function startScheduler(): void {
 }
 
 function schedulerTick(): void {
+  // 0) QUEUE HYGIENE — hourly purge of old terminal jobs (old-history rows; v2)
+  const gPurge = globalThis as unknown as { __flowPurgeAt?: number }
+  if (!gPurge.__flowPurgeAt || Date.now() - gPurge.__flowPurgeAt > 3_600_000) {
+    gPurge.__flowPurgeAt = Date.now()
+    q.purgeTerminalJobs()
+  }
+
   // 1) STALL WATCHDOG (default-engine jobs — pool jobs watch in-loop)
   const live = S.batch
   if (live?.jobId) {
@@ -3543,8 +3882,13 @@ function schedulerTick(): void {
         // job that has landed ZERO images this long after start is a dead
         // session — fail it honestly regardless of how "alive" it looks.
         const firstImageHardMs = Math.max(60_000, selNum('jobFirstImageHardMs', 300_000))
+        // seenTiles: tiles the wait has SEEN but not yet captured (slow but
+        // WORKING generation — live-observed: 1 img/40s on the real Flow, the
+        // rule killed the batch at 300s while fresh=2 ok=2 was visible).
+        const seenTiles = S.agentProgress?.get(live.jobId)?.seenTiles ?? 0
         if (
           q.doneCount(live.jobId) === 0 &&
+          seenTiles === 0 &&
           Date.now() - Math.max(row.created_at ?? 0, live.startedAt) > firstImageHardMs
         ) {
           abortAgentJobDead(
@@ -3602,6 +3946,18 @@ function schedulerTick(): void {
 /** Execute a queued job on the DEFAULT engine (persistent profile + live view). */
 async function runDefaultJob(row: q.QueueJobRow): Promise<void> {
   const active = S.activeJobUsers ?? new Set<string>()
+  // SINGLE-ENGINE MUTEX: the flag is set SYNCHRONOUSLY (before any await) so
+  // a concurrent claim (scheduler tick) + direct dispatch (enqueueForUser)
+  // can NEVER interleave two engine starts on the one shared page. The loser
+  // hands its job back to the queue — the scheduler reclaims it the moment
+  // the winner finishes.
+  if (S.engineBusy) {
+    q.setJobPhase(row.job_id, 'queued')
+    console.log('[flow-bridge] engine start REFUSED (mutex) — job requeued:', row.job_id.slice(0, 18))
+    return
+  }
+  S.engineBusy = true
+  try {
   // busy engine → hand the job back to the queue (the claim gate normally
   // prevents this; the guard survives hot-reload edge cases)
   if (S.batch && ['starting', 'submitting', 'collecting'].includes(S.batch.phase)) {
@@ -3642,6 +3998,9 @@ async function runDefaultJob(row: q.QueueJobRow): Promise<void> {
     await runBatch()
   } finally {
     active.delete('default')
+  }
+  } finally {
+    S.engineBusy = false // the single-engine mutex releases — the next job may start
   }
 }
 
@@ -3690,18 +4049,36 @@ function enqueueForUser(userId: string, clean: Array<{ id: string; prompt: strin
       (!liveRow || !['done', 'error', 'stalled', 'canceled'].includes(liveRow.phase))
     )
     if (mergeable && mergeableBatch) {
-      for (const it of clean) {
+      // CROSS-RUN ENGINE GUARD (same rule as enqueueBatch's queue guard):
+      // only items of the SAME image job (same task-id prefix) may join the
+      // LIVE engine batch. Live-observed while testing: a re-driven app run's
+      // batch grafted onto another run's live batch (+20 → 40 total) — the
+      // engine then generated the OTHER run's prompts too ("porani history").
+      const livePrefix = mergeableBatch.ids.length
+        ? mergeableBatch.ids[0].replace(/-[0-9]+$/, '')
+        : null
+      const joinable = clean.filter((it) => {
+        if (livePrefix && it.id.replace(/-[0-9]+$/, '') !== livePrefix) return false
         const t = S.tasks.get(it.id)
-        if (t && (t.status === 'queued' || t.status === 'running') && !mergeableBatch.ids.includes(it.id)) {
-          mergeableBatch.ids.push(it.id)
-        }
+        return t && (t.status === 'queued' || t.status === 'running') && !mergeableBatch.ids.includes(it.id)
+      })
+      for (const it of joinable) {
+        mergeableBatch.ids.push(it.id)
       }
-      mergeableBatch.deadline = Math.max(
-        mergeableBatch.deadline,
-        Math.min(Date.now() + 90_000 + 60_000 * clean.length, mergeableBatch.startedAt + selNum('batchMaxMs', 900_000))
-      )
-      mergeableBatch.terminalPolls = 0
-      console.log(`[flow-bridge] batch MERGE — +${clean.length} items → ${mergeableBatch.ids.length} total`)
+      if (joinable.length > 0) {
+        mergeableBatch.deadline = Math.max(
+          mergeableBatch.deadline,
+          Math.min(Date.now() + 90_000 + 60_000 * joinable.length, mergeableBatch.startedAt + selNum('batchMaxMs', 900_000))
+        )
+        mergeableBatch.terminalPolls = 0
+        console.log(`[flow-bridge] batch MERGE — +${joinable.length} items → ${mergeableBatch.ids.length} total (same run)`)
+      }
+      const refused = clean.length - joinable.length
+      if (refused > 0) {
+        console.warn(
+          `[flow-bridge] batch merge REFUSED for ${refused} cross-run item(s) — they wait in their own queue job (strict exactly-N batches, no old-history mixing)`
+        )
+      }
     } else if (!liveBatch) {
       const row = q.jobRow(r.jobId)
       if (row) void runDefaultJob(row).catch(() => {})
@@ -4721,6 +5098,11 @@ if (!S.served) {
   // the live engine's job untouched) ──
   const recovered = q.requeueInterruptedJobs(S.batch?.jobId ?? null)
   if (recovered > 0) console.log(`[flow-bridge] queue recovery — ${recovered} interrupted job(s) requeued`)
+
+  // ── QUEUE HYGIENE (owner rule 2026-09-08): old terminal jobs (the 1135
+  // dead items of previous runs) must not linger as "old history" — purge
+  // at boot and hourly from the scheduler. ──
+  q.purgeTerminalJobs()
 }
 // The scheduler starts on EVERY module evaluation (idempotent via
 // S.schedulerOn) — a hot reload must not leave it dead until the next cold

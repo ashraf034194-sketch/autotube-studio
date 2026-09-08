@@ -339,6 +339,11 @@ export async function bridgeV2Queue(): Promise<{
 export interface AgentConfigBridge {
   enabled: boolean
   projectUrl: string
+  /** Fresh Flow project per job (default true) — every batch runs in a
+   *  brand-new project so the agent conversation never carries old history
+   *  (the owner's "porani history" complaint: old prompts steering new
+   *  generations + old tiles being re-captured). */
+  freshProject: boolean
   batchSize: number
   model: string
   aspectRatio: string

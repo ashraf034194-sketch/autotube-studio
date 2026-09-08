@@ -17,6 +17,8 @@
   #status { margin-left: auto; font-size: 11px; color: #94a3b8; }
   main { flex: 1; overflow-y: auto; padding: 16px; }
   #feed { display: flex; flex-direction: column; gap: 14px; max-width: 720px; margin: 0 auto; }
+  .new-project { display: flex; align-items: center; justify-content: center; gap: 10px; max-width: 860px; margin: 18px auto 0; padding: 22px; border: 1px dashed #38bdf8; border-radius: 12px; color: #38bdf8; font-weight: 600; cursor: pointer; background: rgba(56,189,248,0.05); }
+  .new-project:hover { background: rgba(56,189,248,0.12); }
   .tile { border-radius: 12px; overflow: hidden; background: #0b1220; border: 1px solid #1f2b3d; }
   .tile img { display: block; width: 100%; height: auto; }
   .tile .cap { padding: 6px 10px; font-size: 11px; color: #94a3b8; }
@@ -50,6 +52,7 @@
   <div id="feed" role="feed" aria-label="Generated images"></div>
   <div id="listView" hidden>
     <h2 style="text-align:center;margin-top:8px;">Your projects</h2>
+    <div class="new-project" id="newProjectBtn" role="button" tabindex="0" aria-label="New project">+ New project</div>
     <div class="projects">
       <div class="project-card" data-project-url="/mock">
         <div class="thumb"></div>
@@ -106,6 +109,15 @@
     listView.hidden = false
     document.querySelector('.composer').style.display = 'none'
     document.querySelector('footer .hint').style.display = 'none'
+    // FRESH PROJECT (owner rule 2026-09-08): the "+ New project" control a
+    // signed-in user sees on Flow's home — the agent engine clicks it so
+    // every job starts a conversation with ZERO old history. Navigates to a
+    // brand-new (empty) mock project URL.
+    var freshSeq = 0
+    var npb = document.getElementById('newProjectBtn')
+    var openFresh = function () { location.href = '/mock?fresh=' + (++freshSeq) + '-' + Date.now().toString(36) }
+    npb.addEventListener('click', openFresh)
+    npb.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') openFresh() })
     document.querySelectorAll('.project-card').forEach(function (c) {
       c.addEventListener('click', function () { location.href = c.getAttribute('data-project-url') })
     })

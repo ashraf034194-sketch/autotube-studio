@@ -1,6 +1,7 @@
 {
   "enabled": true,
   "projectUrl": "https://flow.google.com/project/ef576136-322b-4e5a-955b-1513555f672f",
+  "freshProject": true,
   "batchSize": 20,
   "model": "Nano Banana 2 Lite",
   "aspectRatio": "16:9",

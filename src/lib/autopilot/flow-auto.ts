@@ -232,6 +232,24 @@ export async function startFlowAuto(
     finishing: false,
     slotAttempts: new Map<number, number>()
   }
+
+  // ── ONE LIVE ENGINE PER STUDIO (owner rule 2026-09-08: "flow agents
+  //  porani history use kar rahe hain") ── live-observed: an OLDER paused
+  //  run's engine kept firing its OLD prompts alongside the newest run —
+  //  two engines fought over the single Flow agent and the bridge's queue
+  //  interleaved their batches (old prompts regenerating). A new engine
+  //  start now stops every OTHER engine first: the newest run owns the
+  //  Flow agent, full stop.
+  for (const [otherId, other] of flowAutoRuns) {
+    if (otherId === autopilotId) continue
+    if (other.status === 'running' || other.status === 'starting') {
+      other.stopRequested = true
+      console.log(
+        `[flow-auto] stopping the OLDER image engine of run ${otherId} — one Flow agent engine at a time (no old-history mixing).`
+      )
+    }
+  }
+
   flowAutoRuns.set(autopilotId, run)
   log(run, `Engine started — ${run.total} slots, bridge mode "${run.mode}".`)
   void worker(run)
