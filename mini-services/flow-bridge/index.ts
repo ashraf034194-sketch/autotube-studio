@@ -240,6 +240,13 @@ interface BridgeState {
    *  with "Execution context destroyed", and both died with false
    *  "composer not found" errors). */
   engineBusy?: boolean
+  /** COOKIE-IMPORT LOCK: one import dance at a time — concurrent pastes
+   *  (double-click / retry) share ONE page and their gotos used to cancel
+   *  each other mid-flight (net::ERR_ABORTED). While set, the session
+   *  probe, idle CPU park and engine start all STAND DOWN so no background
+   *  navigator can abort the import's own navigation. */
+  importing?: boolean
+  importWaiters?: Array<() => void>
 }
 
 /** One per-user Chromium context in the multi-tenant pool (Task 35). */
@@ -288,6 +295,8 @@ if (S.agentSettingsDone === undefined) S.agentSettingsDone = false
 if (S.lastLoginDeathAt === undefined) S.lastLoginDeathAt = 0
 if (S.loginRevivedAt === undefined) S.loginRevivedAt = 0
 if (S.engineBusy === undefined) S.engineBusy = false
+if (S.importing === undefined) S.importing = false
+if (S.importWaiters === undefined) S.importWaiters = []
 
 // Mode persistence (Task 35): a cold restart must not forget the operator's
 // simulation switch — otherwise a recovered sim job would launch real
@@ -836,6 +845,13 @@ async function screenshot(): Promise<Buffer | null> {
  */
 async function healBlockedProfile(force = false): Promise<void> {
   if (S.healing) return
+  // A cookie import in flight may be reviving the session RIGHT NOW —
+  // wiping the profile mid-dance aborts its navigation (net::ERR_ABORTED)
+  // and destroys the fresh cookies. Defer: the next block detection re-heals.
+  if (S.importing) {
+    console.warn('[flow-bridge] profile heal deferred — a cookie import is in flight')
+    return
+  }
   if (!force && Date.now() - S.lastHeal < 120_000) return
   if (!force && S.healCount >= 3) {
     S.lastError =
@@ -991,6 +1007,7 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
     !S.batch &&
     !S.workerBusy &&
     !S.activeId &&
+    !S.importing &&
     fs.existsSync(SESSION_COOKIES_PATH)
   ) {
     S.lastSessionProbe = Date.now()
@@ -1115,6 +1132,7 @@ async function buildStatusPayload(): Promise<Record<string, unknown>> {
     !S.batch &&
     !S.workerBusy &&
     !S.activeId &&
+    !S.importing &&
     S.page &&
     Date.now() - (S.lastUserNav ?? 0) > 90_000
   ) {
@@ -1268,28 +1286,78 @@ async function syncSessionCookiesIfHealthy(): Promise<void> {
   }
 }
 
+/** IMPORT-NAV ARMOR: the shared page has several background navigators
+ *  (session probe, idle CPU park, engine start, live-view control) — any
+ *  concurrent Page.navigate CANCELS the in-flight one (Chromium answers
+ *  net::ERR_ABORTED; the owner hit exactly this on the cookie import). The
+ *  import flags itself (S.importing) so the known navigators stand down, and
+ *  this armor retries the transient aborts anyway — a stray navigation can
+ *  no longer kill the cookie dance. */
+async function gotoSturdy(page: Page, url: string, timeoutMs: number, label: string): Promise<void> {
+  const maxAttempts = 3
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await withTimeout(
+        page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs }),
+        timeoutMs + 15_000,
+        label
+      )
+      return
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      // Only CANCELLATION-class failures retry — a genuine timeout or a dead
+      // target stays an error (the withTimeout label keeps it honest).
+      const aborted = /ERR_ABORTED|ERR_NETWORK_CHANGED|ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|net::ERR_/i.test(msg)
+      if (!aborted || attempt >= maxAttempts) throw err
+      console.warn(
+        `[flow-bridge] ${label} was aborted mid-flight (${msg.slice(0, 90)}) — retrying (${maxAttempts - attempt} left)`
+      )
+      await sleep(1200 * attempt)
+    }
+  }
+}
+
+/** One import dance at a time (double-paste protection): a second paste
+ *  WAITS for the first to finish, then runs with its own (fresher) cookies. */
+async function acquireImportLock(): Promise<void> {
+  if (!S.importing) {
+    S.importing = true
+    return
+  }
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, 90_000) // bounded wait — never a hung request
+    ;(S.importWaiters ??= []).push(() => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+  S.importing = true // handed off — stays locked until the last dancer leaves
+}
+
+function releaseImportLock(): void {
+  const next = S.importWaiters?.shift()
+  if (next) next()
+  else S.importing = false
+}
+
 /** POST /api/cookies — the cookie-transfer dance (see the section header). */
 async function importCookies(mapped: PwCookie[]): Promise<Response> {
+  await acquireImportLock()
   try {
     await withTimeout(ensureBrowser(), 90_000, 'browser launch for the cookie import')
     if (!S.page || !S.context) return json({ ok: false, error: S.lastError || 'Browser is not running.' }, 503)
+    // The idle CPU park stands down while S.importing is set, and this refresh
+    // keeps it down for the 90s window even for a hot-reloaded older flag.
+    S.lastUserNav = Date.now()
 
     // b. Land on Flow first so the cookie jar is in Google territory.
-    await withTimeout(
-      S.page.goto('https://flow.google.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }),
-      60_000,
-      'opening flow.google.com for the cookie import'
-    )
+    await gotoSturdy(S.page, 'https://flow.google.com/', 45_000, 'opening flow.google.com for the cookie import')
     // c. Drop any old/dead Google cookies from earlier attempts.
     await withTimeout(clearGoogleCookies(), 15_000, 'clearing old Google cookies')
     // d. Inject the fresh export.
     await withTimeout(S.context.addCookies(mapped), 15_000, 'injecting the cookie export')
     // e. Activate them on www.google.com and let the account chip render.
-    await withTimeout(
-      S.page.goto('https://www.google.com/', { waitUntil: 'domcontentloaded', timeout: 30_000 }),
-      45_000,
-      'activating the cookies on google.com'
-    )
+    await gotoSturdy(S.page, 'https://www.google.com/', 30_000, 'activating the cookies on google.com')
     await sleep(2500)
 
     // f. Logged in? Look for the account email chip / Sign out / Google Account.
@@ -1318,12 +1386,10 @@ async function importCookies(mapped: PwCookie[]): Promise<Response> {
       markLoginRevived() // fresh cookies = the death proof is obsolete
       console.log('[flow-bridge] cookie transfer SUCCEEDED — logged in as', email ?? '(account chip)')
       try {
-        await withTimeout(
-          S.page.goto(selStr('flowProjectUrl', 'https://flow.google.com/project/ef576136-322b-4e5a-955b-1513555f672f'), {
-            waitUntil: 'domcontentloaded',
-            timeout: 30_000
-          }),
-          40_000,
+        await gotoSturdy(
+          S.page,
+          selStr('flowProjectUrl', 'https://flow.google.com/project/ef576136-322b-4e5a-955b-1513555f672f'),
+          30_000,
           'opening the Flow project'
         )
       } catch {
@@ -1368,6 +1434,11 @@ async function importCookies(mapped: PwCookie[]): Promise<Response> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     return json({ ok: false, error: `Cookie import failed: ${msg.slice(0, 200)}` }, 500)
+  } finally {
+    // Keep the page "recently user-navigated" so the idle CPU park does not
+    // blank the very page the user is about to check in the live view.
+    S.lastUserNav = Date.now()
+    releaseImportLock()
   }
 }
 
@@ -3929,6 +4000,10 @@ function schedulerTick(): void {
     }
   }
 
+  // 3b) IMPORT DEFER — while a cookie import dances on the shared page, its
+  //     navigation must never be aborted by an engine start; jobs stay queued
+  //     and are claimed the moment the import finishes.
+  if (S.importing) return
   const claim = q.claimNextJob(active)
   if (!claim) return
   active.add(claim.user_id)
@@ -3951,9 +4026,14 @@ async function runDefaultJob(row: q.QueueJobRow): Promise<void> {
   // can NEVER interleave two engine starts on the one shared page. The loser
   // hands its job back to the queue — the scheduler reclaims it the moment
   // the winner finishes.
-  if (S.engineBusy) {
+  if (S.engineBusy || S.importing) {
     q.setJobPhase(row.job_id, 'queued')
-    console.log('[flow-bridge] engine start REFUSED (mutex) — job requeued:', row.job_id.slice(0, 18))
+    console.log(
+      S.importing
+        ? '[flow-bridge] engine start DEFERRED — a cookie import is in flight; job requeued:'
+        : '[flow-bridge] engine start REFUSED (mutex) — job requeued:',
+      row.job_id.slice(0, 18)
+    )
     return
   }
   S.engineBusy = true

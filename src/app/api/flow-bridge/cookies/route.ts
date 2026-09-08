@@ -106,7 +106,10 @@ export async function POST(req: NextRequest) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ cookies }),
-        signal: AbortSignal.timeout(90000)
+        // 150s: the bridge dance (import + verification) is 15–60s, and the
+        // abort-retry armor can add a few seconds — never cut a healthy
+        // import off mid-flight (the POST already answered instantly).
+        signal: AbortSignal.timeout(150000)
       })
       const j = await res.json().catch(() => ({}) as Record<string, unknown>)
       if (res.ok && j.ok) {
