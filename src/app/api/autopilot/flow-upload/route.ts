@@ -41,7 +41,7 @@ const MAX_FILE_BYTES = 25 * 1024 * 1024 // 25 MB per image — Imagen exports ar
  *  lockstep. */
 export function mirrorToAutopilot(
   job: AutopilotJobInternal,
-  via: 'manual' | 'bridge' | 'search' = 'manual'
+  via: 'manual' | 'bridge' | 'search' | 'veo' = 'manual'
 ): void {
   const imageJob = job.live.images.jobId ? getFlowImageJob(job.live.images.jobId) : undefined
   if (!imageJob) return
@@ -72,6 +72,8 @@ export function mirrorToAutopilot(
         ? ` (${imageJob.targetWidth}×${imageJob.targetHeight})`
         : ''
     detail = `Google Images fetch — ${imageJob.completed}/${imageJob.total} real photos downloaded & normalized${size}.`
+  } else if (via === 'veo') {
+    detail = `VEO API generation — ${imageJob.completed}/${imageJob.total} images generated directly through the Google AI API.`
   } else if (via === 'bridge') {
     detail = `Flow Bridge auto-generation — ${imageJob.completed}/${imageJob.total} images generated in the real Google Flow.`
   } else {

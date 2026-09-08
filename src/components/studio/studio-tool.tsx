@@ -854,6 +854,10 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
             {/* Google Flow Agent engine settings (Task 39) — the bridge's
                 batch automation knobs, shown only while no run is live. */}
             {!runId && settings.imageSource === 'flow' && <AgentSettingsCard />}
+            {/* VEO API — direct image generation (owner 2026-10: key slot
+                kept empty until they paste one; until then the Flow bridge
+                keeps generating). */}
+            {!runId && settings.imageSource === 'flow' && <VeoSettingsCard />}
             {/* Script card */}
             <motion.div
               initial={{ opacity: 0, y: 12 }}
@@ -2637,6 +2641,314 @@ export function AgentSettingsCard() {
                   <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   Flow Bridge is offline right now — settings will save once it’s back.
                 </p>
+              )}
+            </>
+          )}
+        </CardContent>
+      </Card>
+    </motion.div>
+  )
+}
+
+// ─── VeoSettingsCard — VEO API direct image generation (owner 2026-10) ──────
+//
+// "VEO ki integration images generation k liye — API key bad ma add karen
+// gy." The key slot is EMPTY by design: until the owner pastes a Google AI
+// Studio key, everything keeps generating through the connected Flow bridge.
+// The moment a valid key lands (Save & Test proves it with one real
+// generation), the engine switches to the VEO API — no browser, no login.
+
+interface VeoFormState {
+  keyInput: string
+  model: string
+  enabled: boolean
+}
+
+interface VeoStatusClient {
+  hasKey: boolean
+  keyMasked: string | null
+  model: string
+  enabled: boolean
+  active: boolean
+}
+
+export function VeoSettingsCard() {
+  const { toast } = useToast()
+  const [form, setForm] = useState<VeoFormState>({ keyInput: '', model: 'gemini-2.5-flash-image', enabled: true })
+  const [status, setStatus] = useState<VeoStatusClient | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<{ ok: boolean; latencyMs?: number; bytes?: number; error?: string } | null>(null)
+
+  // Load the live VEO status on mount (masked — the raw key never reaches
+  // the browser). A short skeleton floor keeps fast local reads from
+  // flashing the defaults.
+  useEffect(() => {
+    let alive = true
+    const startedAt = Date.now()
+    void (async () => {
+      let st: VeoStatusClient | null = null
+      try {
+        const res = await fetch('/api/veo', { cache: 'no-store' })
+        const json = (await res.json().catch(() => ({}))) as { ok?: boolean } & VeoStatusClient
+        if (res.ok && json.ok) st = json
+      } catch {
+        st = null
+      }
+      const waitMs = Math.max(0, 400 - (Date.now() - startedAt))
+      await new Promise((r) => setTimeout(r, waitMs))
+      if (!alive) return
+      if (st) {
+        setStatus(st)
+        setForm((prev) => ({ ...prev, model: st!.model, enabled: st!.enabled, keyInput: '' }))
+      }
+      setLoading(false)
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const save = useCallback(
+    async (test: boolean) => {
+      if (loading) return
+      setSaving(true)
+      if (test) setTesting(true)
+      try {
+        const res = await fetch('/api/veo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            // Empty input = keep the existing key (never an accidental clear).
+            ...(form.keyInput.trim() ? { apiKey: form.keyInput.trim() } : {}),
+            model: form.model.trim(),
+            enabled: form.enabled,
+            ...(test ? { test: true } : {})
+          })
+        })
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean
+          error?: string
+          test?: { ok: boolean; latencyMs?: number; bytes?: number; error?: string }
+        } & VeoStatusClient
+        if (!res.ok || !json.ok) {
+          throw new Error(json.error || `The server returned an unexpected response (status ${res.status}).`)
+        }
+        setStatus({ hasKey: json.hasKey, keyMasked: json.keyMasked, model: json.model, enabled: json.enabled, active: json.active })
+        setForm((prev) => ({ ...prev, keyInput: '', model: json.model, enabled: json.enabled }))
+        if (test) {
+          setTestResult(json.test ?? null)
+          if (json.test?.ok) {
+            toast({ title: 'VEO API key works', description: `Test image generated in ${Math.round((json.test.latencyMs ?? 0) / 100) / 10}s.` })
+          } else {
+            toast({ title: 'VEO API test failed', description: (json.test?.error ?? '').slice(0, 160), variant: 'destructive' })
+          }
+        } else {
+          setTestResult(null)
+          toast({ title: 'VEO API settings saved' })
+        }
+      } catch (err) {
+        toast({
+          variant: 'destructive',
+          title: 'Save failed',
+          description: err instanceof Error ? err.message : 'Saving the VEO API settings failed.'
+        })
+      } finally {
+        setSaving(false)
+        setTesting(false)
+      }
+    },
+    [form, loading, toast]
+  )
+
+  const removeKey = useCallback(async () => {
+    try {
+      const res = await fetch('/api/veo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: '' })
+      })
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean } & VeoStatusClient
+      if (!res.ok || !json.ok) throw new Error('Could not remove the key.')
+      setStatus({ hasKey: json.hasKey, keyMasked: json.keyMasked, model: json.model, enabled: json.enabled, active: json.active })
+      setTestResult(null)
+      toast({ title: 'VEO API key removed', description: 'Generation falls back to the Flow bridge.' })
+    } catch (err) {
+      toast({
+        variant: 'destructive',
+        title: 'Remove failed',
+        description: err instanceof Error ? err.message : 'Removing the key failed.'
+      })
+    }
+  }, [toast])
+
+  return (
+    <motion.div initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.35, delay: 0.16 }}>
+      <Card className="backdrop-blur-sm">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
+            <Zap className="h-4 w-4 shrink-0 text-neon" aria-hidden="true" />
+            VEO API — direct image generation
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                !loading && status?.active
+                  ? 'border-neon/30 bg-neon/10 text-neon'
+                  : 'border-border bg-muted/60 text-muted-foreground'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 rounded-full ${!loading && status?.active ? 'bg-neon' : 'bg-amber-500/80'}`}
+              />
+              {loading ? 'loading…' : status?.active ? 'active' : 'key pending'}
+            </span>
+          </CardTitle>
+          <CardDescription className="text-xs">
+            Google AI (Gemini) image model — generates every image directly through the API. No
+            browser, no login, no cookie reconnects.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4 pt-2">
+          {loading ? (
+            <div className="space-y-3" role="status" aria-label="Loading VEO API settings">
+              <Skeleton className="h-[74px] w-full" />
+              <Skeleton className="h-[72px] w-full" />
+              <Skeleton className="h-11 w-44" />
+            </div>
+          ) : (
+            <>
+              {/* The key slot — empty BY DESIGN until the owner adds the key */}
+              <div className="space-y-2">
+                <Label htmlFor="veo-api-key" className="text-sm">
+                  API key
+                </Label>
+                <Input
+                  id="veo-api-key"
+                  type="password"
+                  autoComplete="off"
+                  value={form.keyInput}
+                  onChange={(e) => setForm((prev) => ({ ...prev, keyInput: e.target.value }))}
+                  placeholder={
+                    status?.hasKey
+                      ? `Saved: ${status.keyMasked} — paste a new key to replace it`
+                      : 'AIza… — paste your Google AI Studio key here (aap baad mein add karen ge)'
+                  }
+                  disabled={saving || testing}
+                  aria-label="VEO API key"
+                  className="font-mono text-xs"
+                />
+                <p className="text-[10px] leading-relaxed text-muted-foreground">
+                  {status?.hasKey
+                    ? 'Get a fresh key from aistudio.google.com → Get API key (free tier works).'
+                    : 'Pending — until a key is saved, images keep generating through the connected Flow bridge. Get one at aistudio.google.com → “Get API key” (free tier works).'}
+                </p>
+              </div>
+
+              {/* Model + enabled */}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="veo-model" className="text-sm">
+                    Model
+                  </Label>
+                  <Input
+                    id="veo-model"
+                    value={form.model}
+                    onChange={(e) => setForm((prev) => ({ ...prev, model: e.target.value }))}
+                    disabled={saving || testing}
+                    aria-label="VEO image model id"
+                    className="font-mono text-xs"
+                  />
+                  <p className="text-[10px] leading-relaxed text-muted-foreground">
+                    Default gemini-2.5-flash-image — the still-image model (Veo itself is video-only).
+                  </p>
+                </div>
+                <div className="flex items-start justify-between gap-3 rounded-lg border border-border/60 bg-muted/30 px-3 py-3">
+                  <div className="min-w-0">
+                    <Label htmlFor="veo-enabled" className="text-sm">
+                      Use VEO first
+                    </Label>
+                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                      On: the API generates. Off: always the Flow bridge.
+                    </p>
+                  </div>
+                  <Switch
+                    id="veo-enabled"
+                    checked={form.enabled}
+                    onCheckedChange={(v) => setForm((prev) => ({ ...prev, enabled: v }))}
+                    disabled={saving || testing}
+                    aria-label="Toggle VEO API generation"
+                  />
+                </div>
+              </div>
+
+              {/* Actions */}
+              <div className="flex flex-wrap items-center gap-3">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => void save(false)}
+                  disabled={saving || testing}
+                  className="h-11 min-w-[130px] bg-primary text-primary-foreground hover:bg-primary/90"
+                  aria-label="Save the VEO API settings"
+                >
+                  {saving && !testing ? (
+                    <Loader2 className="mr-1.5 h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <BadgeCheck className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                  )}
+                  {saving && !testing ? 'Saving…' : 'Save'}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void save(true)}
+                  disabled={saving || testing || (!form.keyInput.trim() && !status?.hasKey)}
+                  className="h-11 min-w-[150px]"
+                  aria-label="Save and test the VEO API key with one real generation"
+                >
+                  {testing ? (
+                    <Loader2 className="mr-1.5 h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Key className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                  )}
+                  {testing ? 'Testing (one image)…' : 'Save & test key'}
+                </Button>
+                {status?.hasKey && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => void removeKey()}
+                    disabled={saving || testing}
+                    className="h-11"
+                    aria-label="Remove the saved VEO API key"
+                  >
+                    Remove key
+                  </Button>
+                )}
+              </div>
+
+              {/* Test result — honest, with Google's own words on failure */}
+              {testResult && (
+                <div
+                  role="status"
+                  className={`rounded-md border px-3 py-2 text-xs leading-relaxed ${
+                    testResult.ok
+                      ? 'border-neon/30 bg-neon/[0.06] text-neon'
+                      : 'border-destructive/30 bg-destructive/[0.06] text-destructive'
+                  }`}
+                >
+                  {testResult.ok ? (
+                    <>
+                      Key works — test image generated in {Math.round((testResult.latencyMs ?? 0) / 100) / 10}s (
+                      {Math.round((testResult.bytes ?? 0) / 1024)} KB). Every run now generates through the VEO API.
+                    </>
+                  ) : (
+                    testResult.error
+                  )}
+                </div>
               )}
             </>
           )}

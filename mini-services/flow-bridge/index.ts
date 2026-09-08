@@ -1000,7 +1000,11 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
   // when the SAVED cookie-transfer session is alive — the app then shows
   // "AI studio paused" although generation would work. One honest navigation
   // per minute (never mid-generation) resolves it: a live session lands on
-  // the project page, a dead one bounces to /about.
+  // the signed-in HOME, a dead one bounces to /about.
+  // FRESH-OPEN PROBE (owner rule 2026-10: "hur bar jub ma isko open karo to
+  // yeh fresh open ho na k porany projects k sath") — the probe NEVER opens
+  // the configured old project; it touches the Flow HOME only. The /about
+  // bounce is identical from either URL, so the classification stays honest.
   if (
     value === 'unknown' &&
     Date.now() - (S.lastSessionProbe ?? 0) > 60_000 &&
@@ -1011,46 +1015,44 @@ async function loginState(): Promise<'unknown' | 'needs-login' | 'ready'> {
     fs.existsSync(SESSION_COOKIES_PATH)
   ) {
     S.lastSessionProbe = Date.now()
-    const projectUrl = selStr('flowProjectUrl', '')
-    if (projectUrl) {
-      try {
-        await withTimeout(
-          S.page.goto(projectUrl, { waitUntil: 'domcontentloaded', timeout: 20_000 }),
-          25_000,
-          'session probe (saved session + unknown login state)'
-        )
-        // Let Google's client-side bounce settle — a DEAD session redirects
-        // to /about (or accounts.google.com) 0.5-2s AFTER domcontentloaded,
-        // so classifying immediately false-positives 'ready' (live-observed).
-        await sleep(1800)
-        const url2 = S.page?.url() ?? ''
-        if (url2.includes('accounts.google.com')) {
-          value = 'needs-login'
-          console.log('[flow-bridge] session probe: bounced to Google sign-in — session is DEAD')
-        } else if (url2.includes('flow.google.com/project')) {
-          value = 'ready'
-          console.log('[flow-bridge] session probe: saved session is LIVE (project page reached)')
-        } else if (url2.includes('flow.google.com/about')) {
-          value = 'needs-login'
-          console.log('[flow-bridge] session probe: saved session is DEAD (bounced to /about)')
-        }
-        // IDLE CPU PARK: marketing pages burn ~75% CPU while sitting idle.
-        // A dead session has nothing to show — park on about:blank (zero CPU)
-        // until the user reconnects or a batch navigates.
-        if (value === 'needs-login') {
-          try {
-            await withTimeout(
-              S.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 10_000 }),
-              12_000,
-              'idle park after dead-session probe'
-            )
-          } catch {
-            /* best effort */
-          }
-        }
-      } catch {
-        /* probe is best-effort — the cached 'unknown' stands */
+    const probeUrl = selStr('flowAppUrl', 'https://flow.google.com/')
+    try {
+      await withTimeout(
+        S.page.goto(probeUrl, { waitUntil: 'domcontentloaded', timeout: 20_000 }),
+        25_000,
+        'session probe (saved session + unknown login state)'
+      )
+      // Let Google's client-side bounce settle — a DEAD session redirects
+      // to /about (or accounts.google.com) 0.5-2s AFTER domcontentloaded,
+      // so classifying immediately false-positives 'ready' (live-observed).
+      await sleep(1800)
+      const url2 = S.page?.url() ?? ''
+      if (url2.includes('accounts.google.com')) {
+        value = 'needs-login'
+        console.log('[flow-bridge] session probe: bounced to Google sign-in — session is DEAD')
+      } else if (url2.includes('flow.google.com/about')) {
+        value = 'needs-login'
+        console.log('[flow-bridge] session probe: saved session is DEAD (bounced to /about)')
+      } else if (url2.includes('flow.google.com')) {
+        value = 'ready'
+        console.log('[flow-bridge] session probe: saved session is LIVE (fresh Flow home reached)')
       }
+      // IDLE CPU PARK: marketing pages burn ~75% CPU while sitting idle.
+      // A dead session has nothing to show — park on about:blank (zero CPU)
+      // until the user reconnects or a batch navigates.
+      if (value === 'needs-login') {
+        try {
+          await withTimeout(
+            S.page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: 10_000 }),
+            12_000,
+            'idle park after dead-session probe'
+          )
+        } catch {
+          /* best effort */
+        }
+      }
+    } catch {
+      /* probe is best-effort — the cached 'unknown' stands */
     }
   }
 
@@ -1386,14 +1388,18 @@ async function importCookies(mapped: PwCookie[]): Promise<Response> {
       markLoginRevived() // fresh cookies = the death proof is obsolete
       console.log('[flow-bridge] cookie transfer SUCCEEDED — logged in as', email ?? '(account chip)')
       try {
+        // FRESH OPEN (owner rule 2026-10: "hur bar jub ma isko open karo to
+        // yeh fresh open ho na k porany projects k sath") — the connect hop
+        // lands on the Flow HOME, never the old saved project. Batches create
+        // their own brand-new projects (freshProject per batch).
         await gotoSturdy(
           S.page,
-          selStr('flowProjectUrl', 'https://flow.google.com/project/ef576136-322b-4e5a-955b-1513555f672f'),
+          selStr('flowAppUrl', 'https://flow.google.com/'),
           30_000,
-          'opening the Flow project'
+          'opening Flow fresh (home)'
         )
       } catch {
-        /* non-fatal — the cookies are the win, the project hop is a bonus */
+        /* non-fatal — the cookies are the win, the fresh hop is a bonus */
       }
       return json({ ok: true, loginState: 'ready', email })
     }

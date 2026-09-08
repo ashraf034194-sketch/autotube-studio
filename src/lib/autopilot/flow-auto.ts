@@ -26,6 +26,7 @@ import { getFlowSettings } from '@/lib/flow-settings'
 import { extractKeywordPairs } from '@/lib/keywords-local'
 import { STAGE_LABELS_SEARCH } from '@/lib/autopilot/types'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
+import { veoGenerateImage, veoStatus, VeoError } from '@/lib/veo'
 import {
   callRoute,
   getAutopilotJob,
@@ -66,7 +67,9 @@ export interface FlowAutoRun {
   autopilotId: string
   imageJobId: string
   status: FlowAutoStatus
-  mode: 'real' | 'simulation' | 'unknown'
+  /** 'veo' = the VEO/Gemini API path (direct generation, no Flow browser).
+   *  The classic bridge modes stay: 'real' | 'simulation' | 'unknown'. */
+  mode: 'real' | 'simulation' | 'unknown' | 'veo'
   total: number
   doneCount: number
   failedCount: number
@@ -209,24 +212,34 @@ export async function startFlowAuto(
     }
   }
 
-  const status = await getBridgeStatus()
-  if (!status.ok || status.offline) {
-    return {
-      ok: false,
-      error:
-        'Flow Bridge is offline — run `bun run dev` inside mini-services/flow-bridge (this machine), or use the manual handoff below.'
+  // ── VEO API PATH (owner request 2026-10: "VEO ki integration images
+  // generation k liye — API key bad ma add karen gy") ──
+  // When a VEO/Gemini API key is configured (db/veo-config.json), images
+  // generate DIRECTLY through the API — the Flow bridge (browser, Google
+  // login, cookie dance) is not needed at all. No key yet → the classic
+  // bridge gates below apply completely unchanged.
+  const veo = veoStatus()
+  let status: Awaited<ReturnType<typeof getBridgeStatus>> | null = null
+  if (!veo.active) {
+    status = await getBridgeStatus()
+    if (!status.ok || status.offline) {
+      return {
+        ok: false,
+        error:
+          'Flow Bridge is offline — run `bun run dev` inside mini-services/flow-bridge (this machine), or use the manual handoff below.'
+      }
     }
-  }
 
-  // LOGIN GATE (strict AI mode): a bridge that is UP but not logged
-  // into Google Flow must NOT grind through per-slot failures — reject
-  // here so the callers keep the run HONESTLY PAUSED for the one-time
-  // Google Flow connection. Simulation mode needs no login.
-  if ((status.mode ?? 'real') !== 'simulation' && status.loginState !== 'ready') {
-    return {
-      ok: false,
-      error:
-        'Google login required — the AI studio is not connected right now. Connect Google Flow once (about 2 minutes) and this run resumes automatically. Strict AI mode: real photos are never substituted.'
+    // LOGIN GATE (strict AI mode): a bridge that is UP but not logged
+    // into Google Flow must NOT grind through per-slot failures — reject
+    // here so the callers keep the run HONESTLY PAUSED for the one-time
+    // Google Flow connection. Simulation mode needs no login.
+    if ((status.mode ?? 'real') !== 'simulation' && status.loginState !== 'ready') {
+      return {
+        ok: false,
+        error:
+          'Google login required — the AI studio is not connected right now. Connect Google Flow once (about 2 minutes) and this run resumes automatically. Strict AI mode: real photos are never substituted.'
+      }
     }
   }
 
@@ -234,7 +247,7 @@ export async function startFlowAuto(
     autopilotId,
     imageJobId: job.live.images.jobId,
     status: 'starting',
-    mode: status.mode ?? 'unknown',
+    mode: veo.active ? 'veo' : (status?.mode ?? 'unknown'),
     total: imageJob.total,
     doneCount: 0,
     failedCount: 0,
@@ -686,6 +699,227 @@ async function startBatchEngine(
   return !refused
 }
 
+/**
+ * VEO API ENGINE (owner request 2026-10: "VEO ki integration images
+ * generation k liye") — the DIRECT generation path.
+ *
+ * When a VEO/Gemini API key is configured (db/veo-config.json), Rex
+ * generates through the API instead of driving the Flow browser: no login,
+ * no cookie dance, no Agent-mode clicking. The owner's batch narrative is
+ * preserved exactly — Ava hands Rex ONE batch of prompts (same batch size
+ * knob), images land in the slots as they arrive (save → mirror → log), Rex
+ * announces "Batch N complete — X/Y images received (VEO API)", failed
+ * images rejoin the next batch (hard retry), and a slot that keeps failing
+ * is marked honestly after its 3-round budget.
+ *
+ * Returns true when the VEO path owned the run (win, partial or honest
+ * error), false when the key is fatally broken AND a working Flow bridge
+ * session exists — the caller then falls back to the classic paths.
+ */
+async function startVeoEngine(
+  run: FlowAutoRun,
+  imageJob: NonNullable<ReturnType<typeof getFlowImageJob>>,
+  pendingSlots: Array<{ index: number }>
+): Promise<boolean> {
+  const st = veoStatus()
+  if (!st.active) return false
+
+  // Same batch size knob as the Flow agent (single source of truth). An
+  // offline bridge simply means the default 20.
+  let size = 20
+  try {
+    const cfg = await bridgeAgentConfigGet()
+    if (cfg.ok && cfg.config && Number.isFinite(cfg.config.batchSize)) {
+      size = Math.min(100, Math.max(1, Math.round(cfg.config.batchSize)))
+    }
+  } catch {
+    /* bridge unreachable — VEO runs fine without it */
+  }
+
+  const queue: Array<{ index: number }> = pendingSlots.map((s) => ({ index: s.index }))
+  const initialBatches = Math.max(1, Math.ceil(queue.length / size))
+  const CONCURRENCY = 6 // parallel API calls inside one batch
+  let batchNo = 0
+  let consecutiveZero = 0
+
+  log(
+    run,
+    `VEO API active (${st.model}) — ${queue.length} image${queue.length === 1 ? '' : 's'} generate directly, no Flow browser needed.`
+  )
+
+  while (queue.length > 0) {
+    if (run.stopRequested) break
+    const ctx = runContext(run)
+    if (!ctx) break
+    const { imageJob: ij, job } = ctx
+
+    // STALE-WATCHER GUARD (same rule as the batch engine).
+    if (flowAutoRuns.get(run.autopilotId) !== run) {
+      log(run, 'A newer engine instance took over this run — old VEO engine stops.')
+      return true
+    }
+
+    // ── Ava hands Rex EXACTLY ONE batch ──
+    const batchSlots = queue.splice(0, size)
+    batchNo++
+    const items = batchSlots
+      .map((slot) => ({
+        index: slot.index,
+        prompt: ij.prompts[slot.index] ?? ''
+      }))
+      .filter((it) => it.prompt.length > 0)
+    if (items.length === 0) {
+      for (const slot of batchSlots) {
+        const s = ij.slots.find((x) => x.index === slot.index)
+        if (s && s.status === 'pending') {
+          s.status = 'error'
+          s.error = 'No prompt was written for this slot.'
+        }
+      }
+      continue
+    }
+
+    const retryTag = batchNo > initialBatches ? ' (retry round)' : ''
+    log(
+      run,
+      `Ava → Rex: Batch ${batchNo}/${initialBatches}${retryTag} — ${items.length} prompt${items.length === 1 ? '' : 's'} to the VEO API (${st.model}).`
+    )
+    logOfficeEvent(
+      job,
+      'images',
+      'handoff',
+      `Ava → Rex: batch ${batchNo}/${initialBatches} — ${items.length} prompt${items.length === 1 ? '' : 's'} handed to Rex (VEO API ${st.model}, exactly ${items.length} image${items.length === 1 ? '' : 's'}).`
+    )
+
+    run.currentSlot = null
+    run.currentPrompt = null
+
+    // ── Rex generates the batch (parallel pool, one image per slot) ──
+    let received = 0
+    let fatalMsg: string | null = null
+    let nextIdx = 0
+    const pool = Array.from({ length: Math.min(CONCURRENCY, items.length) }, async () => {
+      for (;;) {
+        if (fatalMsg || run.stopRequested) return
+        const i = nextIdx++
+        if (i >= items.length) return
+        const it = items[i]
+        run.currentSlot = it.index
+        let landed = false
+        for (let attempt = 1; attempt <= 2 && !landed && !fatalMsg; attempt++) {
+          try {
+            const img = await veoGenerateImage(it.prompt)
+            const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+            if (!jobNow || jobNow.status !== 'awaiting_images') return // run moved on
+            const save = await saveFlowImage(
+              run.imageJobId,
+              it.index,
+              img.bytes,
+              `veo-${it.index + 1}.png`
+            )
+            if (save.ok) {
+              landed = true
+              received++
+              run.doneCount++
+              mirrorToAutopilot(jobNow, 'veo')
+              log(run, `Slot ${it.index + 1}/${run.total} — VEO API image generated and saved.`)
+            } else {
+              run.failedCount++
+              run.lastError = save.error || 'Saving the image failed.'
+              log(run, `Slot ${it.index + 1}: save failed — ${run.lastError}`)
+            }
+          } catch (err) {
+            if (err instanceof VeoError && err.fatal) {
+              fatalMsg = err.message
+              return
+            }
+            const msg = err instanceof Error ? err.message : String(err)
+            if (attempt >= 2) {
+              run.failedCount++
+              run.lastError = msg
+              log(run, `Slot ${it.index + 1}: VEO API failed — ${msg.slice(0, 180)}`)
+            } else {
+              await sleep(2500) // transient blip (network/quota) — one retry
+            }
+          }
+        }
+        if (!landed) budgetSlotFailure(run, ij, it.index)
+      }
+    })
+    await Promise.all(pool)
+    run.currentSlot = null
+    run.currentPrompt = null
+
+    // ── FATAL KEY/MODEL ERROR — honest decision ──
+    if (fatalMsg) {
+      const bridge = await getBridgeStatus()
+      if (
+        bridge.ok &&
+        !bridge.offline &&
+        ((bridge.mode ?? 'real') === 'simulation' || bridge.loginState === 'ready')
+      ) {
+        log(
+          run,
+          `VEO API key problem — ${fatalMsg.slice(0, 160)} — falling back to the Flow bridge path for the remaining slots.`
+        )
+        return false // the classic paths take over honestly
+      }
+      run.status = 'error'
+      run.lastError = `VEO API: ${fatalMsg.slice(0, 200)}`
+      log(run, run.lastError)
+      logOfficeEvent(
+        job,
+        'images',
+        'error',
+        `VEO API generation failed — ${fatalMsg.slice(0, 180)} (fix the key in the VEO API settings, or connect Google Flow and rerun).`
+      )
+      job.live.images.currentLabel = 'VEO API error — run paused for AI images (strict AI mode)'.slice(0, 240)
+      return true
+    }
+
+    const unresolved = items.filter((it) => {
+      const slot = ij.slots.find((s) => s.index === it.index)
+      return !slot || slot.status === 'pending'
+    })
+    log(
+      run,
+      `Rex: Batch ${batchNo} complete — ${received}/${items.length} images received via the VEO API${unresolved.length > 0 ? `, ${unresolved.length} requeued for regeneration` : ''}.`
+    )
+    logOfficeEvent(
+      job,
+      'images',
+      'done',
+      `Rex: batch ${batchNo} complete — ${received}/${items.length} images received (VEO API)${unresolved.length > 0 ? `, ${unresolved.length} requeued` : ''}.`
+    )
+
+    // HARD RETRY (owner rule): unresolved slots rejoin the next batch — the
+    // 3-round per-slot budget (budgetSlotFailure above) is the honest cap.
+    for (const it of unresolved) queue.push({ index: it.index })
+
+    // QUOTA GRIND GUARD: two consecutive zero-image batches (persistent
+    // quota/429) — stop honestly instead of hammering the API for hours.
+    if (received === 0) {
+      consecutiveZero++
+      if (consecutiveZero >= 2) {
+        run.status = 'error'
+        run.lastError = `VEO API generated no images for 2 batches in a row — ${(
+          run.lastError ?? 'check the quota / key in Google AI Studio'
+        ).slice(0, 180)}`
+        log(run, run.lastError)
+        return true
+      }
+    } else {
+      consecutiveZero = 0
+    }
+
+    if (run.status === 'error') break
+  }
+
+  // Refused (fatal + bridge fallback) → false; otherwise the VEO engine
+  // owned the run — the worker's shared finalization settles the outcome.
+  return true
+}
+
 async function worker(run: FlowAutoRun): Promise<void> {
   try {
     run.status = 'running'
@@ -706,6 +940,14 @@ async function worker(run: FlowAutoRun): Promise<void> {
 
       const pendingSlots = imageJob.slots.filter((s) => s.status === 'pending')
       if (pendingSlots.length === 0) break // every slot filled — success path
+
+      // ── VEO API PATH: key active → generate directly, no Flow browser.
+      // Fatal key errors fall through to the classic paths (honest log) so
+      // a working bridge session still finishes the run.
+      if (veoStatus().active) {
+        const veoRan = await startVeoEngine(run, imageJob, pendingSlots)
+        if (veoRan) break // the VEO engine owned the run to its end
+      }
 
       // ── RAPID-FIRE PATH (Task 34): 2+ pending slots → one parallel batch ──
       if (pendingSlots.length >= 2) {
