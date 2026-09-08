@@ -36,13 +36,27 @@ export function verifyPassword(password: string, stored: string): boolean {
 
 // ── NextAuth options ─────────────────────────────────────────────────────────
 
+// STABLE FALLBACK SECRET (restart-proof).
+// WHY: this sandbox reprovisions `.env` on every environment restart (it
+// gets rewritten to just DATABASE_URL — verified 2026-09-08). Without an
+// explicit secret NextAuth v4 derives a fallback via
+// sha256(JSON.stringify({...url, ...authOptions})) — and the NextAuth route
+// handler hashes the REAL providers array while getServerSession() hashes
+// `{ providers: [] }`, so the two paths derive DIFFERENT secrets: every
+// session-gated API route 401s after sign-in. A hardcoded stable fallback
+// keeps both paths on one secret AND survives `.env` resets; the env var
+// (same value, kept in `.env` too) still takes precedence when present.
+const STABLE_SESSION_SECRET =
+  process.env.NEXTAUTH_SECRET ??
+  'JgDqGJMtZipxa5IA3kYTV0zCSVNm6hhmv0+ZgYql47oSInboaQbupEtVYhYsQRjo'
+
 export const authOptions: NextAuthOptions = {
   // Credentials provider requires the JWT session strategy.
   session: {
     strategy: 'jwt',
     maxAge: 30 * 24 * 60 * 60 // 30 days — "close the laptop" friendly
   },
-  secret: process.env.NEXTAUTH_SECRET,
+  secret: STABLE_SESSION_SECRET,
   providers: [
     CredentialsProvider({
       name: 'Email & password',

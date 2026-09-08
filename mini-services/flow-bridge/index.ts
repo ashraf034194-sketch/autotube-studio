@@ -2426,6 +2426,122 @@ async function agentApplySettings(page: Page, cfg: AgentConfig): Promise<void> {
       await sleep(800)
     }
   }
+  // MODEL VERIFICATION (owner complaint 2026-09-08: "ab to yeh videos bana
+  // ne lag gaya" — the run started producing VIDEOS). Flow's NORMAL-mode
+  // composer defaults to a VIDEO engine ("Video · 360p · 8s" pill); if the
+  // image-model pick above silently failed (dropdown not found / renamed),
+  // every batch generates VIDEO TILES instead of images. One retry + an
+  // honest log line: the office feed can say exactly what happened.
+  try {
+    const modelKey = cfg.model.trim().split(/\s+/).slice(0, 2).join(' ').toLowerCase() // "nano banana"
+    if (modelKey.length >= 4) {
+      const visible = (): Promise<boolean> =>
+        page
+          .evaluate((key: string) => {
+            const vis = (el: Element) =>
+              !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+            return Array.from(document.querySelectorAll('button, [role="button"], [class*="pill" i], span'))
+              .filter(vis)
+              .some((el) => ((el.textContent || '') as string).toLowerCase().includes(key))
+          }, modelKey)
+          .catch(() => false)
+      if (!(await visible())) {
+        console.warn(
+          `[flow-bridge] agent: model "${cfg.model}" NOT visible after settings — retrying the pick once (video-model risk)`
+        )
+        // One retry: re-open the tune popover and re-run the model pick only.
+        const reopened = await page
+          .evaluate((aria: string) => {
+            for (const node of Array.from(document.querySelectorAll('button, [role="button"]'))) {
+              const el = node as HTMLElement
+              if (!(el.offsetParent || el.getClientRects().length)) continue
+              if ((el.getAttribute('aria-label') || '').trim() === aria) {
+                el.click()
+                return true
+              }
+            }
+            return false
+          }, selStr('uiTuneButtonAria', 'Settings'))
+          .catch(() => false)
+        if (reopened) {
+          await sleep(1600)
+          try {
+            const again = await page
+              .evaluate((model: string) => {
+                const vis = (el: Element) =>
+                  !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+                const triggers = Array.from(
+                  document.querySelectorAll('button, [role="button"], [role="combobox"]')
+                ).filter(vis)
+                const trig =
+                  triggers.find((b) => (b.textContent || '').toLowerCase().includes(model.toLowerCase())) ??
+                  triggers.find((b) => /arrow_drop_down|model/i.test(b.textContent || ''))
+                if (!trig) return false
+                ;(trig as HTMLElement).click()
+                return true
+              }, cfg.model)
+              .catch(() => false)
+            if (again) {
+              await sleep(900)
+              const chosen = await agentClickByText(page, [cfg.model], '[role="option"], [role="menuitem"], [class*="option" i]')
+              if (chosen) applied.push(`Model(retry)=${cfg.model}`)
+            }
+          } catch {
+            /* non-fatal */
+          }
+          // close the panel again (Save / Escape)
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const composerBack = await page
+              .evaluate(() => {
+                const vis = (el: Element) =>
+                  !!(el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length > 0
+                for (const b of Array.from(document.querySelectorAll('button, [role="button"]')).filter(vis)) {
+                  const text = (b.textContent || '').trim().toLowerCase()
+                  const aria = (b.getAttribute('aria-label') || '').trim().toLowerCase()
+                  if (text === 'save' || aria === 'save') {
+                    ;(b as HTMLElement).click()
+                    return true
+                  }
+                }
+                return false
+              })
+              .catch(() => false)
+            if (!composerBack) {
+              try {
+                await page.keyboard.press('Escape')
+              } catch {
+                /* non-fatal */
+              }
+            }
+            await sleep(900)
+            const ok = await page
+              .evaluate(
+                (sels: string[]) => {
+                  for (const sel of sels) {
+                    for (const el of Array.from(document.querySelectorAll(sel))) {
+                      if ((el as HTMLElement).offsetParent || (el as HTMLElement).getClientRects().length)
+                        return true
+                    }
+                  }
+                  return false
+                },
+                selList('uiComposerSelectors')
+              )
+              .catch(() => true)
+            if (ok) break
+          }
+        }
+        const verified = await visible()
+        console.log(
+          verified
+            ? `[flow-bridge] agent: model "${cfg.model}" now visible — image engine confirmed`
+            : `[flow-bridge] agent: WARNING — model "${cfg.model}" still not visible; Flow's own default engine will run this batch`
+        )
+      }
+    }
+  } catch {
+    /* verification must never kill the batch */
+  }
   console.log(
     `[flow-bridge] agent settings: ${applied.length ? applied.join(' · ') : 'no knobs matched'} (tune panel closed via Save/Escape)`
   )

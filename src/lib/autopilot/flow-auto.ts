@@ -35,6 +35,7 @@ import {
   type AutopilotJobInternal
 } from '@/lib/autopilot/store'
 import {
+  bridgeAgentConfigGet,
   bridgeBatchStart,
   bridgeBatchStartV2,
   bridgeBatchStatus,
@@ -273,12 +274,24 @@ function runContext(
 }
 
 /**
- * RAPID-FIRE BATCH (Task 34) — the parallel "Flow agent" path.
+ * STRICT 20-AT-A-TIME BATCH ENGINE (owner workflow, 2026-09-08) —
+ * "Ava or Rex mil kar kaam karen ge" (Ava and Rex work TOGETHER).
  *
- * Fires EVERY pending prompt at the bridge in ONE call; the bridge types them
- * back-to-back into the real Flow prompt box (Flow's own queue parallelizes
- * generation) and harvests finished tiles as they land. This watcher mirrors
- * each landed image into the autopilot run the moment it is saved.
+ * The owner's exact manual workflow, enforced app-side:
+ *   • Ava hands Rex EXACTLY ONE batch of prompts (batchSize, default 20 —
+ *     read live from the bridge's Agent config so the knob stays in one place).
+ *     Rex never gets more than one batch at a time — the Flow load stays low.
+ *   • Rex enables Flow's Agent mode and submits the WHOLE BLOCK at once
+ *     (one prompt per line) — EXACTLY those 20 images, never more; the
+ *     bridge's agent engine retries broken tiles within the batch.
+ *   • As each image lands it is saved and mirrored instantly — the batch's
+ *     images show up in "Received images (hover to remove)" continuously.
+ *   • The moment the batch resolves, Rex announces "Batch N complete —
+ *     X/Y images received" in the office feed, and only THEN does Ava hand
+ *     over the next batch.
+ *   • Failed/unresolved images REJOIN the next batch (the owner's rule:
+ *     a failed image must be regenerated no matter what) until the honest
+ *     per-slot budget (3 rounds) marks them failed — no infinite loops.
  *
  * Returns true when the batch path ran (win or lose — the run's outcome is
  * decided by the shared finalization), false when the bridge refused and the
@@ -292,262 +305,313 @@ async function startBatchEngine(
   // Throttle re-attempts after a refusal (older bridge / busy / auth).
   if (run.batchRefusedAt && Date.now() - run.batchRefusedAt < 60_000) return false
 
-  const items = pendingSlots
-    .map((slot) => ({
-      id: `${run.imageJobId}-${slot.index}`,
-      index: slot.index,
-      prompt: imageJob.prompts[slot.index] ?? ''
-    }))
-    .filter((it) => it.prompt.length > 0)
-  if (items.length < 2) return false
-
-  // ── V2 QUEUE (Task 35) — the persistent path: O(1) enqueue (never blocks
-  // on a browser), jobs survive bridge restarts, and a stall watchdog fails
-  // zero-progress batches honestly so the photo fallback can engage. Older
-  // bridges fall back to the legacy in-memory batch. Chunks (bridge caps at
-  // 300/call) merge server-side into the same job.
-  const CHUNK = 100
-  let jobId: string | null = null
-  const queued: string[] = []
-  const v2first = await bridgeBatchStartV2(items.slice(0, CHUNK).map(({ id, prompt }) => ({ id, prompt })))
-  if (v2first.ok && v2first.jobId) {
-    jobId = v2first.jobId
-    queued.push(...items.slice(0, CHUNK).map((i) => i.id))
-    for (let i = CHUNK; i < items.length; i += CHUNK) {
-      const r = await bridgeBatchStartV2(items.slice(i, i + CHUNK).map(({ id, prompt }) => ({ id, prompt })))
-      if (r.ok) {
-        queued.push(...items.slice(i, i + CHUNK).map((x) => x.id))
-      } else {
-        log(
-          run,
-          `Queue chunk ${Math.floor(i / CHUNK) + 1} refused (${r.error ?? 'unknown'}) — ${items.length - queued.length} slots fall back to one-by-one after this batch.`
-        )
-        break
-      }
+  // The owner's batch size (20) — read live from the bridge Agent config so
+  // the studio knob stays the single source of truth. Falls back to 20 when
+  // the bridge is unreachable; clamped to 1..100 like the bridge does.
+  let size = 20
+  try {
+    const cfg = await bridgeAgentConfigGet()
+    if (cfg.ok && cfg.config && Number.isFinite(cfg.config.batchSize)) {
+      size = Math.min(100, Math.max(1, Math.round(cfg.config.batchSize)))
     }
-  } else {
-    // LEGACY path (pre-v2 bridge): the old in-memory batch + 120s fetch.
-    let st: Awaited<ReturnType<typeof bridgeBatchStart>> = { ok: false }
-    for (let i = 0; i < items.length; i += CHUNK) {
-      const chunk = items.slice(i, i + CHUNK).map(({ id, prompt }) => ({ id, prompt }))
-      const r = await bridgeBatchStart(chunk)
-      if (i === 0) st = r
-      if (!r.ok) {
-        run.batchRefusedAt = Date.now()
-        log(
-          run,
-          `Rapid-fire batch unavailable (${r.error ?? 'bridge refused'}) — generating one-by-one instead.`
-        )
-        return false
-      }
-    }
-    queued.push(...items.map((i) => i.id))
-    if (st.merged) {
-      // fallthrough to the shared log below
-    }
+  } catch {
+    /* unreachable bridge — the start call below reports it honestly */
   }
 
-  run.currentSlot = null
-  run.currentPrompt = null
-  log(
-    run,
-    jobId
-      ? `Rapid-fire batch engaged — ${queued.length} prompts queued on the bridge's persistent queue (job ${jobId.slice(0, 10)}${queued.length < items.length ? `, ${items.length - queued.length} held back` : ''}).`
-      : `Rapid-fire batch engaged — all ${items.length} prompts fired at Flow in parallel (agent-style).`
-  )
+  // The work queue: pending slots in order. Failed slots rejoin the tail
+  // after each batch (hard retry), so `queue` is dynamic — but a slot only
+  // gets 3 rounds before budgetSlotFailure marks it honestly failed.
+  const queue: Array<{ index: number }> = pendingSlots.map((s) => ({ index: s.index }))
+  const initialBatches = Math.max(1, Math.ceil(queue.length / size))
+  let batchNo = 0
+  let refused = false
 
-  const resolved = new Set<string>()
-  // Watcher budget SCALES with the batch: a 250-image run at Flow's natural
-  // pace legitimately needs an hour+ (per-item ~20s + startup headroom).
-  const deadline =
-    Date.now() +
-    (run.mode === 'simulation'
-      ? Math.max(5 * 60_000, 10_000 * items.length)
-      : Math.max(25 * 60_000, 25_000 * items.length + 5 * 60_000))
-  let pollFails = 0
-  // ZERO-PRODUCTIVITY BACKSTOP (owner-observed: a dead Flow session ground a
-  // 454-image run for 14+ minutes with zero images made or downloaded). The
-  // bridge now fails such jobs in ~2.5-5 min (agentFirstImageMs +
-  // jobFirstImageHardMs); this app-side guard is the defense-in-depth for
-  // OLDER bridges and the legacy in-memory batch path, whose keep-alive
-  // touches can otherwise mask the stall for the whole watcher budget.
-  // The clock only runs while THIS job is actively executing (a QUEUED job
-  // legitimately waits behind another run's job under per-user fairness).
-  const ZERO_PRODUCT_MS = 7 * 60_000
-  let activeSince: number | null = null
-
-  for (;;) {
+  while (queue.length > 0) {
     if (run.stopRequested) break
     const ctx = runContext(run)
     if (!ctx) break
     const { imageJob: ij } = ctx
 
-    // STALE-WATCHER GUARD (live-observed kill chain): a newer engine start
-    // REPLACED this run in the registry — this watcher's job is dead, and
-    // its terminal handling (browser close, error narration) must NOT fire
-    // and murder the LIVE engine's browser mid-batch.
+    // STALE-WATCHER GUARD: a newer engine start REPLACED this run in the
+    // registry — stop silently (no error narration, no browser close).
     if (flowAutoRuns.get(run.autopilotId) !== run) {
-      log(run, 'A newer engine instance took over this run — old watcher stops (no error, no browser close).')
+      log(run, 'A newer engine instance took over this run — old batch engine stops.')
       return true
     }
 
-    // V2: poll the persistent JOB (one cheap SQLite read); legacy: the
-    // in-memory batch. The v2 shape is adapted so the item handling below
-    // is shared verbatim — including the Task-39 agent-batch telemetry
-    // (batches), which names the live batch in the progress label.
-    let bst: BridgeBatchStatus
-    if (jobId) {
-      const v2 = await bridgeJobStatus(jobId)
-      const terminal = ['done', 'error', 'stalled', 'canceled'].includes(v2.phase ?? '')
-      bst = {
-        ok: v2.ok,
-        active: v2.ok && !terminal,
-        phase: v2.phase,
-        total: v2.total,
-        submitted: v2.submitted,
-        done: v2.done,
-        failed: v2.failed,
-        error: v2.error ?? null,
-        stalled: v2.stalled,
-        items: v2.items,
-        batches: v2.batches ?? null
-      }
-    } else {
-      bst = await bridgeBatchStatus()
+    // ── Ava hands Rex EXACTLY ONE batch ──
+    const batchSlots = queue.splice(0, size)
+    batchNo++
+    const items = batchSlots
+      .map((slot) => ({
+        id: `${run.imageJobId}-${slot.index}`,
+        index: slot.index,
+        prompt: ij.prompts[slot.index] ?? ''
+      }))
+      .filter((it) => it.prompt.length > 0)
+
+    // A batch with a single prompt is handled faster one-by-one — hand the
+    // slot back and let the sequential fallback do it (matches the old rule).
+    if (items.length < 2 && batchNo === 1 && queue.length === 0) {
+      queue.push(...batchSlots)
+      return false
     }
-    if (!bst.ok) {
-      pollFails++
-      const offline = await getBridgeStatus()
-      if (!offline.ok || offline.offline) {
-        run.status = 'error'
-        run.lastError =
-          'Flow Bridge went offline mid-batch — remaining slots stay pending (manual upload still works).'
-        break
+    if (items.length === 0) {
+      // Every prompt in this slice was empty — mark them honestly failed
+      // (same story the one-by-one path tells for a no-prompt slot).
+      for (const slot of batchSlots) {
+        const s = ij.slots.find((x) => x.index === slot.index)
+        if (s && s.status === 'pending') {
+          s.status = 'error'
+          s.error = 'No prompt was written for this slot.'
+        }
       }
-      if (pollFails >= 5) {
-        run.status = 'error'
-        run.lastError = bst.error ?? 'Lost track of the rapid-fire batch.'
-        break
+      continue
+    }
+
+    const retryTag = batchNo > initialBatches ? ' (retry round)' : ''
+    log(
+      run,
+      `Ava → Rex: Batch ${batchNo}/${initialBatches}${retryTag} — handing ${items.length} prompt${items.length === 1 ? '' : 's'} to the Flow Agent (Agent mode ON, whole block at once).`
+    )
+    // The handoff event rides REX's desk so the office's flying-paper
+    // animation departs AVA's desk and lands on REX's (the visual story of
+    // "Ava or Rex mil kar kaam karen ge").
+    logOfficeEvent(
+      ctx.job,
+      'images',
+      'handoff',
+      `Ava → Rex: batch ${batchNo}/${initialBatches} — ${items.length} prompt${items.length === 1 ? '' : 's'} written, handed to Rex (Flow Agent ON, exactly ${items.length} image${items.length === 1 ? '' : 's'}).`
+    )
+
+    // ── Fire THIS batch only (one V2 job per batch) ──
+    const r = await bridgeBatchStartV2(items.map(({ id, prompt }) => ({ id, prompt })))
+    if (!r.ok || !r.jobId) {
+      // LEGACY path (pre-v2 bridge): the old in-memory batch — same strict
+      // one-batch pacing, watched via bridgeBatchStatus.
+      let legacyOk = false
+      try {
+        const legacy = await bridgeBatchStart(items.map(({ id, prompt }) => ({ id, prompt })))
+        legacyOk = legacy.ok
+      } catch {
+        legacyOk = false
       }
-    } else {
-      pollFails = 0
-      // ZERO-PRODUCTIVITY BACKSTOP: the bridge reports the batch executing
-      // but ZERO images have landed since execution started. Older bridges
-      // keep touching progress while scrolling forever; without this guard
-      // the watcher sits through its whole (hours-long, scaled) budget for
-      // a dead session. Cut it short → the session-ended error → strict
-      // mode keeps the run honestly paused for reconnection (or, when the
-      // user explicitly enabled autoFallback, the photo engine finishes).
-      const phase = bst.phase ?? ''
-      if (phase === 'starting' || phase === 'submitting' || phase === 'collecting') {
-        if (activeSince === null) activeSince = Date.now()
-      } else {
-        activeSince = null // queued/idle — not executing this job yet
-      }
-      if (
-        activeSince !== null &&
-        (bst.done ?? 0) === 0 &&
-        run.doneCount === 0 &&
-        Date.now() - activeSince > ZERO_PRODUCT_MS
-      ) {
-        run.status = 'error'
-        run.lastError =
-          'Generation stalled with zero images — the Flow session may have ended OR Google is blocking generations from this account. This run stays paused for AI images (strict AI mode); check the AI studio connection.'
+      if (!legacyOk) {
+        run.batchRefusedAt = Date.now()
+        refused = true
         log(
           run,
-          `ZERO images after ${Math.round(ZERO_PRODUCT_MS / 60_000)} minutes of execution — the run stays paused (strict AI mode).`
+          `Rapid-fire batch unavailable (${r.error ?? 'bridge refused'}) — remaining ${queue.length + items.length} slot${queue.length + items.length === 1 ? '' : 's'} generate one-by-one.`
         )
+        queue.unshift(...batchSlots) // give the slots back to the one-by-one path
         break
       }
-      const statusMap = new Map((bst.items ?? []).map((i) => [i.id, i]))
-      for (const it of items) {
-        if (resolved.has(it.id)) continue
-        const item = statusMap.get(it.id)
-        if (!item) continue
+    }
 
-        if (item.status === 'done') {
-          const bytes = await bridgeImage(it.id)
-          const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
-          if (bytes && jobNow && jobNow.status === 'awaiting_images') {
-            const save = await saveFlowImage(
-              run.imageJobId,
-              it.index,
-              bytes,
-              `flow-bridge-${it.index + 1}.png`
-            )
-            if (save.ok) {
-              resolved.add(it.id)
-              run.doneCount++
-              ij.currentLabel = bst.batches
-                ? `${bst.batches.label} — ${ij.completed}/${ij.total} AI images landed`
-                : `Rapid-fire generation — ${ij.completed}/${ij.total} AI images landed`
-              mirrorToAutopilot(jobNow, 'bridge')
-              log(run, `Slot ${it.index + 1}/${run.total} — image landed and saved (batch).`)
-            } else {
-              resolved.add(it.id)
-              run.failedCount++
-              run.lastError = save.error || 'Saving the image failed.'
-              budgetSlotFailure(run, ij, it.index)
-              log(run, `Slot ${it.index + 1}: save failed — ${run.lastError}`)
+    run.currentSlot = null
+    run.currentPrompt = null
+
+    // ─│ Per-batch watcher ─│ (shared with the old engine: item
+    // resolution, zero-product backstop, login/rejection death handling)
+    const jobId = r.jobId ?? null
+    const resolvedDone = new Set<string>()
+    const resolvedGone = new Set<string>() // error / saved-failed / run-moved-on
+    const batchDeadline =
+      Date.now() +
+      (run.mode === 'simulation'
+        ? Math.max(5 * 60_000, 10_000 * items.length)
+        : Math.max(25 * 60_000, 25_000 * items.length + 5 * 60_000))
+    let pollFails = 0
+    // ZERO-PRODUCTIVITY BACKSTOP (defense-in-depth for older bridges): the
+    // batch is executing but ZERO images have landed → cut it short so the
+    // honest strict-mode pause engages instead of grinding the whole budget.
+    const ZERO_PRODUCT_MS = 7 * 60_000
+    let activeSince: number | null = null
+
+    for (;;) {
+      if (run.stopRequested) break
+      const wctx = runContext(run)
+      if (!wctx) break
+      const { imageJob: wij } = wctx
+
+      if (flowAutoRuns.get(run.autopilotId) !== run) {
+        log(run, 'A newer engine instance took over this run — old watcher stops (no error, no browser close).')
+        return true
+      }
+
+      // V2: poll the persistent JOB; legacy: the in-memory batch. Shapes are
+      // adapted so the item handling below is shared verbatim.
+      let bst: BridgeBatchStatus
+      if (jobId) {
+        const v2 = await bridgeJobStatus(jobId)
+        const terminal = ['done', 'error', 'stalled', 'canceled'].includes(v2.phase ?? '')
+        bst = {
+          ok: v2.ok,
+          active: v2.ok && !terminal,
+          phase: v2.phase,
+          total: v2.total,
+          submitted: v2.submitted,
+          done: v2.done,
+          failed: v2.failed,
+          error: v2.error ?? null,
+          stalled: v2.stalled,
+          items: v2.items,
+          batches: v2.batches ?? null
+        }
+      } else {
+        bst = await bridgeBatchStatus()
+      }
+      if (!bst.ok) {
+        pollFails++
+        const offline = await getBridgeStatus()
+        if (!offline.ok || offline.offline) {
+          run.status = 'error'
+          run.lastError =
+            'Flow Bridge went offline mid-batch — remaining slots stay pending (manual upload still works).'
+          break
+        }
+        if (pollFails >= 5) {
+          run.status = 'error'
+          run.lastError = bst.error ?? 'Lost track of the rapid-fire batch.'
+          break
+        }
+      } else {
+        pollFails = 0
+        const phase = bst.phase ?? ''
+        if (phase === 'starting' || phase === 'submitting' || phase === 'collecting') {
+          if (activeSince === null) activeSince = Date.now()
+        } else {
+          activeSince = null // queued/idle — not executing this job yet
+        }
+        if (
+          activeSince !== null &&
+          (bst.done ?? 0) === 0 &&
+          run.doneCount === 0 &&
+          Date.now() - activeSince > ZERO_PRODUCT_MS
+        ) {
+          run.status = 'error'
+          run.lastError =
+            'Generation stalled with zero images — the Flow session may have ended OR Google is blocking generations from this account. This run stays paused for AI images (strict AI mode); check the AI studio connection.'
+          log(
+            run,
+            `ZERO images after ${Math.round(ZERO_PRODUCT_MS / 60_000)} minutes of execution — the run stays paused (strict AI mode).`
+          )
+          break
+        }
+        const statusMap = new Map((bst.items ?? []).map((i) => [i.id, i]))
+        for (const it of items) {
+          if (resolvedDone.has(it.id) || resolvedGone.has(it.id)) continue
+          const item = statusMap.get(it.id)
+          if (!item) continue
+
+          if (item.status === 'done') {
+            const bytes = await bridgeImage(it.id)
+            const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+            if (bytes && jobNow && jobNow.status === 'awaiting_images') {
+              const save = await saveFlowImage(
+                run.imageJobId,
+                it.index,
+                bytes,
+                `flow-bridge-${it.index + 1}.png`
+              )
+              if (save.ok) {
+                resolvedDone.add(it.id)
+                run.doneCount++
+                wij.currentLabel = `Batch ${batchNo}/${initialBatches}${retryTag} — Rex: Flow Agent generating — ${wij.completed}/${wij.total} AI images landed`
+                mirrorToAutopilot(jobNow, 'bridge')
+                log(run, `Slot ${it.index + 1}/${run.total} — image landed and saved (batch ${batchNo}).`)
+              } else {
+                resolvedGone.add(it.id)
+                run.failedCount++
+                run.lastError = save.error || 'Saving the image failed.'
+                log(run, `Slot ${it.index + 1}: save failed — ${run.lastError}`)
+              }
+            } else if (jobNow && jobNow.status !== 'awaiting_images') {
+              resolvedGone.add(it.id) // run moved on — runContext halts next tick
             }
-          } else if (jobNow && jobNow.status !== 'awaiting_images') {
-            resolved.add(it.id) // run moved on — runContext halts next tick
+            // bytes temporarily unavailable → retry on the next poll (rare)
+          } else if (item.status === 'error') {
+            resolvedGone.add(it.id)
+            run.failedCount++
+            const errText = item.error ?? 'Generation failed in the batch.'
+            run.lastError = errText
+            log(run, `Slot ${it.index + 1}: ${errText}`)
           }
-          // bytes temporarily unavailable → retry on the next poll (rare)
-        } else if (item.status === 'error') {
-          resolved.add(it.id)
-          run.failedCount++
-          const errText = item.error ?? 'Generation failed in the batch.'
-          run.lastError = errText
-          log(run, `Slot ${it.index + 1}: ${errText}`)
-          budgetSlotFailure(run, ij, it.index)
+        }
+
+        // Batch lifecycle ended (all images landed / failed / stalled)?
+        if (
+          bst.phase === 'done' ||
+          bst.phase === 'error' ||
+          bst.phase === 'stalled' ||
+          bst.phase === 'canceled' ||
+          bst.active === false
+        ) {
+          if (bst.error) {
+            run.lastError = bst.error
+            if (/login required|prompt box was not found|may not be secure|session ended/i.test(bst.error)) {
+              run.status = 'error'
+              log(run, `Batch died — ${bst.error}`)
+            } else if (/rejected this generation|unusual activity/i.test(bst.error)) {
+              // GOOGLE REJECTION: the session is FINE — Google refused the
+              // generation itself. Surface Google's own words; strict mode.
+              run.status = 'error'
+              log(run, `Google rejected the generation — ${bst.error}`)
+            } else if ((bst.stalled === true || bst.phase === 'stalled') && run.doneCount === 0) {
+              run.lastError =
+                'Generation stalled with zero images — the Flow session may have ended OR Google is blocking generations from this account. This run stays paused for AI images (strict AI mode); check the AI studio connection.'
+              run.status = 'error'
+              log(run, `Batch stalled with zero images — ${bst.error}`)
+            }
+          }
+          break
         }
       }
 
-      // Batch lifecycle ended (all images landed / timed out / failed / the
-      // watchdog stalled it)?
-      if (
-        bst.phase === 'done' ||
-        bst.phase === 'error' ||
-        bst.phase === 'stalled' ||
-        bst.phase === 'canceled' ||
-        bst.active === false
-      ) {
-        if (bst.error) {
-          run.lastError = bst.error
-          if (/login required|prompt box was not found|may not be secure|session ended/i.test(bst.error)) {
-            run.status = 'error'
-            log(run, `Batch died — ${bst.error}`)
-          } else if (/rejected this generation|unusual activity/i.test(bst.error)) {
-            // GOOGLE REJECTION (2026-09 UI): the session is FINE — Google
-            // refused the generation itself. Surface Google's own words; the
-            // run waits for the user (retry / reconnect / investigate),
-            // never the false "session not connected" story.
-            run.status = 'error'
-            log(run, `Google rejected the generation — ${bst.error}`)
-          } else if ((bst.stalled === true || bst.phase === 'stalled') && run.doneCount === 0) {
-            // Watchdog stall with ZERO images — honest strict-mode phrasing:
-            // reconnect to resume (autoFallback only engages when the user
-            // explicitly turned it back on).
-            run.lastError =
-              'Generation stalled with zero images — the Flow session may have ended OR Google is blocking generations from this account. This run stays paused for AI images (strict AI mode); check the AI studio connection.'
-            run.status = 'error'
-            log(run, `Batch stalled with zero images — ${bst.error}`)
-          }
-        }
+      if (resolvedDone.size + resolvedGone.size >= items.length) break // every item accounted for
+      if (Date.now() > batchDeadline) {
+        log(run, `Batch ${batchNo} deadline reached — unresolved slots rejoin the next batch (hard retry).`)
         break
       }
+      await sleep(1500)
     }
 
-    if (queued.length > 0 ? resolved.size >= queued.length : resolved.size >= items.length) break // every queued item accounted for
-    if (Date.now() > deadline) {
-      log(run, 'Batch deadline reached — unresolved slots stay pending.')
-      break
+    // ─│ Rex announces: "Batch N complete" ─│
+    const received = resolvedDone.size
+    if (run.status !== 'error') {
+      const missing = items.length - received
+      log(
+        run,
+        `Rex: Batch ${batchNo} complete — ${received}/${items.length} images received${missing > 0 ? ` · ${missing} will regenerate in the next batch` : ''}.`
+      )
+      logOfficeEvent(
+        ctx.job,
+        'images',
+        'done',
+        `Rex: batch ${batchNo} complete — ${received}/${items.length} images received${missing > 0 ? `, ${missing} requeued for regeneration` : ''}.`
+      )
     }
-    await sleep(1500)
+
+    // HARD RETRY (owner rule: a failed image must be regenerated no matter
+    // what): every unresolved item rejoins the queue as a fresh round. The
+    // per-slot budget (budgetSlotFailure, 3 rounds) is the honest cap — a
+    // slot that keeps failing is marked error so the run can finish.
+    const unresolved = items.filter((it) => !resolvedDone.has(it.id))
+    for (const it of unresolved) {
+      if (run.status === 'error') break
+      budgetSlotFailure(run, ij, it.index)
+      const slot = ij.slots.find((s) => s.index === it.index)
+      if (slot && slot.status === 'pending') queue.push({ index: it.index })
+    }
+
+    // A run-level error (login death / Google rejection / stall) ends the
+    // whole engine — strict mode: the run waits for the user, honestly.
+    if (run.status === 'error') break
   }
 
-  return true
+  // Refused → the remaining queue slots go back to the worker's one-by-one
+  // path (it re-reads the still-pending slots fresh on every iteration).
+  return !refused
 }
 
 async function worker(run: FlowAutoRun): Promise<void> {

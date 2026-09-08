@@ -8,5 +8,5 @@
   "downloadRoot": "downloads",
   "maxWaitPerBatchMs": 600000,
   "retryBroken": true,
-  "retryMax": 2
+  "retryMax": 3
 }

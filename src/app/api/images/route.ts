@@ -372,6 +372,128 @@ async function generatePromptBatches(
   return results.flat()
 }
 
+// ─── Prompt dedup (owner rule: NO repeated prompts → no repeated images) ─────
+//
+// "koi image ya prompt repeat nahi honi chahiye" (2026-09-08). LLM batches
+// only see their own 20 chunks and the fail-soft fallbacks share one
+// template, so near-duplicate SCENES slip through — two visual windows about
+// the same topic become two nearly identical prompts → Flow renders the same
+// image twice → the owner sees "just repetitive images". This pass compares
+// every prompt's SCENE (the character-lock prefix and the style-DNA tail are
+// stripped first — the character repeating is BY DESIGN, the scene is not)
+// and re-anchors any too-similar prompt to its OWN chunk's literal text plus
+// the chunk's distinctive keywords, so every slot tells a different visual
+// moment.
+
+/** Boilerplate stripped before comparing (appears in every prompt). */
+const PROMPT_BOILERPLATE = [
+  'no text overlay',
+  'no watermark',
+  'photorealistic',
+  'cinematic',
+  '16:9',
+  'medium shot',
+  'eye-level',
+  'soft directional lighting',
+  'warm golden-hour palette'
+]
+
+function promptSceneTokens(
+  prompt: string,
+  characterPrompt?: string,
+  styleDna?: string
+): Set<string> {
+  let s = prompt.toLowerCase()
+  // Strip the character-lock prefix (it repeats by design).
+  const lock = characterPrompt?.trim().toLowerCase()
+  if (lock && lock.length > 8 && s.startsWith(lock.slice(0, Math.min(80, lock.length)))) {
+    s = s.slice(lock.length)
+  }
+  // Strip the FULL Style DNA (it rides in every prompt and would swamp the
+  // scene tokens — distinct scenes scored 0.64 "similar" purely from style).
+  const style = styleDna?.trim().toLowerCase()
+  if (style && style.length > 10) s = s.replaceAll(style, ' ')
+  for (const b of PROMPT_BOILERPLATE) s = s.replaceAll(b, ' ')
+  return new Set(
+    s
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 3)
+  )
+}
+
+/** Jaccard similarity of two token sets (0..1). */
+function tokenSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0
+  let inter = 0
+  for (const t of a) if (b.has(t)) inter++
+  return inter / (a.size + b.size - inter)
+}
+
+/** The chunk's distinctive keywords — tokens NOT shared with the twin prompt. */
+function distinctiveKeywords(chunkText: string, twinTokens: Set<string>): string {
+  const toks = chunkText
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 3 && !twinTokens.has(w))
+  const uniq = [...new Set(toks)]
+  return uniq.slice(0, 6).join(' ')
+}
+
+function dedupPrompts(
+  prompts: string[],
+  chunkTexts: string[],
+  characterPrompt?: string,
+  styleDna?: string
+): { prompts: string[]; rewrites: number } {
+  if (prompts.length < 2) return { prompts, rewrites: 0 }
+  const lock = characterPrompt?.trim() ?? ''
+  const style = (styleDna ?? '').trim()
+  const sceneTokens = prompts.map((p) => promptSceneTokens(p, characterPrompt, styleDna))
+  const seenTokenSets: Set<string>[] = []
+  let rewrites = 0
+
+  const out = prompts.map((prompt, i) => {
+    const tokens = sceneTokens[i]
+    // Find the most-similar earlier prompt (twin).
+    let twinIdx = -1
+    let twinSim = 0
+    for (let j = 0; j < i; j++) {
+      const sim = tokenSimilarity(tokens, seenTokenSets[j])
+      if (sim > twinSim) {
+        twinSim = sim
+        twinIdx = j
+      }
+    }
+    seenTokenSets.push(tokens)
+
+    // SIMILARITY GATE: > 0.60 shared scene tokens = near-duplicate (tuned
+    // from 0.72 after the fallback-template pair "speech about discipline" vs
+    // "speech about success" scored 0.714 — exactly the owner's repetitive-
+    // images complaint). Rewrites are SAFE: the chunk's OWN literal text is
+    // the truest anchor for that slot (the fail-soft fallbacks use the same
+    // template), so a slightly aggressive gate trades nothing away.
+    if (twinSim > 0.6 && twinIdx >= 0) {
+      const chunk = (chunkTexts[i] ?? '').trim().replace(/\s+/g, ' ')
+      if (chunk.length < 12) return prompt // nothing to anchor to
+      const distinct = distinctiveKeywords(chunk, seenTokenSets[twinIdx])
+      const anchor = chunk.slice(0, 150)
+      rewrites++
+      const tail = /no text overlay/i.test(style ?? '')
+        ? `${style ? `, ${style}` : ''}`
+        : `${style ? `, ${style}` : ''}, no text overlay, no watermark`
+      return (
+        (lock ? `${lock} ` : '') +
+        `${anchor}${distinct ? ` — distinct visual moment: ${distinct}` : ''}` +
+        tail
+      )
+    }
+    return prompt
+  })
+  return { prompts: out, rewrites }
+}
+
 // ─── Search-mode keyword generation (Google Images source) ───────────────────
 //
 // 'search' mode does NOT write image-generation prompts. It writes ONE short
@@ -927,9 +1049,28 @@ async function processJob(
         // CHARACTER LOCK rides into every batch (rule L — binding).
         job.characterPrompt
       )
-      job.prompts = prompts
-      job.total = prompts.length
-      job.slots = prompts.map((_, i) => ({
+      // DEDUP PASS (owner rule 2026-09-08: “koi image ya prompt repeat nahi
+      // honi chahiye” — no repeated prompts/images). LLM batches see only
+      // their own chunks and the fallback prompts share one template, so
+      // near-duplicate SCENES slip through — visual windows about the same
+      // topic become the same image. Every too-similar prompt is re-anchored
+      // to its OWN chunk's literal text + its distinctive keywords, so each
+      // slot tells a visually distinct moment (the character lock itself is
+      // stripped before comparing — the character repeating is BY DESIGN).
+      const deduped = dedupPrompts(
+        prompts,
+        promptRequest.chunks.map((c) => c.text ?? ''),
+        job.characterPrompt,
+        job.styleDna!
+      )
+      if (deduped.rewrites > 0) {
+        console.log(
+          `[images] Job ${job.id} prompt dedup: ${deduped.rewrites} near-duplicate prompt(s) re-anchored to their own chunk (no repeats).`
+        )
+      }
+      job.prompts = deduped.prompts
+      job.total = deduped.prompts.length
+      job.slots = deduped.prompts.map((_, i) => ({
         index: i,
         status: 'pending' as const,
         chunkText: promptRequest.chunks[i]?.text ?? ''
