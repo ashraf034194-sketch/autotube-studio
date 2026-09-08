@@ -228,6 +228,11 @@ interface VoiceoverJob {
   completedChunks: number
   currentLabel?: string
   result?: VoiceoverResult
+  /** MEM FIX (OOM 2026-09-08): the done payload's WIRE JSON, built exactly
+   *  once — a 413-chunk result is ~35MB of base64 and re-stringifying it on
+   *  every poll churned the heap until the kernel OOM-killed the dev server
+   *  (2.3GB RSS). Serving the cached string is allocation-free. */
+  doneJson?: string
   error?: string
 }
 
@@ -342,10 +347,14 @@ const PCM_BYTES_PER_SEC = 2 * 1 * 24000
  * chunk to `onBytes` (optional) and resolving with the TOTAL decoded byte
  * count. Rejects on non-zero ffmpeg exit. Edge-TTS output is already 24kHz
  * mono MP3, but -ac 1 -ar 24000 are forced on decode anyway (spec-safety).
+ * 2026-09-08 STALL FIX: kill-watchdog (default 90s) — a wedged ffmpeg under
+ * 2-core contention must never hang the job; the caller's fallback chain
+ * (ffprobe estimate → chunk-timeline sum) keeps the result honest.
  */
 function runPcmDecode(
   filePath: string,
-  onBytes?: (chunk: Buffer) => void
+  onBytes?: (chunk: Buffer) => void,
+  timeoutMs = 90_000
 ): Promise<number> {
   return new Promise((resolve, reject) => {
     const proc = spawn(
@@ -363,6 +372,22 @@ function runPcmDecode(
     )
     let totalBytes = 0
     let stderrTail = ''
+    let settled = false
+    const watchdog = setTimeout(() => {
+      if (settled) return
+      settled = true
+      proc.kill('SIGKILL')
+      reject(
+        new Error(`PCM decode exceeded ${Math.round(timeoutMs / 1000)}s — killed the hung ffmpeg`)
+      )
+    }, timeoutMs)
+    const settle = (ok: boolean, value: number | Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(watchdog)
+      if (ok) resolve(value as number)
+      else reject(value as Error)
+    }
     proc.stdout?.on('data', (chunk: Buffer) => {
       totalBytes += chunk.length
       onBytes?.(chunk)
@@ -370,12 +395,13 @@ function runPcmDecode(
     proc.stderr?.on('data', (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString()).slice(-2000)
     })
-    proc.on('error', (err) => reject(err))
+    proc.on('error', (err) => settle(false, err))
     proc.on('close', (code) => {
       if (code === 0 && totalBytes > 0) {
-        resolve(totalBytes)
+        settle(true, totalBytes)
       } else {
-        reject(
+        settle(
+          false,
           new Error(
             `PCM decode exited with code ${code} (${totalBytes} bytes): ${stderrTail.slice(-300).trim()}`
           )
@@ -439,20 +465,35 @@ function encodePcmToMp3(pcm: Buffer, outPath: string): Promise<void> {
       { stdio: ['pipe', 'ignore', 'pipe'] }
     )
     let stderrTail = ''
+    let settled = false
+    // 2026-09-08 STALL FIX: kill-watchdog — a 27-minute mono encode needs
+    // ~60s on a free core (minutes under 2-core contention); 10 minutes is
+    // the generous ceiling before we call the ffmpeg hung and fail honestly.
+    const watchdog = setTimeout(() => {
+      if (settled) return
+      settled = true
+      proc.kill('SIGKILL')
+      reject(new Error('MP3 encode exceeded 600s — killed the hung ffmpeg'))
+    }, 600_000)
+    const settle = (err?: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(watchdog)
+      if (err) reject(err)
+      else resolve()
+    }
     proc.stderr?.on('data', (chunk: Buffer) => {
       stderrTail = (stderrTail + chunk.toString()).slice(-2000)
     })
     // EPIPE (ffmpeg exits early) is surfaced by the close handler below.
     proc.stdin?.on('error', () => {})
-    proc.on('error', (err) => reject(err))
+    proc.on('error', (err) => settle(err))
     proc.on('close', (code) => {
       if (code === 0) {
-        resolve()
+        settle()
       } else {
-        reject(
-          new Error(
-            `MP3 encode exited with code ${code}: ${stderrTail.slice(-300).trim()}`
-          )
+        settle(
+          new Error(`MP3 encode exited with code ${code}: ${stderrTail.slice(-300).trim()}`)
         )
       }
     })
@@ -673,6 +714,12 @@ async function processVoiceoverJob(
       `[voiceover] Job ${job.id} synthesis done: ${chunks.length} chunk(s), ${wordCount} word timings captured (parallel ×${Math.min(TTS_PARALLEL, chunks.length)})`
     )
 
+    // FIX 1d prereq: the chunk-timeline sum — the honest last-resort duration
+    // AND the cross-check the merged audio must agree with.
+    const timelineSumSec = chunkMetadata.length > 0
+      ? chunkMetadata[chunkMetadata.length - 1].endMs / 1000
+      : 0
+
     job.currentLabel = 'Merging audio segments'
 
     // ── Merge MP3 chunks (FIX 1, task fix-2a: decode-PCM single encode) ──
@@ -682,15 +729,31 @@ async function processVoiceoverJob(
     // chunk sample counts that runningMs was computed from, so the timing map
     // and the actual audio cannot disagree. Falls back to the legacy concat
     // demuxer only when some chunk failed to decode.
+    //
+    // 2026-09-08 STALL FIX: the exact duration is known BY CONSTRUCTION on the
+    // hot paths — the merged buffer IS the PCM the timeline map was computed
+    // from, so its byte count IS the sample count (mergedPcm.length / 48000).
+    // Re-decoding the MP3 we just encoded spent a whole extra ffmpeg pass to
+    // "measure" a number we already had: a 413-chunk / 27.5-minute job sat on
+    // "Measuring final duration" for ~10 minutes under 2-core contention
+    // (TTS ×3 + Playwright Chromium + the dev server all competing). The full
+    // decode now runs ONLY on the legacy fallback, watchdog-bounded, with
+    // ffprobe and the timeline sum behind it.
     let mergedPath: string
+    let durationSeconds: number | null = null
     const allPcm =
       mp3Files.length > 1 && results.every((r) => r!.pcm !== null && r!.pcm!.length > 0)
     if (allPcm) {
       const mergedPcm = Buffer.concat(results.map((r) => r!.pcm!))
       mergedPath = path.join(workDir, 'voiceover-merged.mp3')
+      job.currentLabel = `Encoding merged audio (${(mergedPcm.length / 1_000_000).toFixed(0)} MB)`
       await encodePcmToMp3(mergedPcm, mergedPath)
+      // EXACT by construction: s16le = 2 bytes/sample × 1 channel × 24kHz.
+      durationSeconds = mergedPcm.length / PCM_BYTES_PER_SEC
     } else if (mp3Files.length === 1) {
       mergedPath = mp3Files[0]
+      // Already measured with the same PCM-exact decode during synthesis.
+      durationSeconds = results[0]!.durSec > 0 ? results[0]!.durSec : null
     } else {
       // Legacy fallback (a PCM decode failed somewhere) — concat demuxer +
       // re-encode, byte-identical output format to the PCM encode above.
@@ -712,16 +775,30 @@ async function processVoiceoverJob(
       ])
     }
 
-    job.currentLabel = 'Measuring final duration'
+    // MEM FIX (OOM 2026-09-08: the kernel killed the dev server at 2.3GB RSS
+    // while a 413-chunk job ran): the per-chunk PCM buffers (~79MB at scale)
+    // are dead weight once the merged audio exists — release them BEFORE the
+    // encode + base64 phases stack on top. Nothing reads r.pcm after the
+    // merge (verified: allPcm/concat are the last readers).
+    for (const r of results) if (r) r.pcm = null
 
-    // ── Measure exact duration (FIX 1: PCM-decode count, ffprobe fallback) ──
-    const durationSeconds = await measureDecodedDurationSec(mergedPath)
+    if (durationSeconds === null) {
+      job.currentLabel = 'Measuring final duration'
+      try {
+        durationSeconds = await measureDecodedDurationSec(mergedPath)
+      } catch (err) {
+        // ffprobe failed too — the chunk-timeline sum is the honest fallback
+        // (never fail a finished synthesis over a duration probe).
+        console.warn(
+          '[voiceover] duration probe failed — using the chunk-timeline sum:',
+          err instanceof Error ? err.message : String(err)
+        )
+        durationSeconds = timelineSumSec
+      }
+    }
 
     // FIX 1d: verify the merged audio really is the chunk timeline's sum
     // (warn only — never fail a finished synthesis over a sub-50ms miss).
-    const timelineSumSec = chunkMetadata.length > 0
-      ? chunkMetadata[chunkMetadata.length - 1].endMs / 1000
-      : 0
     if (Math.abs(durationSeconds - timelineSumSec) > 0.05) {
       console.warn(
         `[voiceover] merged duration mismatch: decoded=${durationSeconds.toFixed(3)}s vs chunk-timeline sum=${timelineSumSec.toFixed(3)}s (Δ${(durationSeconds - timelineSumSec).toFixed(3)}s)`
@@ -937,12 +1014,20 @@ export async function GET(req: NextRequest) {
   // done — FIX 6 (task fix-2a): return the result WITHOUT consuming it. The
   // job stays in the Map for the 10-minute grace period so a dropped poll can
   // re-read a multi-minute synthesis result; cleanupExpiredJobs reclaims it.
-  const result = job.result!
-  return NextResponse.json({
-    success: true,
-    data: {
-      status: 'done',
-      ...result
-    }
+  //
+  // MEM FIX (OOM 2026-09-08): a done job's payload can be tens of MB (a
+  // 413-chunk result is ~35MB of base64). NextResponse.json re-stringified it
+  // on EVERY poll for the whole grace window — pure heap churn. Build the
+  // wire JSON exactly once, serve the cached string raw (allocation-free),
+  // and drop the structured result right after (the data lives on in
+  // doneJson — don't hold the same 35MB twice).
+  if (!job.doneJson) {
+    const result = job.result!
+    job.doneJson = JSON.stringify({ success: true, data: { status: 'done', ...result } })
+    job.result = undefined
+  }
+  return new Response(job.doneJson, {
+    status: 200,
+    headers: { 'content-type': 'application/json' }
   })
 }
