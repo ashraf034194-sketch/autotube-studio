@@ -30,7 +30,7 @@ import {
 import { startFlowAuto, tryFlowFallback } from '@/lib/autopilot/flow-auto'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
 import { startAutopilotRecovery } from '@/lib/autopilot/recovery'
-import { loadAllRunRows, loadRunRow, persistRunNow, resolveRunIdByVideoJobId, cancelPersist } from '@/lib/autopilot/persist'
+import { loadAllRunRows, loadRunRow, persistRunNow, resolveRunIdByVideoJobId, cancelPersist, saveResumeSidecar } from '@/lib/autopilot/persist'
 import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   autopilotJobs,
@@ -585,6 +585,12 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           }
           job.status = 'awaiting_images'
           job.artifacts.imageCount = 0
+          // RESTART-SAFE PAUSE: persist the resume context (voiceover audio +
+          // word timings) to the sidecar so a server restart resumes EXACTLY
+          // here instead of remaking the whole studio chain (old-history feed
+          // duplication + 25 MB of re-generated TTS — the owner's live
+          // complaint, 2026-09-09).
+          if (job.resume) void saveResumeSidecar(job.id, job.resume)
           void persistRunNow(job)
           console.log(
             `[autopilot ${job.id}] AWAITING IMAGES (${isSearch ? 'google-search' : 'flow'}) — ${data.total} ${isSearch ? 'keywords' : 'prompts'} ready (image job ${imgStartData.jobId}); run paused`

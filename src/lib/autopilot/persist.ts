@@ -151,6 +151,101 @@ export async function persistRunNow(job: AutopilotJobInternal): Promise<void> {
   await persistRun(job)
 }
 
+// ── Resume sidecar (restart-safe image-stage resumption) ─────────────────────
+//
+// THE "PORANI HISTORY" FIX (owner complaint 2026-09-09): a dev-server restart
+// used to force the recovery scheduler into a FULL re-drive — the whole studio
+// chain (Maya→Leo→Ava) re-announced every office event (the feed literally
+// showed the entire history twice), ~25 MB of TTS voiceover was regenerated,
+// and every already-landed Flow image was orphaned. The run row already
+// persists the prompts/slots/labels; the one missing piece was the VOICEOVER
+// AUDIO + word-timings (job.resume, in-memory only, too big for a SQLite JSON
+// column). This sidecar writes them to disk once at the pause, so an orphan
+// run can resume EXACTLY at the image stage — nothing remade, nothing
+// re-announced.
+
+import { promises as fsp } from 'node:fs'
+import path from 'node:path'
+import type { FlowResumeContext } from './store'
+
+const RESUME_DIR = process.env.AUTOTUBE_RESUME_DIR || '/tmp/autotube-resume'
+
+function resumeMetaPath(runId: string): string {
+  return path.join(RESUME_DIR, `${runId}.meta.json`)
+}
+function resumeBinPath(runId: string): string {
+  return path.join(RESUME_DIR, `${runId}.bin`)
+}
+
+interface ResumeSidecarMeta {
+  runId: string
+  savedAt: number
+  mimeType: string
+  audioDuration: number
+  script: string
+  chunks: FlowResumeContext['chunks']
+  imageJobId: string
+}
+
+/** Write the resume context (audio binary + timings meta) to disk. Best-effort
+ *  — never throws; a failed sidecar write only degrades to the old full
+ *  re-drive behavior. */
+export async function saveResumeSidecar(runId: string, resume: FlowResumeContext): Promise<void> {
+  try {
+    await fsp.mkdir(RESUME_DIR, { recursive: true })
+    const meta: ResumeSidecarMeta = {
+      runId,
+      savedAt: Date.now(),
+      mimeType: resume.mimeType,
+      audioDuration: resume.audioDuration,
+      script: resume.script,
+      chunks: resume.chunks,
+      imageJobId: resume.imageJobId
+    }
+    await fsp.writeFile(resumeBinPath(runId), Buffer.from(resume.audioBase64, 'base64'))
+    await fsp.writeFile(resumeMetaPath(runId), JSON.stringify(meta))
+  } catch (err) {
+    console.error(
+      `[autopilot-persist] resume sidecar write failed for ${runId}: ${err instanceof Error ? err.message : String(err)}`
+    )
+  }
+}
+
+/** Restore a run's in-memory resume context from the sidecar (a revived orphan
+ *  has none). Returns true when the context was restored; false when no
+ *  usable sidecar exists (older runs / tmp wiped → caller falls back to the
+ *  honest full re-drive). */
+export async function loadResumeSidecar(runId: string): Promise<FlowResumeContext | null> {
+  try {
+    const metaRaw = await fsp.readFile(resumeMetaPath(runId), 'utf-8')
+    const meta = JSON.parse(metaRaw) as ResumeSidecarMeta
+    const audioBuf = await fsp.readFile(resumeBinPath(runId))
+    if (audioBuf.length < 1000) return null
+    return {
+      audioBase64: audioBuf.toString('base64'),
+      mimeType: meta.mimeType || 'audio/mpeg',
+      audioDuration: meta.audioDuration,
+      script: meta.script,
+      chunks: meta.chunks,
+      imageJobId: meta.imageJobId
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Delete a run's sidecar (terminal cleanup). Best-effort. */
+export async function deleteResumeSidecar(runId: string): Promise<void> {
+  try {
+    await Promise.all([
+      fsp.rm(resumeMetaPath(runId), { force: true }),
+      fsp.rm(resumeBinPath(runId), { force: true })
+    ])
+  } catch {
+    /* best effort */
+  }
+}
+
 /** AUDIT fix (D16 — the DELETE resurrect race): cancel a run's pending
  *  debounced persist WITHOUT writing. Called by DELETE /api/autopilot so a
  *  3s-late debounce flush cannot re-INSERT a just-deleted row (which also
@@ -283,6 +378,20 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
   }
   const liveParsed = safeJson<Partial<AutopilotJob['live']>>(row.live, {})
 
+  const officeRevived = safeJson<OfficeEvent[]>(row.office, [])
+  // LEGACY DUPLICATE-ID SANITIZATION (React "two children with the same key"
+  // crash, live-observed 2026-09-09): rows written by several consecutive
+  // server restarts each restarted the event counter at 1, so one row can
+  // carry two events with the SAME id (13, 14, … then 13, 14, … again).
+  // Renumber every revived event with a time-floored base — strictly unique
+  // inside this run, and always BELOW any id nextOfficeEventId() will mint
+  // for new events (≥ Date.now() at their creation, which is > base + 60).
+  if (officeRevived.length > 1) {
+    const base = Date.now() - 1000 - officeRevived.length
+    officeRevived.forEach((ev, i) => {
+      ev.id = base + i
+    })
+  }
   const job: AutopilotJobInternal = {
     id: row.id,
     userId: row.userId ?? '',
@@ -295,7 +404,7 @@ export function reviveRunFromRow(row: RawRunRow): AutopilotJobInternal | null {
     publish: row.publish
       ? safeJson<PublishState | null>(row.publish, null) ?? undefined
       : undefined,
-    office: safeJson<OfficeEvent[]>(row.office, []),
+    office: officeRevived,
     stages: normalizedStages,
     live: {
       voiceover: { ...liveDefaults.voiceover, ...liveParsed.voiceover },

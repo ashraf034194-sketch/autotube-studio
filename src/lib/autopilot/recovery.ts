@@ -25,8 +25,8 @@
 // always re-drives through the CURRENT code, never a stale module closure.
 
 import { db } from '@/lib/db'
-import { autopilotJobs, getAutopilotJob, type AutopilotJobInternal } from './store'
-import { loadAllRunRows, persistRun, TERMINAL_ROW_TTL_MS } from './persist'
+import { autopilotJobs, getAutopilotJob, nextOfficeEventId, type AutopilotJobInternal } from './store'
+import { loadAllRunRows, persistRun, loadResumeSidecar, TERMINAL_ROW_TTL_MS } from './persist'
 
 const TICK_MS = 30_000
 const ZOMBIE_ROW_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -86,11 +86,13 @@ async function resumeLiveQuotaWait(job: AutopilotJobInternal): Promise<void> {
 }
 
 /** Best-effort office line without importing the full store (already
- *  imported above — tiny local helper for clarity). */
+ *  imported above — tiny local helper for clarity). Uses the shared
+ *  restart-safe event id so revived rows + fresh events never collide
+ *  (React duplicate-key fix, 2026-09-09). */
 function logOfficeSafe(job: AutopilotJobInternal, text: string): void {
   try {
     job.office = job.office ?? []
-    job.office.push({ id: Date.now(), t: Date.now(), agent: 'system', kind: 'info', text })
+    job.office.push({ id: nextOfficeEventId(), t: Date.now(), agent: 'system', kind: 'info', text })
     if (job.office.length > 60) job.office.splice(0, job.office.length - 60)
   } catch {
     /* office feed is cosmetic */
@@ -194,6 +196,61 @@ async function tick(): Promise<void> {
         await kickStalledImageEngine(inMemory)
         continue
       }
+
+      // ── ORPHAN, awaiting_images, FLOW run → RESUME AT THE IMAGE STAGE ──
+      // (NO full re-drive). Live-observed 2026-09-09: every dev-server
+      // restart re-drove the run from the transcript — the whole Maya→Leo→
+      // Ava chain re-announced every office event (the feed showed the
+      // complete history twice = the owner's "porani history" complaint),
+      // ~25 MB of TTS voiceover was regenerated, and every already-landed
+      // Flow image was orphaned. The run row already carries prompts +
+      // slot statuses; the resume sidecar carries the voiceover audio +
+      // word timings; the images are on disk. Rebuild the in-memory image
+      // job and kick the Flow engine — the run continues EXACTLY where it
+      // paused. (Search orphans keep the full re-drive: their engine needs
+      // alt-prompts that the row does not persist.)
+      if (job.status === 'awaiting_images' && (job.settings?.imageSource ?? '') === 'flow') {
+        autopilotJobs.set(job.id, job) // adopt FIRST so the engine can find it
+        try {
+          const imagesRoute = await import('@/app/api/images/route')
+          const revived = imagesRoute.reviveImageJobFromRun(job)
+          if (revived) {
+            // The voiceover resume context is OPTIONAL here: new runs get it
+            // from the resume sidecar; legacy runs (paused before the sidecar
+            // existed) re-record the narration once at video time (TTS only,
+            // see runVideoStage) — either way, no full studio remake.
+            const resumeCtx = await loadResumeSidecar(job.id)
+            if (resumeCtx) job.resume = resumeCtx
+            const flowAuto = await import('@/lib/autopilot/flow-auto')
+            const res = await flowAuto.startFlowAuto(job.id)
+            if (res.ok) {
+              log(
+                `orphan ${job.id} RESUMED at the image stage (no remake — history intact, ${job.live.images.completed}/${job.live.images.total || '?'} images kept, voiceover ${resumeCtx ? 'reused from sidecar' : 'will re-record at video time'})${res.alreadyRunning ? ' — engine already running' : ''}`
+              )
+            } else {
+              // Honest pause (bridge not connected / login needed) — mirror
+              // the refusal reason into the label so the UI tells the user
+              // exactly what to do (same story the watchdog tells).
+              if (job.live?.images) {
+                job.live.images.currentLabel = (
+                  'Waiting for Google Flow — connect once to resume (strict AI mode: only AI images). ' +
+                  (res.error ?? '')
+                ).slice(0, 240)
+                job.live.images.error = undefined
+              }
+              log(`orphan ${job.id} resumed its state but stays paused (strict AI mode) — ${res.error ?? 'bridge not ready'}`)
+              void persistRun(job)
+            }
+            continue
+          }
+          // No prompts in the row (older run) — fall through to the honest
+          // full re-drive below.
+          log(`orphan ${job.id} cannot resume in place (prompts missing from the row) — falling back to a full re-drive`)
+        } catch (err) {
+          log(`orphan image-stage resume failed for ${job.id}: ${err instanceof Error ? err.message : String(err)} — falling back to a full re-drive`)
+        }
+      }
+
       // ORPHAN: a restart (or crash) killed the driver. Re-drive from the
       // saved transcript — the script + publish plan survive, so the end
       // promise (video made + upload at the scheduled time) holds.
@@ -243,14 +300,30 @@ async function tick(): Promise<void> {
 const gWatch = globalThis as unknown as {
   __imageEngineWatch?: Map<
     string,
-    { lastCompleted: number; lastProgressAt: number; kicks: number }
+    { lastCompleted: number; lastProgressAt: number; kicks: number; lastResetAt?: number }
   >
 }
-const watchState: Map<string, { lastCompleted: number; lastProgressAt: number; kicks: number }> =
+const watchState: Map<string, { lastCompleted: number; lastProgressAt: number; kicks: number; lastResetAt?: number }> =
   (gWatch.__imageEngineWatch ??= new Map())
 
 const STALL_MS = 3 * 60 * 1000
 const MAX_AUTO_KICKS = 2
+/** Reconnect-reset spacing (feed-spam fix, live-observed 2026-09-09): the
+ *  bridge kept answering loginState 'ready' while Google demanded login per
+ *  generation, so the reset fired on EVERY 3-minute stall tick and the feed
+ *  filled with "Ava → Rex: batch 1/12" announcements every few minutes for
+ *  nearly two hours. A reset now needs 10 quiet minutes since the previous
+ *  one — the user's genuine reconnect (browser-side auto-start on the Flow
+ *  page) still revives instantly, only the background loop is throttled. */
+const RESET_SPACING_MS = 10 * 60 * 1000
+
+/** One reconnect-reset opportunity (shared by both probe sites): honors the
+ *  spacing rule and records when it fired. */
+function spendReconnectReset(st: { kicks: number; lastResetAt?: number }): boolean {
+  if (Date.now() - (st.lastResetAt ?? 0) < RESET_SPACING_MS) return false
+  st.lastResetAt = Date.now()
+  return true
+}
 
 async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> {
   if (job.status !== 'awaiting_images') {
@@ -294,9 +367,11 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
         const { getBridgeStatus } = await import('@/lib/flow-bridge')
         const bs = await getBridgeStatus()
         if (bs.ok && !bs.offline && (bs.mode === 'simulation' || bs.loginState === 'ready')) {
-          st.kicks = 0
-          watchState.set(job.id, st)
-          log(`watchdog: the Google Flow session is BACK for ${job.id} — kick budget reset (new episode)`)
+          if (spendReconnectReset(st)) {
+            st.kicks = 0
+            watchState.set(job.id, st)
+            log(`watchdog: the Google Flow session is BACK for ${job.id} — kick budget reset (new episode)`)
+          }
         }
       } catch {
         /* best effort — the gate below stays honest */
@@ -328,7 +403,8 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
       }
       // RECONNECT RESET (fast path — already done above before the gate; kept
       // here as a second chance in case the bridge became ready between the
-      // two checks).
+      // two checks). Spacing-guarded so a falsely-'ready' bridge cannot loop
+      // the re-kick every stall tick (feed spam, live-observed 2026-09-09).
       if (st.kicks >= MAX_AUTO_KICKS) {
         const diedText = String(
           job.live?.images?.error ?? job.live?.images?.currentLabel ?? engineRun?.lastError ?? ''
@@ -341,8 +417,10 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
           const { getBridgeStatus } = await import('@/lib/flow-bridge')
           const bs = await getBridgeStatus()
           if (bs.ok && !bs.offline && (bs.mode === 'simulation' || bs.loginState === 'ready')) {
-            st.kicks = 0
-            log(`watchdog: the Google Flow session is BACK for ${job.id} — kick budget reset (new episode)`)
+            if (spendReconnectReset(st)) {
+              st.kicks = 0
+              log(`watchdog: the Google Flow session is BACK for ${job.id} — kick budget reset (new episode)`)
+            }
           }
         }
       }
@@ -377,7 +455,7 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
               'Waiting for Google Flow — connect once to resume (strict AI mode: this video uses only AI images). ' +
               res.error
             ).slice(0, 240)
-            job.live.images.error = null
+            job.live.images.error = undefined
             const persist = await import('./persist')
             void persist.persistRun(job)
           }

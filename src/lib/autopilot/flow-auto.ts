@@ -19,7 +19,7 @@
 // offline or not logged in, the run simply stays in 'awaiting_images' and
 // the manual handoff (copy prompts → generate in Flow → upload) still works.
 
-import { characterSearchTerms, getFlowImageJob, saveFlowImage } from '@/app/api/images/route'
+import { characterSearchTerms, getFlowImageJob, reviveImageJobFromRun, saveFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
 import { getFlowSettings } from '@/lib/flow-settings'
@@ -179,7 +179,23 @@ export async function startFlowAuto(
     return { ok: false, error: `This run is not waiting for images (status: ${job.status}).` }
   }
   if (!job.live.images.jobId) return { ok: false, error: 'This run has no image job.' }
-  const imageJob = getFlowImageJob(job.live.images.jobId)
+  let imageJob = getFlowImageJob(job.live.images.jobId)
+  if (!imageJob && (job.live.images.prompts?.length ?? 0) > 0) {
+    // RESTART-SAFE REVIVAL: the in-memory image job died with the process,
+    // but the run row carries the prompts + slot statuses (received images
+    // are on disk). Rebuild it instead of refusing — the run resumes exactly
+    // at the image stage, no remake, no duplicated history.
+    try {
+      if (reviveImageJobFromRun(job)) {
+        imageJob = getFlowImageJob(job.live.images.jobId) ?? undefined
+        console.log(
+          `[flow-auto] image job ${job.live.images.jobId} revived from the run row (restart-safe resume).`
+        )
+      }
+    } catch {
+      /* fall through to the honest refusal below */
+    }
+  }
   if (!imageJob || !imageJob.prompts || imageJob.status !== 'awaiting') {
     return { ok: false, error: 'The image job is not ready for generation (prompts missing).' }
   }
@@ -434,6 +450,7 @@ async function startBatchEngine(
     const jobId = r.jobId ?? null
     const resolvedDone = new Set<string>()
     const resolvedGone = new Set<string>() // error / saved-failed / run-moved-on
+    let sampleItemError: string | null = null // first tile's words (all-failed story)
     const batchDeadline =
       Date.now() +
       (run.mode === 'simulation'
@@ -552,6 +569,7 @@ async function startBatchEngine(
             resolvedGone.add(it.id)
             run.failedCount++
             const errText = item.error ?? 'Generation failed in the batch.'
+            if (!sampleItemError) sampleItemError = errText
             run.lastError = errText
             log(run, `Slot ${it.index + 1}: ${errText}`)
           }
@@ -570,9 +588,15 @@ async function startBatchEngine(
             if (/login required|prompt box was not found|may not be secure|session ended/i.test(bst.error)) {
               run.status = 'error'
               log(run, `Batch died — ${bst.error}`)
-            } else if (/rejected this generation|unusual activity/i.test(bst.error)) {
+            } else if (
+              /rejected this generation|unusual activity|failed to generate|sorry,|generation failed/i.test(
+                bst.error
+              )
+            ) {
               // GOOGLE REJECTION: the session is FINE — Google refused the
-              // generation itself. Surface Google's own words; strict mode.
+              // generation itself (per-job flavor, live-observed: "Failed
+              // Sorry, this video failed to generate"). Surface Google's own
+              // words; strict mode.
               run.status = 'error'
               log(run, `Google rejected the generation — ${bst.error}`)
             } else if ((bst.stalled === true || bst.phase === 'stalled') && run.doneCount === 0) {
@@ -580,6 +604,18 @@ async function startBatchEngine(
                 'Generation stalled with zero images — the Flow session may have ended OR Google is blocking generations from this account. This run stays paused for AI images (strict AI mode); check the AI studio connection.'
               run.status = 'error'
               log(run, `Batch stalled with zero images — ${bst.error}`)
+            } else if (resolvedDone.size === 0 && run.doneCount === 0) {
+              // ZERO-PROGRESS JOB ERROR (feed-spam root cause, live-observed
+              // 2026-09-09): "Flow's Agent composer was not found or the
+              // block did not land" matched NONE of the death patterns, so
+              // the engine fell through to "Batch N complete — 0/20
+              // requeued" and burned EVERY remaining batch in minutes,
+              // announcing each one — while nothing could ever land. When a
+              // job-level error ends a batch with ZERO images ever received,
+              // pause strictly instead; the next engine start (user connect /
+              // watchdog) owns the retry.
+              run.status = 'error'
+              log(run, `Batch died with zero images — ${bst.error}`)
             }
           }
           break
@@ -596,6 +632,24 @@ async function startBatchEngine(
 
     // ─│ Rex announces: "Batch N complete" ─│
     const received = resolvedDone.size
+    if (
+      run.status !== 'error' &&
+      received === 0 &&
+      resolvedGone.size >= items.length &&
+      run.doneCount === 0 &&
+      sampleItemError
+    ) {
+      // EVERY tile failed with ZERO images ever landing and no job-level
+      // error (per-tile Google rejections, live-observed: "Sorry, this
+      // video failed to generate" × 20). The retry ladder would announce
+      // every remaining batch for nothing — Google is refusing this
+      // account's generations right now. Strict pause with Google's own
+      // words; the hard-retry resumes when the account recovers (next
+      // engine start).
+      run.status = 'error'
+      run.lastError = sampleItemError
+      log(run, `Batch ${batchNo} failed with zero images — ${sampleItemError}`)
+    }
     if (run.status !== 'error') {
       const missing = items.length - received
       log(

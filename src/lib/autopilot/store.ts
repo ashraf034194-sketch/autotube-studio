@@ -158,16 +158,32 @@ const OFFICE_HANDOFF_SEARCH: Record<AutopilotStageKey, string> = {
   images: 'Keywords handed to the photo scouts'
 }
 
+/**
+ * Restart-safe monotonic office-event id.
+ *
+ * The counter lives on globalThis (hot-reload safe), but a FULL dev-server
+ * restart resets it to zero while run rows keep their old events (ids 1..60).
+ * A fresh counter then re-issued id 1, 2, … and collided with the revived
+ * events → React "two children with the same key" crash (live-observed
+ * 2026-09-09, agent-office.tsx feed). Flooring the id at Date.now() makes
+ * every new id strictly greater than anything a previous process wrote
+ * (clock is monotonic across restarts; two pushes in the same millisecond
+ * still stay unique via the +1).
+ */
+export function nextOfficeEventId(): number {
+  const seq = Math.max(Date.now(), (gOffice.__officeEventSeq ?? 0) + 1)
+  gOffice.__officeEventSeq = seq
+  return seq
+}
+
 export function logOfficeEvent(
   job: AutopilotJob | AutopilotJobInternal,
   agent: OfficeAgentKey,
   kind: OfficeEvent['kind'],
   text: string
 ): void {
-  const seq = (gOffice.__officeEventSeq ??= 0) + 1
-  gOffice.__officeEventSeq = seq
   const events = (job.office ??= [])
-  events.push({ id: seq, t: Date.now(), agent, kind, text })
+  events.push({ id: nextOfficeEventId(), t: Date.now(), agent, kind, text })
   if (events.length > MAX_OFFICE_EVENTS) events.splice(0, events.length - MAX_OFFICE_EVENTS)
 }
 
@@ -346,16 +362,125 @@ const POLL = { video: 2000 }
 const DEADLINE = { video: 2 * 60 * 60 * 1000 } // matches the video route's own 2h TTL
 
 /**
+ * Re-synthesize the voiceover for a LEGACY run whose resume context was lost
+ * to a server restart (runs paused before the resume sidecar existed). TTS
+ * only — the script is on the job, the images stay on disk, nothing else is
+ * remade and no office history is duplicated. Returns the rebuilt resume
+ * context, or null when the voiceover could not be made.
+ */
+async function synthesizeVoiceoverForResume(job: AutopilotJobInternal): Promise<FlowResumeContext | null> {
+  const imageJobId = job.live.images.jobId
+  if (!imageJobId) return null
+  const script = (job.artifacts.rewrittenScript || job.transcript || '').trim()
+  if (script.length < 40) return null
+  try {
+    const { POST: voiceoverPOST, GET: voiceoverGET } = await import('@/app/api/voiceover/route')
+    const start = await callRoute(
+      voiceoverPOST,
+      jsonPOST(
+        `${INTERNAL_BASE}/api/voiceover`,
+        { text: script, voice: job.settings.voice, speed: job.settings.speed },
+        job.userId
+      )
+    )
+    const startData = start.json.data as { jobId?: string } | undefined
+    if (!start.ok || !start.json.success || !startData?.jobId) return null
+    job.live.voiceover.status = 'processing'
+    job.live.voiceover.totalChunks = 0
+    const deadline = Date.now() + 30 * 60_000
+    for (;;) {
+      if (Date.now() > deadline) return null
+      await new Promise((r) => setTimeout(r, 2000))
+      const poll = await callRoute(
+        voiceoverGET,
+        jsonGET(`${INTERNAL_BASE}/api/voiceover?jobId=${encodeURIComponent(startData.jobId)}`, job.userId)
+      )
+      const data = poll.json.data as
+        | { status: 'processing'; completedChunks: number; totalChunks: number }
+        | {
+            status: 'done'
+            audioBase64: string
+            mimeType: string
+            durationSeconds: number
+            chunks: { text: string; startMs: number; endMs: number; words?: { text: string; startMs: number; endMs: number }[] }[]
+          }
+        | undefined
+      if (!poll.json.success || !data) return null
+      if (data.status === 'processing') {
+        job.live.voiceover.completedChunks = data.completedChunks
+        job.live.voiceover.totalChunks = data.totalChunks
+        persistRunSoon(job)
+        continue
+      }
+      const ctx: FlowResumeContext = {
+        audioBase64: data.audioBase64,
+        mimeType: data.mimeType,
+        audioDuration: data.durationSeconds,
+        script,
+        chunks: data.chunks,
+        imageJobId
+      }
+      // Keep it on disk too — a later restart must not re-record it again.
+      try {
+        const { saveResumeSidecar } = await import('./persist')
+        void saveResumeSidecar(job.id, ctx)
+      } catch {
+        /* best-effort */
+      }
+      logOfficeEvent(
+        job,
+        'voiceover',
+        'info',
+        `Leo re-recorded the narration after the restart (${data.chunks.length} segments, images kept — nothing else was remade).`
+      )
+      job.live.voiceover.status = 'done'
+      job.live.voiceover.completedChunks = data.chunks.length
+      job.live.voiceover.totalChunks = data.chunks.length
+      persistRunSoon(job)
+      return ctx
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
  * Run stage 5 (video assembly) to completion on the CURRENT job, using the
  * resume context stored when the pipeline paused at the Flow handoff. Called
  * by POST /api/autopilot/flow-finish once the user has uploaded ≥ 1 image.
  */
 export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
-  const resume = job.resume
+  // ── RESTART-SAFE RESUME CONTEXT ──────────────────────────────────────────
+  // 1. live in memory (normal path)
+  // 2. the resume sidecar on disk (run paused, then the server restarted —
+  //    written at the awaiting_images pause, see persist.ts)
+  // 3. LEGACY runs (paused before the sidecar existed): re-synthesize the
+  //    voiceover ONCE from the saved script. TTS only — no full studio
+  //    remake, no duplicated office history, no orphaned images (the old
+  //    answer to a missing resume was a whole-pipeline re-drive).
+  let resume: FlowResumeContext | null | undefined = job.resume
   if (!resume) {
-    failJob(job, 'video', 'Internal error: resume context missing for the video stage.')
+    try {
+      const { loadResumeSidecar } = await import('./persist')
+      resume = await loadResumeSidecar(job.id)
+      if (resume) job.resume = resume
+    } catch {
+      /* fall through to re-synthesis */
+    }
+  }
+  if (!resume) {
+    updateStage(job, 'video', 'Re-recording the narration after the restart (the images are kept)…')
+    resume = await synthesizeVoiceoverForResume(job)
+  }
+  if (!resume) {
+    failJob(
+      job,
+      'video',
+      'The narration audio was lost in a server restart and could not be re-recorded. Start the run again from the Create page — your script is saved in this run.'
+    )
     return
   }
+  job.resume = resume
   try {
     beginStage(job, 'video', 'Preparing clips, captions and music…')
     // FREE THE RAM first: video assembly (ffmpeg + sharp) needs headroom and

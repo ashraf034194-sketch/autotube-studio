@@ -243,6 +243,76 @@ EXAMPLE (Style DNA: "cinematic photorealistic 16:9, warm golden-hour palette, so
 Albert Einstein writing equations on a chalkboard in a lecture hall, cinematic photorealistic 16:9, warm golden-hour palette, soft directional lighting, eye-level medium shots, no text overlay, no watermark
 Albert Einstein riding a bicycle on a tree-lined street, cinematic photorealistic 16:9, warm golden-hour palette, soft directional lighting, eye-level medium shots, no text overlay, no watermark`
 
+// ─── Prompt composition helpers (fail-soft fallback + dedup re-anchor) ───────
+//
+// Live-observed 2026-09-09 (owner's "yeh sub kia ha" paste): the fail-soft
+// and re-anchor paths GLUED everything they had — a 440-char stick-figure
+// character template + a mid-sentence raw narration chunk + the cinematic
+// photorealistic Style DNA + a duplicated "no text overlay" tail — handing
+// the image model two OPPOSITE styles (flat 2D stickmen vs volumetric-ray
+// photorealism) in one prompt. These helpers keep every composed prompt
+// coherent: word-boundary trimming, a lock-aware style tail (a LONG lock is
+// a style template in its own right and never takes the photographic DNA),
+// and a deduped no-text tail.
+
+/** Trim to a sentence or word boundary — never hand the image model a
+ *  cut-off word (or a dangling "…limbs, no —"). */
+function wordSlice(s: string, max: number): string {
+  const t = (s ?? '').trim().replace(/\s+/g, ' ')
+  if (t.length <= max) return t
+  const cut = t.slice(0, max)
+  // Prefer ending on a completed sentence when one fits comfortably.
+  const dot = cut.lastIndexOf('. ')
+  if (dot > max * 0.4) return cut.slice(0, dot + 1).trim()
+  // Otherwise a word boundary, minus a dangling stopword tail.
+  const at = cut.lastIndexOf(' ')
+  return (at > max * 0.4 ? cut.slice(0, at) : cut)
+    .replace(/[\s,;:]+(no|and|or|the|a|an|with|of|to|in)$/i, '')
+    .replace(/[,;:.\s]+$/, '')
+    .trim()
+}
+
+/** True when the character lock is really a full STYLE template ("minimalist
+ *  2D stick-figure cartoon, flat vector, no gradients…"), not a pure
+ *  character description. Gluing the photographic Style DNA onto such a lock
+ *  gives the image model two contradictory styles at once. */
+function lockIsStyleTemplate(lock: string): boolean {
+  if (lock.length > 120) return true
+  return /cartoon|vector|flat |flat,|illustrat|sketch|stick ?figure|comic|anime|watercolor|pixel art|3d render|line art|drawing style/i.test(
+    lock
+  )
+}
+
+/** The style tail for a composed prompt: the Style DNA only when it cannot
+ *  fight the character lock; the no-text clause always, never duplicated. */
+function styleTailForLock(styleDna: string, characterPrompt?: string): string {
+  const lock = (characterPrompt ?? '').trim()
+  const style = (styleDna ?? '').trim()
+  const base = lock && lockIsStyleTemplate(lock) ? '' : style
+  if (!base) return 'no text overlay, no watermark'
+  return /no text overlay/i.test(base) ? base : `${base}, no text overlay, no watermark`
+}
+
+/** A coherent fallback prompt: trimmed lock + word-boundary chunk + a style
+ *  tail that cannot contradict the lock. (Replaces the old raw
+ *  `slice(0,200) + slice(0,100) + DNA + tail` gluing.) Exported for testing. */
+export function fallbackPromptFor(
+  chunkText: string,
+  styleDna: string,
+  characterPrompt?: string
+): string {
+  const lock = (characterPrompt ?? '').trim()
+  const scene = wordSlice(chunkText, 110)
+  if (lock) {
+    return `${wordSlice(lock, 160)} — ${scene}, ${styleTailForLock(styleDna, lock)}`
+  }
+  const style = (styleDna ?? '').trim()
+  const tail = style
+    ? styleTailForLock(style, '')
+    : 'cinematic photorealistic, no text overlay, no watermark'
+  return `${scene}, ${tail}`
+}
+
 async function generateOneBatch(
   batchChunks: ImageChunk[],
   styleDna: string,
@@ -313,11 +383,7 @@ async function generateOneBatch(
   // the locked character too (character FIRST — rule L survives fail-soft).
   while (lines.length < batchChunks.length) {
     const missingChunk = batchChunks[lines.length]
-    lines.push(
-      characterPrompt && characterPrompt.trim().length > 0
-        ? `${characterPrompt.trim().slice(0, 200)} ${missingChunk.text.slice(0, 100)}, ${styleDna}, no text overlay, no watermark`
-        : `${missingChunk.text.slice(0, 150)}, ${styleDna}, photorealistic, no text overlay, no watermark`
-    )
+    lines.push(fallbackPromptFor(missingChunk.text, styleDna, characterPrompt))
   }
   return lines.slice(0, batchChunks.length)
 }
@@ -353,12 +419,7 @@ async function generatePromptBatches(
           `[images] Prompt batch ${b + 1}/${batches.length} failed:`,
           err instanceof Error ? err.message : String(err)
         )
-        results[b] = batches[b].map(
-          (c) =>
-            characterPrompt && characterPrompt.trim().length > 0
-              ? `${characterPrompt.trim().slice(0, 200)} ${c.text.slice(0, 100)}, ${styleDna}, no text overlay, no watermark`
-              : `${c.text.slice(0, 150)}, ${styleDna}, photorealistic, no text overlay, no watermark`
-        )
+        results[b] = batches[b].map((c) => fallbackPromptFor(c.text, styleDna, characterPrompt))
       }
       completed++
       onProgress?.(completed, batches.length)
@@ -404,10 +465,16 @@ function promptSceneTokens(
   styleDna?: string
 ): Set<string> {
   let s = prompt.toLowerCase()
-  // Strip the character-lock prefix (it repeats by design).
+  // Strip the character-lock prefix (it repeats by design). The lock may be
+  // glued in full OR as its trimmed word-slice (fallbackPromptFor / the
+  // re-anchor below) — strip whichever prefix is actually present.
   const lock = characterPrompt?.trim().toLowerCase()
-  if (lock && lock.length > 8 && s.startsWith(lock.slice(0, Math.min(80, lock.length)))) {
-    s = s.slice(lock.length)
+  if (lock && lock.length > 8) {
+    const head = lock.slice(0, Math.min(80, lock.length))
+    if (s.startsWith(head)) {
+      const cut = wordSlice(lock, 160)
+      s = s.startsWith(cut) ? s.slice(cut.length) : s.slice(lock.length)
+    }
   }
   // Strip the FULL Style DNA (it rides in every prompt and would swamp the
   // scene tokens — distinct scenes scored 0.64 "similar" purely from style).
@@ -478,15 +545,17 @@ function dedupPrompts(
       const chunk = (chunkTexts[i] ?? '').trim().replace(/\s+/g, ' ')
       if (chunk.length < 12) return prompt // nothing to anchor to
       const distinct = distinctiveKeywords(chunk, seenTokenSets[twinIdx])
-      const anchor = chunk.slice(0, 150)
+      const anchor = wordSlice(chunk, 150)
       rewrites++
-      const tail = /no text overlay/i.test(style ?? '')
-        ? `${style ? `, ${style}` : ''}`
-        : `${style ? `, ${style}` : ''}, no text overlay, no watermark`
+      // COHERENT RE-ANCHOR (2026-09-09): the old version glued the FULL lock
+      // + the raw mid-sentence chunk + the Style DNA + a duplicated no-text
+      // tail — a 440-char prompt carrying two opposite styles (flat 2D
+      // stickmen + cinematic photorealism). Same parts, composed sanely now:
+      // trimmed lock, word-boundary anchor, lock-aware style tail.
+      const tail = styleTailForLock(style, lock)
       return (
-        (lock ? `${lock} ` : '') +
-        `${anchor}${distinct ? ` — distinct visual moment: ${distinct}` : ''}` +
-        tail
+        (lock ? `${wordSlice(lock, 160)} — ` : '') +
+        `${anchor}${distinct ? ` — distinct visual moment: ${distinct}` : ''}, ${tail}`
       )
     }
     return prompt
@@ -1111,6 +1180,67 @@ async function processJob(
 /** Look up a Flow-mode image job (must exist + have prompts ready). */
 export function getFlowImageJob(jobId: string): ImageJob | undefined {
   return jobs.get(jobId)
+}
+
+/**
+ * RESTART-SAFE REVIVAL (owner complaint 2026-09-09: "porani history" — the
+ * whole studio chain re-announced on every server restart): rebuild the
+ * in-memory image job for a run whose process died.
+ *
+ * Everything needed already survives the restart:
+ *   • prompts + styleDna + slot statuses ride in the run row (live.images)
+ *   • received images live on disk at IMAGE_DIR_ROOT/<jobId>/<index>.jpg
+ * Only the in-memory ImageJob object was lost — this rebuilds it so the
+ * engine can resume EXACTLY at the image stage (no voiceover remake, no
+ * duplicated office history, no orphaned images).
+ *
+ * Returns true when the job is live again (already present or rebuilt);
+ * false when the row carries no prompts (older run) — the caller then falls
+ * back to the honest full re-drive.
+ */
+export function reviveImageJobFromRun(run: {
+  id: string
+  userId: string
+  settings: { imageSource: string; characterPrompt?: string }
+  live: { images: { jobId: string | null; prompts?: string[]; styleDna?: string | null; total: number; completed: number; failed: number; slots: Array<{ index: number; status: 'pending' | 'done' | 'error'; chunkText?: string; error?: string }> } }
+}): boolean {
+  const jobId = run.live.images.jobId
+  if (!jobId) return false
+  if (jobs.has(jobId)) return true
+  const prompts = run.live.images.prompts
+  if (!prompts || prompts.length === 0) return false
+  const slots = run.live.images.slots
+  const total = Math.max(run.live.images.total || prompts.length, slots.length || prompts.length)
+  // Guard against a stale/mismatched slot array (row written mid-write).
+  const safeSlots: ImageSlot[] = []
+  for (let i = 0; i < total; i++) {
+    const s = slots[i]
+    safeSlots.push({
+      index: s?.index ?? i,
+      status: s?.status ?? 'pending',
+      chunkText: s?.chunkText ?? undefined,
+      error: s?.error ?? undefined
+    })
+  }
+  const ij: ImageJob = {
+    id: jobId,
+    ownerUserId: run.userId,
+    status: 'awaiting',
+    mode: run.settings.imageSource === 'search' ? 'search' : 'flow',
+    total,
+    completed: run.live.images.completed,
+    waiting: 0,
+    failed: run.live.images.failed,
+    slots: safeSlots,
+    prompts,
+    chunks: safeSlots.map((s) => ({ text: s.chunkText ?? '' })),
+    characterPrompt: run.settings.characterPrompt,
+    styleDna: run.live.images.styleDna ?? undefined,
+    createdAt: Date.now(),
+    currentLabel: `${run.live.images.completed}/${total} images received — resuming after the restart`
+  }
+  jobs.set(jobId, ij)
+  return true
 }
 
 /** Indices of slots still waiting for an image, in order. */
