@@ -11,3 +11,4 @@ export type AppPage =
   | 'flow'
   | 'youtube'
   | 'why'
+  | 'connections'

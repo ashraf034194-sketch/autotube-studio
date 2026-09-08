@@ -2958,7 +2958,7 @@ export function VeoSettingsCard() {
   )
 }
 
-function FlowConnectCard() {
+export function FlowConnectCard() {
   const { toast } = useToast()
   const [bridge, setBridge] = useState<BridgeStatusClient | null>(null)
   const [typed, setTyped] = useState('')
@@ -3358,6 +3358,10 @@ interface BridgeStatusClient {
   chromiumFound?: boolean
   pageUrl?: string | null
   loginState?: 'unknown' | 'needs-login' | 'ready'
+  /** The signed-in Google account (null until a cookie-transfer or an
+   *  in-browser sign-in verifies one). Surfaced on the Connections page
+   *  so the user can SEE which account the engine drives. */
+  sessionEmail?: string | null
   queue?: { pending: number; activeId: string | null; done: number; failed: number }
   lastError?: string | null
 }

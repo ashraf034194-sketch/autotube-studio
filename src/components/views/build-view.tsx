@@ -20,6 +20,7 @@ import {
   Clock,
   ExternalLink,
   Loader2,
+  Plug,
   Rocket,
   ShieldCheck,
   WandSparkles,
@@ -429,6 +430,41 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
                     and shut the laptop; nothing is lost.
                   </p>
                 </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {/* ── 2c. THE RECONNECT BANNER — a flow run paused mid-build for
+                      AI images points at the Connections page (owner
+                      request 2026-10: “jab video banane ke dauran disconnect
+                      ho to banda connect kar paye easily”). One click from
+                      here to the connect hub; the resume itself is
+                      automatic once a source is live. ── */}
+          {snap?.status === 'awaiting_images' && snap.settings.imageSource === 'flow' && (
+            <Card className="border-amber-500/40 bg-amber-500/[0.06]">
+              <CardContent className="flex flex-wrap items-center gap-3 p-4 sm:p-5">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-amber-500/40 bg-amber-500/10">
+                  <Plug className="h-5 w-5 text-amber-500" aria-hidden="true" />
+                </span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="text-sm font-semibold leading-relaxed">
+                    {aiPaused
+                      ? 'The Google Flow session ended — this video is paused mid-build.'
+                      : 'This video is paused at the AI-image stage.'}
+                  </p>
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {snap.live.images.currentLabel ??
+                      'Connect Google Flow (or the VEO API) once — kept images stay and the run resumes automatically.'}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  className="h-11 shrink-0 bg-amber-500 text-zinc-950 hover:bg-amber-400"
+                  onClick={() => onNavigate('connections')}
+                >
+                  <Plug className="mr-1.5 h-4 w-4" aria-hidden="true" />
+                  Reconnect now
+                </Button>
               </CardContent>
             </Card>
           )}

@@ -198,7 +198,18 @@ function insertItems(jobId: string, items: Array<{ id: string; prompt: string }>
   const now = Date.now()
   for (const it of items) {
     const existing = itemRow(it.id)
-    if (existing && existing.status === 'done') continue // keep the image
+    if (existing && existing.status === 'done') {
+      // ADOPT the already-landed image into THIS job (status done + file
+      // kept, prompt refreshed): a retry enqueue for a task whose image
+      // already exists on disk must NOT build an EMPTY job — the app's
+      // batch watcher polls THIS job's items, and a zero-item job resolves
+      // instantly as "0/N images received" while the images sit on disk
+      // unretrieved (live-observed 2026-10: bridge restart with 20/29
+      // images landed, the 9-slot retries created empty jobs, the run
+      // burned its whole retry budget for nothing).
+      db.run(`UPDATE items SET job_id = ?, prompt = ? WHERE task_id = ?`, [jobId, it.prompt, it.id])
+      continue
+    }
     if (existing && existing.job_id === jobId && (existing.status === 'queued' || existing.status === 'running')) continue
     db.run(
       `INSERT INTO items (task_id, job_id, prompt, status, created_at)

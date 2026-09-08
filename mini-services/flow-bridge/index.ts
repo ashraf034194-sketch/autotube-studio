@@ -240,6 +240,17 @@ interface BridgeState {
    *  with "Execution context destroyed", and both died with false
    *  "composer not found" errors). */
   engineBusy?: boolean
+  /** ENGINE-MUTEX OWNERSHIP TOKEN (deadlock cure, 2026-10): each engine
+   *  run increments this when it acquires the single-engine mutex; a run
+   *  only releases the mutex in its finally when the token still matches.
+   *  A zombie runBatch whose promise never resolves (hung browser call the
+   *  browser-kill did not reject) is force-released by the scheduler — and
+   *  thanks to the token, that zombie's LATE finally can never release a
+   *  NEWER engine's mutex. */
+  engineToken?: number
+  /** When the scheduler FIRST saw the mutex held with no live batch (the
+   *  30s grace before the force-release fires). */
+  engineStuckSince?: number
   /** COOKIE-IMPORT LOCK: one import dance at a time — concurrent pastes
    *  (double-click / retry) share ONE page and their gotos used to cancel
    *  each other mid-flight (net::ERR_ABORTED). While set, the session
@@ -295,6 +306,8 @@ if (S.agentSettingsDone === undefined) S.agentSettingsDone = false
 if (S.lastLoginDeathAt === undefined) S.lastLoginDeathAt = 0
 if (S.loginRevivedAt === undefined) S.loginRevivedAt = 0
 if (S.engineBusy === undefined) S.engineBusy = false
+if (S.engineToken === undefined) S.engineToken = 0
+if (S.engineStuckSince === undefined) S.engineStuckSince = undefined
 if (S.importing === undefined) S.importing = false
 if (S.importWaiters === undefined) S.importWaiters = []
 
@@ -2011,14 +2024,25 @@ async function runBatch(): Promise<void> {
     }
     job.phase = 'submitting'
     if (jobId) q.setJobPhase(jobId, 'submitting')
+    console.log(`[flow-bridge] SIMULATION batch — ${job.ids.length} placeholder image(s), no browser (${jobId ?? 'memory'})`)
     for (const id of job.ids) {
       if (job.stopped) break
       const t = S.tasks.get(id)
       if (!t || t.status === 'done' || t.status === 'error') continue
       t.status = 'running'
       if (jobId) q.itemSubmitted(id)
+      // SIM HEARTBEAT: the enqueue zombie gate reads aliveAt — without this
+      // touch a slow-but-healthy sim batch looks dead after 120s and gets
+      // falsely aborted (live-observed 2026-10: 20-item sim batch, zero
+      // items settled, aborted at 301s while the engine held the mutex).
+      job.aliveAt = Date.now()
       try {
-        await runSimulation(t)
+        // Per-item watchdog: runSimulation is internally bounded (sleep +
+        // 30s ffmpeg timeout) but a wedged ffmpeg spawn must never freeze
+        // the whole engine loop — cap each item at 90s and fail it honestly.
+        await withTimeout(runSimulation(t), 90_000, `simulation image ${id}`, {
+          killOnTimeout: false
+        })
         t.status = 'done'
         if (jobId) q.itemDone(id, t.file ?? '', t.ext ?? 'jpg')
       } catch (err) {
@@ -3978,6 +4002,41 @@ function schedulerTick(): void {
     }
   }
 
+  // 1c) ENGINE-MUTEX UNWIND (deadlock cure, live-observed 2026-10): the
+  //     sim engine loop hung with ZERO items landed; the zombie abort
+  //     settled the job and killed the browser, but the hung promise NEVER
+  //     resolved — the single-engine mutex stayed held and every later job
+  //     was REFUSED forever (queue depth frozen, "engine start REFUSED
+  //     (mutex)" per enqueue, waitingUsers stuck). A healthy engine ALWAYS
+  //     has a live S.batch while it holds the mutex. When the mutex is held
+  //     but the batch is terminal or absent (and no DB job is executing)
+  //     for 30s, the loop is dead: bump the ownership token, force-release
+  //     the mutex and drop the terminal batch shell — the queued jobs
+  //     restart on the very next tick. The zombie's own late finally is
+  //     token-guarded and can never release a NEWER engine's mutex.
+  if (S.engineBusy) {
+    const liveB = S.batch
+    const liveBusy = !!(liveB && ['starting', 'submitting', 'collecting'].includes(liveB.phase))
+    const executing = q.executingJobFor('default')
+    if (!liveBusy && !executing) {
+      if (S.engineStuckSince === undefined) S.engineStuckSince = Date.now()
+      else if (Date.now() - S.engineStuckSince > 30_000) {
+        S.engineToken = (S.engineToken ?? 0) + 1 // invalidates the zombie's ownership
+        S.engineBusy = false
+        S.engineStuckSince = undefined
+        if (S.batch) {
+          S.batch.stopped = true // a live-but-wedged loop breaks at its next iteration
+          S.batch = null // terminal shell — the job row is already settled
+        }
+        console.warn(
+          '[flow-bridge] scheduler: force-released a DEAD engine mutex (zombie loop never unwound) — queued jobs restart now'
+        )
+      }
+    } else {
+      S.engineStuckSince = undefined
+    }
+  }
+
   // 2) POOL LRU — idle per-user contexts free their RAM
   const idleMs = Math.max(60_000, selNum('poolIdleCloseMs', 600_000))
   for (const [uid, ctx] of S.pool ?? new Map<string, PoolCtx>()) {
@@ -4043,6 +4102,10 @@ async function runDefaultJob(row: q.QueueJobRow): Promise<void> {
     return
   }
   S.engineBusy = true
+  // Ownership token — the finally below only releases the mutex when the
+  // token still matches, so the scheduler's zombie force-release (or a
+  // newer engine) can never be undone by this run's LATE unwind.
+  const engineToken = (S.engineToken = (S.engineToken ?? 0) + 1)
   try {
   // busy engine → hand the job back to the queue (the claim gate normally
   // prevents this; the guard survives hot-reload edge cases)
@@ -4086,7 +4149,10 @@ async function runDefaultJob(row: q.QueueJobRow): Promise<void> {
     active.delete('default')
   }
   } finally {
-    S.engineBusy = false // the single-engine mutex releases — the next job may start
+    // TOKEN-GUARDED RELEASE: only the CURRENT owner releases the mutex. A
+    // zombie run that was force-released (token bumped) must never release
+    // a newer engine's lock when its hung promise eventually settles.
+    if (S.engineToken === engineToken) S.engineBusy = false // the single-engine mutex releases — the next job may start
   }
 }
 
@@ -4099,6 +4165,24 @@ function enqueueForUser(userId: string, clean: Array<{ id: string; prompt: strin
     for (const it of clean) {
       const known = S.tasks.get(it.id)
       if (known && (known.status === 'done' || known.status === 'queued' || known.status === 'running')) continue
+      // DB-AWARE MIRROR: a task whose image ALREADY landed (done row, e.g.
+      // before a bridge restart wiped the in-memory map) mirrors as DONE
+      // with its file — /api/image/:id then serves the existing bytes
+      // directly. A bare 'queued' mirror would 404 an image that exists
+      // on disk (live-observed 2026-10: empty retry jobs, "0/9 images").
+      const row = q.itemRow(it.id)
+      if (row && row.status === 'done' && row.file) {
+        S.tasks.set(it.id, {
+          id: it.id,
+          prompt: it.prompt,
+          status: 'done',
+          mode: S.mode,
+          createdAt: Date.now(),
+          file: row.file,
+          ext: row.ext ?? 'jpg'
+        })
+        continue
+      }
       S.tasks.set(it.id, {
         id: it.id,
         prompt: it.prompt,

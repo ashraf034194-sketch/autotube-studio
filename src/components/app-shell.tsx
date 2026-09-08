@@ -13,6 +13,7 @@ import {
   LogOut,
   Menu,
   Play,
+  Plug,
   ShieldCheck,
   WandSparkles,
   Youtube
@@ -29,6 +30,7 @@ import {
 import { AuthScreen, AuthSplash } from '@/components/auth-screen'
 import { StudioTool, type StudioVariant } from '@/components/studio/studio-tool'
 import { BuildView } from '@/components/views/build-view'
+import { ConnectionsView } from '@/components/views/connections-view'
 import { DashboardView } from '@/components/views/dashboard-view'
 import { GuideView } from '@/components/views/guide-view'
 import { ProjectsView } from '@/components/views/projects-view'
@@ -94,6 +96,18 @@ const NAV: {
     items: [{ key: 'youtube', label: 'YouTube Connect', short: 'YouTube', icon: Youtube, desc: 'Channel & scheduled uploads' }]
   },
   {
+    group: 'System',
+    items: [
+      {
+        key: 'connections',
+        label: 'Connections — Flow & VEO login',
+        short: 'Connections',
+        icon: Plug,
+        desc: 'Reconnect mid-video, one page'
+      }
+    ]
+  },
+  {
     group: 'Learn',
     items: [
       { key: 'guide', label: 'User Guide', short: 'Guide', icon: BookOpen, desc: 'Complete walkthrough' },
@@ -111,7 +125,8 @@ const PAGE_TITLES: Record<AppPage, string> = {
   flow: 'Flow Studio → Video',
   youtube: 'YouTube Connect',
   guide: 'User Guide',
-  why: 'Why AutoTube'
+  why: 'Why AutoTube',
+  connections: 'Connections'
 }
 
 function formatElapsed(seconds: number): string {
@@ -374,6 +389,7 @@ export function AppShell() {
             >
               {page === 'create' && <WizardView onNavigate={navigate} />}
               {page === 'build' && <BuildView onNavigate={navigate} />}
+              {page === 'connections' && <ConnectionsView onNavigate={navigate} />}
               {page === 'dashboard' && <DashboardView onNavigate={navigate} />}
               {page === 'projects' && <ProjectsView onNavigate={navigate} />}
               {page === 'guide' && <GuideView />}
@@ -487,13 +503,15 @@ function SidebarContent({
           </div>
         ))}
 
-        {/* Live run indicator */}
+        {/* Live run indicator — a run paused awaiting AI images jumps to
+            the Connections page (the reconnect hub); everything else opens
+            the live build page. */}
         {run && (
           <button
             type="button"
-            onClick={() => onNavigate('build')}
+            onClick={() => onNavigate(run.status === 'awaiting_images' ? 'connections' : 'build')}
             className="mt-2 flex w-full items-center gap-2.5 rounded-lg border border-neon/30 bg-neon/[0.06] px-2.5 py-2 text-left transition-colors hover:bg-neon/10"
-            aria-label="Active run — open the live build page"
+            aria-label="Active run — open the live build page (or the reconnect page when paused for AI images)"
           >
             {runLive ? (
               run.status === 'waiting_quota' ? (
@@ -516,15 +534,19 @@ function SidebarContent({
                   ? 'Video ready'
                   : run.status === 'failed'
                     ? 'Run failed'
-                    : run.status === 'waiting_quota'
-                      ? 'Run sleeping — auto-resumes'
-                      : 'Run in progress'}
+                    : run.status === 'awaiting_images'
+                      ? 'Paused — reconnect'
+                      : run.status === 'waiting_quota'
+                        ? 'Run sleeping — auto-resumes'
+                        : 'Run in progress'}
               </span>
               <span className="block truncate text-[10px] text-muted-foreground">
                 {runLive
-                  ? run.status === 'waiting_quota'
-                    ? 'Daily AI quota used — wakes up on its own'
-                    : (run.stageLabel ?? 'Working…')
+                  ? run.status === 'awaiting_images'
+                    ? (run.stageLabel ?? 'Waiting for AI images — open Connections')
+                    : run.status === 'waiting_quota'
+                      ? 'Daily AI quota used — wakes up on its own'
+                      : (run.stageLabel ?? 'Working…')
                   : run.imageSource === 'search'
                     ? 'Google Images'
                     : 'Flow Studio'}
