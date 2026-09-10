@@ -244,6 +244,13 @@ export function finishStage(job: AutopilotJobInternal, key: AutopilotStageKey, d
 }
 
 export function failJob(job: AutopilotJobInternal, key: AutopilotStageKey, message: string): void {
+  // RULE 5: a cancelled (deleted) run stays cancelled — a late failure from
+  // a detached pipeline loop (e.g. the killed video job's poller rejecting)
+  // must NOT flip it back to 'failed' and re-persist the deleted row.
+  if (job.status === 'cancelled') {
+    console.log(`[autopilot ${job.id}] late failure at "${key}" ignored — run was cancelled (deleted).`)
+    return
+  }
   const s = findStage(job, key)
   s.status = 'error'
   s.detail = message

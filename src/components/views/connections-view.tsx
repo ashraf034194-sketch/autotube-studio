@@ -78,7 +78,7 @@ interface BridgeStatusLite {
 /** One run row from GET /api/autopilot?list=1. */
 interface RunListRowLite {
   id: string
-  status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed'
+  status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed' | 'cancelled'
   imageSource: string
   createdAt: number
   doneAt: number | null

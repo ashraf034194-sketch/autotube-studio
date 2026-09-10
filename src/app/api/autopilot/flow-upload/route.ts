@@ -58,6 +58,11 @@ export function mirrorToAutopilot(
   job.live.images.progress =
     imageJob.total > 0 ? Math.round((imageJob.completed / imageJob.total) * 100) : 0
   job.live.images.currentLabel = imageJob.currentLabel ?? null
+  // RULE 1 anchors ride the run row so a restarted process can revive the
+  // image job with the SAME entity plan the queries were built from (see
+  // reviveImageJobFromRun). altPrompts already mirror below.
+  job.live.images.altPrompts = imageJob.altPrompts
+  job.live.images.slotEntities = imageJob.slotEntities
   job.live.images.slots = imageJob.slots.map((s) => ({
     index: s.index,
     status: s.status,

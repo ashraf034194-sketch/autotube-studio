@@ -29,6 +29,18 @@ import { promisify } from 'util'
 
 const execFileAsync = promisify(execFile)
 
+export type PhotoEngineTag =
+  | 'google-cse'
+  | 'google-browser'
+  | 'bing'
+  | 'wikimedia'
+  | 'wikipedia'
+  | 'bing+wikimedia'
+  | 'wikimedia+bing'
+  | 'wikipedia+wikimedia'
+  | 'wikipedia+bing'
+  | 'wikipedia+wikimedia+bing'
+
 export interface PhotoCandidate {
   /** Direct original image URL (server-side download target). */
   url: string
@@ -40,7 +52,7 @@ export interface PhotoCandidate {
   /** Known height (0 = unknown — verified locally after download). */
   height: number
   /** Which engine produced this candidate. */
-  engine: 'google-cse' | 'google-browser' | 'bing'
+  engine: PhotoEngineTag
 }
 
 export interface FetchContext {
@@ -54,7 +66,7 @@ export interface FetchContext {
 
 export interface FetchResult {
   candidates: PhotoCandidate[]
-  engine: 'google-cse' | 'google-browser' | 'bing'
+  engine: PhotoEngineTag
   note?: string
 }
 
@@ -614,6 +626,236 @@ async function fetchViaBing(
   }
 }
 
+// ── Engine 4: Wikimedia Commons (keyless, free-licensed, entity-rich) ────────
+//
+// RULE 1 (script-relevant images): for REAL-WORLD entities (people, companies,
+// places, products, events) Wikimedia Commons has curated, correctly-labeled,
+// high-resolution photography with excellent search precision — "Elon Musk"
+// returns actual photos of Elon Musk, not watermarked stock or random cats.
+// The engine is merged with the web-photo index results so the overlap-ranking
+// + VLM relevance layer get the best of both pools; the titles here echo the
+// query almost verbatim, which also makes the metadata relevance gate strong.
+
+const WIKIMEDIA_API = 'https://commons.wikimedia.org/w/api.php'
+/** Wikimedia etiquette: a descriptive UA identifying the application. */
+const WIKIMEDIA_UA = 'AutoTube-Studio/1.0 (video image pipeline; node-fetch; contact: dev@autotube.local)'
+
+// ── Engine 5: English-Wikipedia article image pool ──────────────────────────
+//
+// RULE 1 (script-relevant images, robustness fix): Commons search (engine 4)
+// rate-limits hard on some days (HTTP 403/429 bursts) and the Bing index then
+// serves mostly <1200px files — the slot pool runs dry and the run stalls at
+// awaiting_images. The English Wikipedia API is a separate endpoint that
+// stays available: every REAL-WORLD entity (person, company, place, product)
+// has an ARTICLE whose images are curated, correctly-labeled and echo the
+// entity in the title — exactly the precision RULE 1 wants. Two-step
+// resolution, one API call each:
+//   1. generator=images on the query's article (follows redirects).
+//   2. If the direct title is a DISAMBIGUATION page ("Tesla Roadster",
+//      "Gigafactory" — only SVG icons) or misses, list=search finds the real
+//      articles and their pools are merged (top 6 titles, one call).
+// Candidates keep REAL width/height so the metadata size gate pre-filters
+// correctly, and the per-file engine tag stays 'wikipedia' for telemetry.
+
+const WIKIPEDIA_API = 'https://en.wikipedia.org/w/api.php'
+
+interface WikiImageInfo {
+  thumburl?: string
+  url?: string
+  thumbwidth?: number
+  thumbheight?: number
+  width?: number
+  height?: number
+  mime?: string
+}
+
+/** Fetch the image pool of the given article titles (pipe-joined, ≤20). */
+async function wikipediaArticlePool(
+  titles: string[],
+  thumbWidth: number,
+  ctx: FetchContext
+): Promise<PhotoCandidate[]> {
+  const params = new URLSearchParams({
+    action: 'query',
+    format: 'json',
+    redirects: '1',
+    generator: 'images',
+    gimlimit: '40',
+    titles: titles.slice(0, 20).join('|'),
+    prop: 'imageinfo',
+    iiprop: 'url|size|mime',
+    iiurlwidth: String(thumbWidth)
+  })
+  try {
+    const res = await fetch(`${WIKIPEDIA_API}?${params.toString()}`, {
+      headers: { 'User-Agent': WIKIMEDIA_UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15_000)
+    })
+    if (!res.ok) {
+      ctx.log?.(`Wikipedia article pool unavailable (HTTP ${res.status}) — continuing with the other engines.`)
+      return []
+    }
+    const data = (await res.json()) as {
+      query?: { pages?: Record<string, { title?: string; imageinfo?: WikiImageInfo[] }> }
+    }
+    const out: PhotoCandidate[] = []
+    for (const page of Object.values(data.query?.pages ?? {})) {
+      const info = page.imageinfo?.[0]
+      if (!info?.thumburl && !info?.url) continue
+      // JPEG/PNG only (photos) — this is also what kills disambiguation-page
+      // SVG icons without any special-casing.
+      if (info.mime && !/^image\/(jpeg|png)$/.test(info.mime)) continue
+      const w = info.thumbwidth ?? info.width ?? 0
+      const h = info.thumbheight ?? info.height ?? 0
+      if (w < 1200 || h <= 0) continue
+      // Same geometry gate as local QA (landscape 1.05–3.2 for the 16:9
+      // cover-crop) — portrait files would die at QA anyway.
+      const ar = w / h
+      if (ar < 1.05 || ar > 3.2) continue
+      const title = (page.title ?? '').replace(/^File:/, '').replace(/\.(jpe?g|png|webp|tiff?)$/i, '')
+      out.push({
+        url: info.thumburl ?? info.url!,
+        title,
+        source: 'en.wikipedia.org',
+        width: w,
+        height: h,
+        engine: 'wikipedia'
+      })
+    }
+    // Photos first: JPEG is the photo format; PNG from wiki articles is more
+    // often a logo/map/diagram (the relevance + non-photo gates decide
+    // finally, but rank-ordering keeps the best candidates in front).
+    out.sort((a, b) => {
+      const aJpeg = /\.jpe?g/i.test(a.url) ? 0 : 1
+      const bJpeg = /\.jpe?g/i.test(b.url) ? 0 : 1
+      return aJpeg - bJpeg
+    })
+    return out
+  } catch (err) {
+    ctx.log?.(
+      `Wikipedia article pool unreachable (${err instanceof Error ? err.message.slice(0, 60) : 'error'}) — continuing with the other engines.`
+    )
+    return []
+  }
+}
+
+async function fetchViaWikipediaArticles(
+  query: string,
+  targetWidth: number,
+  ctx: FetchContext
+): Promise<PhotoCandidate[]> {
+  const thumbWidth = Math.max(1600, Math.min(targetWidth, 2560))
+  // 1 — the query's own article (redirect-aware)
+  let pool = await wikipediaArticlePool([query], thumbWidth, ctx)
+  if (pool.length > 0) return pool
+  // 2 — disambiguation / exact-title miss: resolve the real articles behind
+  //     the query and merge their pools (one search call + one pool call).
+  try {
+    const params = new URLSearchParams({
+      action: 'query',
+      format: 'json',
+      list: 'search',
+      srsearch: query,
+      srlimit: '6'
+    })
+    const res = await fetch(`${WIKIPEDIA_API}?${params.toString()}`, {
+      headers: { 'User-Agent': WIKIMEDIA_UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15_000)
+    })
+    if (res.ok) {
+      const data = (await res.json()) as { query?: { search?: { title: string }[] } }
+      const titles = (data.query?.search ?? []).map((s) => s.title)
+      if (titles.length > 0) {
+        pool = await wikipediaArticlePool(titles, thumbWidth, ctx)
+      }
+    }
+  } catch {
+    /* best-effort search resolution — the other engines continue */
+  }
+  return pool
+}
+
+async function fetchViaWikimedia(
+  query: string,
+  targetWidth: number,
+  ctx: FetchContext
+): Promise<PhotoCandidate[]> {
+  const thumbWidth = Math.max(1600, Math.min(targetWidth, 2560))
+  const params = new URLSearchParams({
+    action: 'query',
+    format: 'json',
+    generator: 'search',
+    gsrsearch: `${query} filetype:bitmap`,
+    gsrnamespace: '6',
+    gsrlimit: '25',
+    prop: 'imageinfo',
+    iiprop: 'url|size|mime',
+    iiurlwidth: String(thumbWidth)
+  })
+  try {
+    const res = await fetch(`${WIKIMEDIA_API}?${params.toString()}`, {
+      headers: { 'User-Agent': WIKIMEDIA_UA, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15_000)
+    })
+    if (!res.ok) {
+      ctx.log?.(`Wikimedia Commons unavailable (HTTP ${res.status}) — continuing with the other engines.`)
+      return []
+    }
+    const data = (await res.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            title?: string
+            imageinfo?: {
+              url?: string
+              thumburl?: string
+              thumbwidth?: number
+              width?: number
+              height?: number
+              mime?: string
+            }[]
+          }
+        >
+      }
+    }
+    const out: PhotoCandidate[] = []
+    for (const page of Object.values(data.query?.pages ?? {})) {
+      const info = page.imageinfo?.[0]
+      if (!info?.thumburl && !info?.url) continue
+      // JPEG/PNG only (the download pipeline + real-photo gate expect photos).
+      if (info.mime && !/^image\/(jpeg|png)$/.test(info.mime)) continue
+      const w = info.width ?? 0
+      const h = info.height ?? 0
+      // Landscape only — the target is a 16:9 cover-crop; portrait files die
+      // at local QA anyway, so don't waste the download.
+      if (w > 0 && h > 0 && h > w) continue
+      const tw = info.thumbwidth ?? thumbWidth
+      const th = w > 0 ? Math.round((tw * h) / w) : 0
+      const title = (page.title ?? '').replace(/^File:/, '').replace(/\.(jpe?g|png|webp|tiff?)$/i, '')
+      out.push({
+        url: (info.thumburl ?? info.url) as string,
+        title,
+        source: 'commons.wikimedia.org',
+        width: tw,
+        height: th,
+        engine: 'wikimedia'
+      })
+    }
+    if (out.length === 0) {
+      // Engine telemetry — a zero-file result is worth surfacing (the merged
+      // ladder then relies on the web-photo index alone).
+      ctx.log?.(`Wikimedia Commons returned 0 usable landscape photos for "${query}".`)
+    }
+    return out
+  } catch (err) {
+    ctx.log?.(
+      `Wikimedia Commons unreachable (${err instanceof Error ? err.message.slice(0, 60) : 'error'}) — continuing with the other engines.`
+    )
+    return []
+  }
+}
+
 // ── Politeness: bounded concurrency instead of full serialization ─────────
 //
 // SPEED (2026-09 crash post-mortem): the old gate serialized ALL engine
@@ -710,13 +952,49 @@ export async function fetchRealPhotoCandidates(
       return { candidates: gBrowser, engine: 'google-browser' as const }
     }
 
-    // 3 — always-reachable web-photo index (launch spacing in queued()
-    // already politeness-spaces every engine request)
-    const bing = sizeGate(await fetchViaBing(query, targetWidth, ctx))
+    // 3 — always-reachable pools (launch spacing in queued() already
+    // politeness-spaces every engine request), merged so the overlap ranking
+    // and the VLM relevance layer choose from the best of all three:
+    //   a. English-Wikipedia article images (RULE 1: curated, correctly-
+    //      labeled entity photography with REAL dimensions — ranked first)
+    //   b. Wikimedia Commons search (curated entity files; rate-limits some
+    //      days — the Wikipedia pool covers those gaps)
+    //   c. the Bing web-photo index (scene-level photos, no key, no quota)
+    const [wikiArticles, wikimedia, bing] = await Promise.all([
+      fetchViaWikipediaArticles(query, targetWidth, ctx).catch(() => [] as PhotoCandidate[]),
+      fetchViaWikimedia(query, targetWidth, ctx).catch(() => [] as PhotoCandidate[]),
+      fetchViaBing(query, targetWidth, ctx).catch(() => [] as PhotoCandidate[])
+    ])
+    const wikiGated = sizeGate(wikiArticles)
+    const wikimediaGated = sizeGate(wikimedia)
+    const bingGated = sizeGate(bing)
+    // Wikipedia + Commons titles echo the entity almost verbatim → the
+    // overlap ranking naturally prefers them; Bing candidates stay in the
+    // pool for scene-level variety.
+    const merged = [...wikiGated, ...wikimediaGated, ...bingGated]
+    const seen = new Set<string>()
+    const deduped = merged.filter((c) => {
+      if (seen.has(c.url)) return false
+      seen.add(c.url)
+      return true
+    })
+    const parts = [
+      wikiGated.length > 0 ? 'wikipedia' : null,
+      wikimediaGated.length > 0 ? 'wikimedia' : null,
+      bingGated.length > 0 ? 'bing' : null
+    ].filter((p): p is string => p !== null)
+    if (deduped.length > 0) {
+      const noteSources = parts.join(' + ')
+      return {
+        candidates: deduped,
+        engine: (parts.length > 1 ? parts.join('+') : parts[0]) as PhotoEngineTag,
+        note: `Google API/browser unavailable for this query — curated sources: ${noteSources}.`
+      }
+    }
     return {
-      candidates: bing,
+      candidates: [],
       engine: 'bing' as const,
-      note: 'Google API/browser unavailable for this query — real web photos from the Bing index (still zero Z.ai).'
+      note: 'No usable real-photo candidates from any always-available engine for this query.'
     }
   })
 }
@@ -750,11 +1028,22 @@ async function withDownloadSlot<T>(fn: () => Promise<T>): Promise<T> {
 
 export async function downloadPhoto(url: string): Promise<Buffer> {
   return withDownloadSlot(async () => {
+    // Wikimedia-family hosts (upload/thumb/commons.wikimedia.org) enforce
+    // their UA policy on THUMBNAIL traffic: generic browser UAs from
+    // datacenter IPs get 403/429. The descriptive application UA
+    // (WIKIMEDIA_UA) is exactly what their policy asks for — use it for
+    // every *.wikimedia.org download (the API-side fetches already do).
+    let isWikimedia = false
+    try {
+      isWikimedia = /(^|\.)wikimedia\.org$/i.test(new URL(url).hostname)
+    } catch {
+      /* unparsable URL — fall through with the browser UA */
+    }
     const res = await fetch(url, {
       headers: {
-        'User-Agent': BROWSER_UA,
+        'User-Agent': isWikimedia ? WIKIMEDIA_UA : BROWSER_UA,
         Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-        Referer: `https://${domainOf(url)}/`
+        ...(isWikimedia ? {} : { Referer: `https://${domainOf(url)}/` })
       },
       signal: AbortSignal.timeout(8_000)
     })

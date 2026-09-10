@@ -24,13 +24,19 @@ import {
   STAGE_LABELS_SEARCH,
   type AutopilotSettings,
   type AutopilotSnapshot,
+  type AutopilotStageKey,
   type ImageSource,
   type ScriptMode
 } from '@/lib/autopilot/types'
 import { startFlowAuto, tryFlowFallback } from '@/lib/autopilot/flow-auto'
 import { startSearchAuto } from '@/lib/autopilot/search-auto'
 import { startAutopilotRecovery } from '@/lib/autopilot/recovery'
-import { loadAllRunRows, loadRunRow, persistRunNow, resolveRunIdByVideoJobId, cancelPersist, saveResumeSidecar } from '@/lib/autopilot/persist'
+import { loadAllRunRows, loadRunRow, persistRunNow, resolveRunIdByVideoJobId, cancelPersist, saveResumeSidecar, deleteResumeSidecar } from '@/lib/autopilot/persist'
+import { stopSearchAuto } from '@/lib/autopilot/search-auto'
+import { stopFlowAuto } from '@/lib/autopilot/flow-auto'
+import { cancelVideoJob } from '@/lib/video-assembly'
+import fs from 'fs'
+import path from 'path'
 import { requireUserId, UNAUTHORIZED_JSON } from '@/lib/auth'
 import {
   autopilotJobs,
@@ -416,7 +422,7 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           ? 'Anchoring every photo search to your described character…'
           : 'Locking your described character into every image prompt…'
         : isSearch
-          ? 'Building search keywords locally — instant, no AI calls…'
+          ? 'Analyzing the script — extracting & ranking the story’s visual entities…'
           : 'Flow Studio is designing the visual direction (Style DNA)…'
     )
     const visualDirection = isSearch ? undefined : buildVisualDirection(job.settings)
@@ -432,8 +438,9 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
           ...(characterLock ? { characterPrompt: characterLock } : {}),
           mode: isSearch ? 'search' : 'flow',
           targetResolution: job.settings.resolution,
-          // AUDIT fix (D8): real narration duration drives the visual-window
-          // count (~7s windows) instead of 1 slot per ~48-char TTS chunk.
+          // RULE 2 (exact 5-second image timing): the REAL narration duration
+          // drives the image slot count — EXACTLY CEILING(duration/5) slots,
+          // each displayed at most 5s by the timeline engine.
           durationSeconds: voiceover.durationSeconds
         },
         job.userId
@@ -1052,12 +1059,76 @@ export async function POST(req: NextRequest) {
   return NextResponse.json({ autopilotId: job.id })
 }
 
-// ── DELETE: remove a run (memory + SQLite row) ───────────────────────────────
+// ── DELETE: remove a run (memory + SQLite row + artifacts) ──────────────────
 //
-// Used by the Projects page's per-run delete. Also kills any live pipeline
-// bookkeeping for that run: the shared Map entry and the persisted row both
-// go. Best-effort on the video artifacts themselves (files under
-// /tmp/autotube-videos are shared by job id and swept by their own TTL).
+// RULE 5 — projects must actually be deleted, INCLUDING runs that are
+// actively generating:
+//
+//   1. ACTIVE runs are CANCELLED first: the fetch engines (search / flow)
+//      get a stop request, the in-flight video ffmpeg is SIGKILLed, queued
+//      assemblies are skipped, and the job status flips to 'cancelled' (a
+//      TERMINAL status the recovery scheduler never re-drives and the
+//      persist layer never re-INSERTs).
+//   2. The SQLite row, the resume sidecar, the image-job directory, the
+//      video-job directory (output MP4 + compressed variant + broll +
+//      timeline.json) and any ScheduledUpload rows (+ their persistent
+//      db/videos + db/thumbnails copies) are purged from disk/DB.
+//   3. The run disappears from the projects list immediately.
+//
+// Best-effort semantics on each artifact (a missing file is not an error);
+// the memory + row deletion is the source of truth.
+const IMAGE_DIR_ROOT_LOCAL = process.env.AUTOTUBE_IMAGE_DIR || '/tmp/autotube-images'
+const VIDEO_DIR_ROOT_LOCAL = process.env.AUTOTUBE_VIDEO_DIR || '/tmp/autotube-videos'
+const RESUME_DIR_LOCAL = process.env.AUTOTUBE_RESUME_DIR || '/tmp/autotube-resume'
+
+async function purgeRunArtifacts(job: AutopilotJobInternal | null, id: string): Promise<string[]> {
+  const purged: string[] = []
+  const rm = (p: string, label: string): void => {
+    try {
+      if (fs.existsSync(p)) {
+        fs.rmSync(p, { recursive: true, force: true })
+        purged.push(label)
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+  // Resume sidecar (voiceover audio + word timings).
+  rm(path.join(RESUME_DIR_LOCAL, `${id}.bin`), 'resume-audio')
+  rm(path.join(RESUME_DIR_LOCAL, `${id}.meta.json`), 'resume-meta')
+  void deleteResumeSidecar(id).catch(() => undefined)
+  if (!job) return purged
+  // Image job directory (every slot photo).
+  const imageJobId = job.live?.images?.jobId ?? job.artifacts?.imageJobId
+  if (imageJobId) rm(path.join(IMAGE_DIR_ROOT_LOCAL, imageJobId), `images:${imageJobId}`)
+  // Video job directory (output.mp4, compressed variant, broll, timeline).
+  const videoJobId = job.live?.video?.jobId ?? job.artifacts?.video?.jobId
+  if (videoJobId) {
+    cancelVideoJob(videoJobId)
+    rm(path.join(VIDEO_DIR_ROOT_LOCAL, videoJobId), `video:${videoJobId}`)
+  }
+  // Persistent scheduled-upload copies + their DB rows (fail-open: the run's
+  // own deletion must not be blocked by a publish hiccup).
+  try {
+    const uploadId = job.publish?.uploadId
+    if (uploadId) {
+      await db.$executeRawUnsafe(`DELETE FROM ScheduledUpload WHERE id = ?`, uploadId)
+      purged.push(`scheduled-upload:${uploadId}`)
+      rm(path.join(process.cwd(), 'db', 'videos', uploadId), `db-video:${uploadId}`)
+      rm(path.join(process.cwd(), 'db', 'thumbnails', uploadId), `db-thumbnails:${uploadId}`)
+    } else if (videoJobId) {
+      // runs that never finished publishing may still carry rows keyed by the
+      // video job id — clear those too.
+      await db
+        .$executeRawUnsafe(`DELETE FROM ScheduledUpload WHERE videoJobId = ?`, videoJobId)
+        .catch(() => undefined)
+    }
+  } catch {
+    /* best effort */
+  }
+  return purged
+}
+
 export async function DELETE(req: NextRequest) {
   const userId = await requireUserId()
   if (!userId) return NextResponse.json(UNAUTHORIZED_JSON, { status: 401 })
@@ -1066,56 +1137,61 @@ export async function DELETE(req: NextRequest) {
   if (!id) {
     return NextResponse.json({ error: 'Missing id query param.' }, { status: 400 })
   }
-  const job = getAutopilotJob(id)
+  let job = getAutopilotJob(id)
   // Ownership check across BOTH stores (memory + SQLite) — a row that is
   // not in memory may still exist on disk with a different owner.
   if (job && job.userId !== userId) {
-    return NextResponse.json(
-      { error: 'This run belongs to a different account.' },
-      { status: 404 }
-    )
+    return NextResponse.json({ error: 'This run belongs to a different account.' }, { status: 404 })
   }
   if (!job) {
     const row = await loadRunRow(id)
     if (row && row.userId !== userId) {
-      return NextResponse.json(
-        { error: 'This run belongs to a different account.' },
-        { status: 404 }
-      )
+      return NextResponse.json({ error: 'This run belongs to a different account.' }, { status: 404 })
     }
+    job = row ?? undefined
   }
-  if (job && (job.status === 'running' || job.status === 'awaiting_images' || job.status === 'waiting_quota')) {
-    // AUDIT fix (D16 — the DELETE resurrect race): only terminal runs are
-    // deletable. Deleting a paused/quota-waiting run raced the 3s persist
-    // debounce and the recovery re-drive — the next INSERT … ON CONFLICT
-    // re-created the just-deleted row (still counted by the 3-run cap), and
-    // the re-drive resurrected the whole pipeline. Such runs either finish,
-    // fail honestly (re-drive cap), or are stopped via the fetch-engine
-    // panel first.
-    return NextResponse.json(
-      {
-        error:
-          job.status === 'running'
-            ? 'This run is actively making your video — wait for it to finish before deleting.'
-            : job.status === 'awaiting_images'
-              ? 'This run is paused waiting for its images — stop the fetch engine (Build page) and let it finish or fail before deleting.'
-              : 'This run is sleeping until the AI quota resets — it resumes by itself; wait for it to finish before deleting.'
-      },
-      { status: 409 }
-    )
+  const wasActive =
+    !!job &&
+    (job.status === 'running' || job.status === 'awaiting_images' || job.status === 'waiting_quota')
+
+  // ── 1. CANCEL the active pipeline (RULE 5-A). Engines watch the job's
+  //      status; the video ffmpeg is killed outright; the persist layer
+  //      refuses to re-INSERT cancelled runs. ──
+  if (job && wasActive) {
+    job.status = 'cancelled'
+    job.doneAt = Date.now()
+    job.error = 'Deleted by the user — generation cancelled.'
+    job.resumeAt = undefined
+    job.resume = undefined
+    try { stopSearchAuto(id) } catch { /* not running */ }
+    try { stopFlowAuto(id) } catch { /* not running */ }
+    // searchAutoRuns entry cleanup keeps the engine GET honest.
+    try {
+      const { searchAutoRuns } = await import('@/lib/autopilot/search-auto')
+      searchAutoRuns.delete(id)
+    } catch { /* best effort */ }
+    console.log(`[autopilot ${id}] CANCELLED (active generation deleted by the owner)`)
   }
-  // Cancel any pending debounced persist BEFORE the delete hits SQLite —
-  // otherwise the flush re-INSERTs the row right after this returns.
+
+  // ── 2. Cancel any pending debounced persist BEFORE the delete hits SQLite
+  //      (a flush would re-INSERT the row right after this returns). ──
   cancelPersist(id)
   autopilotJobs.delete(id)
+
+  // ── 3. Purge artifacts (images / videos / sidecar / scheduled uploads). ──
+  const purged = await purgeRunArtifacts(job ?? null, id)
+
+  // ── 4. Delete the row itself. ──
   let rowDeleted = 0
   try {
     rowDeleted = await db.$executeRawUnsafe(`DELETE FROM AutopilotRun WHERE id = ?`, id)
   } catch {
     /* row may not exist — memory deletion still counts */
   }
-  console.log(`[autopilot ${id}] DELETED (memory${rowDeleted > 0 ? ' + SQLite row' : ''})`)
-  return NextResponse.json({ ok: true, rowDeleted })
+  console.log(
+    `[autopilot ${id}] DELETED (memory${rowDeleted > 0 ? ' + SQLite row' : ''}${wasActive ? ', generation cancelled' : ''}${purged.length > 0 ? `, artifacts purged: ${purged.join(', ')}` : ''})`
+  )
+  return NextResponse.json({ ok: true, rowDeleted, cancelled: wasActive, purged })
 }
 
 // ── GET: poll an autopilot run ───────────────────────────────────────────────
@@ -1291,6 +1367,25 @@ export async function GET(req: NextRequest) {
     )
   }
 
+  // ── RULE 4 (reconnection): step-level recovery state so the UI can show
+  // "Reconnect / Resume Generation — continuing from image 16 of 20" and the
+  // tests can prove a resumed run continued instead of restarting. Derived
+  // from the persisted stages + slot statuses — no extra storage.
+  const stepOrder: AutopilotStageKey[] = ['rewrite', 'voiceover', 'prompts', 'images', 'video']
+  const stageByKey = new Map(job.stages.map((s) => [s.key, s]))
+  const completedSteps = stepOrder.filter((k) => stageByKey.get(k)?.status === 'done')
+  const activeStep = job.stages.find((s) => s.status === 'active')?.key ?? null
+  const pendingSteps = stepOrder.filter(
+    (k) => (stageByKey.get(k)?.status ?? 'pending') === 'pending' && !completedSteps.includes(k)
+  )
+  const slots = job.live?.images?.slots ?? []
+  const nextPendingSlot = slots.findIndex((s) => s.status === 'pending')
+  const nextAssetIndex =
+    job.live?.images?.total && job.live.images.total > 0
+      ? nextPendingSlot >= 0
+        ? nextPendingSlot
+        : slots.filter((s) => s.status === 'done').length
+      : null
   const snap: AutopilotSnapshot = {
     id: job.id,
     status: job.status,
@@ -1306,7 +1401,24 @@ export async function GET(req: NextRequest) {
     failedStage: job.failedStage,
     error: job.error,
     ...(job.resumeAt != null ? { resumeAt: job.resumeAt } : {}),
-    ...(job.quotaWaits != null ? { quotaWaits: job.quotaWaits } : {})
+    ...(job.quotaWaits != null ? { quotaWaits: job.quotaWaits } : {}),
+    recovery: {
+      generationJobId: job.id,
+      currentStep: activeStep ?? (job.status === 'awaiting_images' ? 'images' : null),
+      completedSteps,
+      pendingSteps,
+      generatedAssets: job.live?.images?.completed ?? 0,
+      totalAssets: job.live?.images?.total ?? 0,
+      nextAssetIndex,
+      voiceoverStatus: stageByKey.get('voiceover')?.status ?? 'pending',
+      renderStatus: stageByKey.get('video')?.status ?? 'pending',
+      connectionStatus:
+        job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled'
+          ? 'closed'
+          : job.status === 'awaiting_images'
+            ? 'paused'
+            : 'connected'
+    }
   }
   return NextResponse.json(snap)
 }

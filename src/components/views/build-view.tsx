@@ -469,6 +469,20 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
             </Card>
           )}
 
+          {/* ── 2c-b. RULE 4 — resume proof (Task 7): a reconnected run
+                      continues from the image it stopped at, never from
+                      zero. Tiny + subtle on purpose (any image source). ── */}
+          {snap?.status === 'awaiting_images' &&
+            snap.recovery != null &&
+            snap.recovery.generatedAssets > 0 &&
+            snap.recovery.generatedAssets < snap.recovery.totalAssets && (
+              <p className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Rocket className="h-3.5 w-3.5 shrink-0 text-neon" aria-hidden="true" />
+                Reconnected — resuming from image {snap.recovery.generatedAssets + 1} of{' '}
+                {snap.recovery.totalAssets}
+              </p>
+            )}
+
           {/* ── 3. THE AGENT OFFICE — the live studio floor (the hero) ── */}
           <AgentOffice snap={snap} now={nowTick} aiPaused={aiPaused} aiChecking={aiChecking} />
 

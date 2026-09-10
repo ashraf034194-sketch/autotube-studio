@@ -23,6 +23,7 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  Trash2,
   Youtube
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -30,6 +31,18 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
 import { Skeleton } from '@/components/ui/skeleton'
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger
+} from '@/components/ui/alert-dialog'
+import { useToast } from '@/hooks/use-toast'
 import { runStatusLabel, type RunInfo } from '@/lib/ui/run-store'
 import type { AppPage } from '@/lib/ui/pages'
 
@@ -153,6 +166,12 @@ function fmtDay(ms: number): string {
   }
 }
 
+/** RULE 5 — a run that is still generating (delete must CANCEL it first).
+ *  Mirrors the backend's ACTIVE_STATUSES exactly. */
+function isRunActive(status: RunInfo['status']): boolean {
+  return status === 'running' || status === 'awaiting_images' || status === 'waiting_quota'
+}
+
 /** Badge style for a run status ('making…' neon look while it works).
  *  FIX 12-adjacent honesty: waiting_quota is amber (sleeping), never red. */
 function runBadgeClass(status: RunInfo['status']): string {
@@ -226,10 +245,20 @@ function RunThumb({ live, title }: { live: boolean; title: string }) {
 // ── the page ────────────────────────────────────────────────────────────────
 
 export function ProjectsView({ onNavigate }: { onNavigate: (page: AppPage) => void }) {
+  const { toast } = useToast()
   const [runRows, setRunRows] = useState<RunFeedRow[] | null>(null)
   const [uploadRows, setUploadRows] = useState<UploadFeedRow[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [refreshing, setRefreshing] = useState(false)
+
+  // RULE 5 (Task 7) — run ids deleted in THIS session. The backend deletes
+  // the SQLite row (so refreshes stop returning it), but the 10s poller can
+  // race a delete: a refresh already in flight when the user confirms can
+  // resolve AFTER the local removal and resurrect the card. Tombstoning the
+  // id filters it out of the derived feed forever; merged upload cards that
+  // carry a resolvable autopilotId pointing at a deleted run go with it
+  // (uploads WITHOUT one are left alone — we can't know their run).
+  const [deletedRunIds, setDeletedRunIds] = useState<Set<string>>(() => new Set())
 
   const refresh = useCallback(async () => {
     let anyFail = false
@@ -272,13 +301,9 @@ export function ProjectsView({ onNavigate }: { onNavigate: (page: AppPage) => vo
 
   // Refresh every 10s ONLY while at least one in-memory run is live.
   // FIX 12: 'waiting_quota' counts as live — a sleeping run can wake up any
-  // moment, so the feed must keep updating overnight.
-  const feedLive = (runRows ?? []).some(
-    (r) =>
-      r.status === 'running' ||
-      r.status === 'awaiting_images' ||
-      r.status === 'waiting_quota'
-  )
+  // moment, so the feed must keep updating overnight. Deleted runs never
+  // count (their card is gone; polling for them would never end).
+  const feedLive = (runRows ?? []).some((r) => !deletedRunIds.has(r.id) && isRunActive(r.status))
   useEffect(() => {
     if (!feedLive) return
     const id = setInterval(() => void refresh(), 10_000)
@@ -299,6 +324,62 @@ export function ProjectsView({ onNavigate }: { onNavigate: (page: AppPage) => vo
     }
   }, [refresh])
 
+  // ── RULE 5 (Task 7) — delete a project (works for BOTH live and finished
+  //    runs; the backend cancels active generation — engines halt, ffmpeg is
+  //    killed — purges artifacts, and deletes the SQLite row). On success the
+  //    local lists are updated IMMEDIATELY and the id is tombstoned so the
+  //    card can never reappear (see deletedRunIds above). Returns whether the
+  //    delete succeeded so the card's confirm dialog can close itself. ──
+  const deleteRun = useCallback(
+    async (run: RunFeedRow): Promise<boolean> => {
+      let ok = false
+      let message: string | null = null
+      try {
+        const res = await fetch(`/api/autopilot?id=${encodeURIComponent(run.id)}`, {
+          method: 'DELETE'
+        })
+        const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null
+        if (res.ok && json?.ok) {
+          ok = true
+        } else {
+          message = json?.error ?? `The server rejected the delete (HTTP ${res.status}).`
+        }
+      } catch {
+        message = 'Network error — the project was not deleted.'
+      }
+      if (!ok) {
+        toast({
+          variant: 'destructive',
+          title: 'Delete failed',
+          description: message ?? 'The project could not be deleted.'
+        })
+        return false
+      }
+      setDeletedRunIds((prev) => {
+        const next = new Set(prev)
+        next.add(run.id)
+        return next
+      })
+      // Remove the run (+ any upload card referencing it) from the local
+      // state right away — the grid updates before the next poll lands.
+      setRunRows((prev) => (prev ? prev.filter((r) => r.id !== run.id) : prev))
+      setUploadRows((prev) => (prev ? prev.filter((u) => u.autopilotId !== run.id) : prev))
+      if (isRunActive(run.status)) {
+        toast({
+          title: 'Project deleted — generation cancelled',
+          description: 'Image fetching and rendering were stopped and all artifacts removed.'
+        })
+      } else {
+        toast({
+          title: 'Project deleted',
+          description: 'The project and its generated files were removed.'
+        })
+      }
+      return true
+    },
+    [toast]
+  )
+
   const loading = runRows === null || uploadRows === null
 
   // DEDUP POLICY (same documented choice as the dashboard feed): a run whose
@@ -317,15 +398,19 @@ export function ProjectsView({ onNavigate }: { onNavigate: (page: AppPage) => vo
         [
           ...(runRows ?? [])
             .filter(
-              (r) => !(r.status === 'completed' && r.videoJobId && doneVideoJobIds.has(r.videoJobId))
+              (r) =>
+                !deletedRunIds.has(r.id) &&
+                !(r.status === 'completed' && r.videoJobId && doneVideoJobIds.has(r.videoJobId))
             )
             .map((r) => ({ source: 'run' as const, key: `run-${r.id}`, at: r.createdAt, run: r })),
-          ...(uploadRows ?? []).map((u) => ({
-            source: 'upload' as const,
-            key: `upload-${u.id}`,
-            at: new Date(u.createdAt).getTime(),
-            upload: u
-          }))
+          ...(uploadRows ?? [])
+            .filter((u) => !(u.autopilotId && deletedRunIds.has(u.autopilotId)))
+            .map((u) => ({
+              source: 'upload' as const,
+              key: `upload-${u.id}`,
+              at: new Date(u.createdAt).getTime(),
+              upload: u
+            }))
         ] as Array<
           | { source: 'run'; key: string; at: number; run: RunFeedRow }
           | { source: 'upload'; key: string; at: number; upload: UploadFeedRow }
@@ -491,7 +576,7 @@ export function ProjectsView({ onNavigate }: { onNavigate: (page: AppPage) => vo
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
             {feed.map((item) =>
               item.source === 'run' ? (
-                <RunProjectCard key={item.key} run={item.run} onNavigate={onNavigate} />
+                <RunProjectCard key={item.key} run={item.run} onNavigate={onNavigate} onDeleteRun={deleteRun} />
               ) : (
                 <UploadProjectCard key={item.key} upload={item.upload} onNavigate={onNavigate} />
               )
@@ -503,19 +588,46 @@ export function ProjectsView({ onNavigate }: { onNavigate: (page: AppPage) => vo
   )
 }
 
-/** A live/recent in-memory run — progress, stage and a jump into the build. */
+/** A live/recent in-memory run — progress, stage and a jump into the build.
+ *  RULE 5 (Task 7): every card carries a Delete affordance — the confirm
+ *  dialog wording depends on whether the run is still generating (deleting
+ *  it CANCELS the engines first) or already finished. */
 function RunProjectCard({
   run,
-  onNavigate
+  onNavigate,
+  onDeleteRun
 }: {
   run: RunFeedRow
   onNavigate: (page: AppPage) => void
+  onDeleteRun: (run: RunFeedRow) => Promise<boolean>
 }) {
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  // `live` keeps its ORIGINAL meaning (visual "making…" state only);
+  // `active` is the RULE 5 sense — a sleeping waiting_quota run is still
+  // generating too, so deleting it must cancel the engines (dialog copy +
+  // toast wording branch on `active`, never on `live`).
   const live = run.status === 'running' || run.status === 'awaiting_images'
+  const active = isRunActive(run.status)
   const title = run.publishTitle ?? `AutoTube video · ${fmtDay(run.createdAt)}`
   const imgPct =
     run.imagesTotal > 0 ? Math.round((run.imagesCompleted / run.imagesTotal) * 100) : null
   const when = `Created ${fmtVideoDate(new Date(run.createdAt).toISOString())}`
+
+  // The DELETE request lifecycle lives in the parent (it owns the lists);
+  // this card only owns the confirm dialog + its in-flight spin state.
+  // preventDefault keeps the Radix Action from auto-closing the dialog
+  // before the request resolves — no double submits, no dead-looking close.
+  const performDelete = async (): Promise<void> => {
+    if (deleting) return
+    setDeleting(true)
+    try {
+      await onDeleteRun(run)
+    } finally {
+      setDeleting(false)
+      setConfirmOpen(false)
+    }
+  }
 
   return (
     <Card className="flex flex-col">
@@ -523,9 +635,69 @@ function RunProjectCard({
         <div className="mb-2">
           <RunThumb live={live} title={title} />
         </div>
-        <CardTitle className="line-clamp-2 text-sm" title={title}>
-          {title}
-        </CardTitle>
+        <div className="flex items-start justify-between gap-2">
+          <CardTitle className="line-clamp-2 text-sm" title={title}>
+            {title}
+          </CardTitle>
+          <AlertDialog
+            open={confirmOpen}
+            onOpenChange={(next) => {
+              // Never dismiss while the DELETE is in flight.
+              if (deleting && !next) return
+              setConfirmOpen(next)
+            }}
+          >
+            <AlertDialogTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                disabled={deleting}
+                aria-label={`Delete ${title}`}
+                className="h-8 w-8 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+              >
+                {deleting ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Trash2 className="h-4 w-4" aria-hidden="true" />
+                )}
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete this project?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {active
+                    ? 'This cancels the active generation (stops image fetching and rendering) and permanently removes the project, its script, voiceover, images and video. This cannot be undone.'
+                    : 'This permanently removes the project and its generated video, images and voiceover. This cannot be undone.'}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
+                <AlertDialogAction
+                  disabled={deleting}
+                  className="bg-destructive text-white shadow-xs hover:bg-destructive/90"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    void performDelete()
+                  }}
+                >
+                  {deleting ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                      Deleting…
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      Delete
+                    </>
+                  )}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className={runBadgeClass(run.status)}>
             {live && (
@@ -556,6 +728,15 @@ function RunProjectCard({
               aria-label={`Images generated: ${run.imagesCompleted} of ${run.imagesTotal}`}
             />
           </div>
+        )}
+        {/* RULE 4 (Task 7) — reconnect promise: closing the tab or losing the
+            connection never restarts the run from zero; the next image slot
+            picks up where the last one left off. */}
+        {run.status === 'awaiting_images' && run.imagesTotal > 0 && (
+          <p className="text-xs text-muted-foreground">
+            Reconnect-safe — generation resumes automatically from image{' '}
+            {Math.min(run.imagesCompleted + 1, run.imagesTotal)} of {run.imagesTotal}
+          </p>
         )}
         {run.stageLabel && (
           <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">

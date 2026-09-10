@@ -12,7 +12,7 @@ import type { AutopilotSnapshot } from '@/lib/autopilot/types'
 
 export interface RunInfo {
   runId: string
-  status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed'
+  status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed' | 'cancelled'
   /** 'search' (Google Images) or 'flow' (Flow Studio) — from the RUN settings. */
   imageSource: string
   /** Current active stage key (rewrite / voiceover / prompts / images / video). */
@@ -71,6 +71,10 @@ export function runStatusLabel(status: RunInfo['status']): string {
       return 'Video ready'
     case 'failed':
       return 'Failed'
+    case 'cancelled':
+      return 'Deleted'
+    default:
+      return 'Unknown'
   }
 }
 

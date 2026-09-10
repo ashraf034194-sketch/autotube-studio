@@ -7,6 +7,16 @@ import os from 'os'
 import { detectFaceAnchors, anchorFor, type FaceAnchor } from '@/lib/video/face-detect'
 import { fetchBrollClips, type BrollClip } from '@/lib/video/clips-fetch'
 import { extractCharacterNames } from '@/lib/keywords-local'
+import { imageAhashFile, hammingHex64 } from '@/lib/video/image-ahash'
+import {
+  buildTimelinePlan,
+  requiredClipSlots,
+  requiredImageSlots as timelineRequiredImageSlots,
+  validateTimelinePlan,
+  MAX_IMAGE_SEGMENT_SECONDS,
+  type TimelinePlan,
+  type TimelineSegment
+} from '@/lib/video/timeline'
 
 const execFileAsync = promisify(execFile)
 
@@ -595,6 +605,12 @@ export interface VideoJob {
   brollCount?: number
   /** 'youtube' | 'wikimedia' | 'none' — where the B-roll came from. */
   brollSource?: string
+  /** RULES 2+3 — the EXPLICIT media timeline this video renders from:
+   *  every segment carries startTime/endTime/duration/assetId, images are
+   *  ≤ 5s, a real video clip follows every 3 images, and the plan passed
+   *  validateTimelinePlan BEFORE any encode started. Persisted to
+   *  <jobDir>/timeline.json and exposed in the job snapshot (tests read it). */
+  timeline?: TimelinePlan
   /** Phase 6 P4 — output resolution. Default '1080p'. '4k' = 3840×2160. */
   resolution?: OutputResolution
   /** Phase 6 P4 — measured output width (ffprobe-verified, for UI display). */
@@ -646,6 +662,31 @@ function cleanupExpiredJobs(): void {
 export function getVideoJob(jobId: string): VideoJob | undefined {
   cleanupExpiredJobs()
   return jobs.get(jobId)
+}
+
+/** RULE 5 (delete an ACTIVE project): kill the job's in-flight ffmpeg encode
+ *  (if any), mark the job cancelled/errored, and drop it from the live map.
+ *  Callers purge the job's output directory afterwards. */
+export function cancelVideoJob(jobId: string): { ok: boolean; killed: boolean } {
+  const job = jobs.get(jobId)
+  if (!job) return { ok: false, killed: false }
+  const proc = abortControllers.get(jobId)
+  let killed = false
+  if (proc) {
+    try {
+      proc.kill('SIGKILL')
+      killed = true
+    } catch {
+      /* already dead */
+    }
+    abortControllers.delete(jobId)
+  }
+  job.status = 'error'
+  job.stage = 'cancelled'
+  job.error = 'This video job was cancelled — the project was deleted.'
+  jobs.delete(jobId)
+  console.log(`[video] Job ${jobId} CANCELLED (project deleted)${killed ? ' — ffmpeg killed' : ''}`)
+  return { ok: true, killed }
 }
 
 export function listVideoJobs(): VideoJob[] {
@@ -2856,6 +2897,43 @@ function writeFastConcatList(listPath: string, entries: FastListEntry[]): void {
   fs.writeFileSync(listPath, lines.join('\n') + '\n', 'utf-8')
 }
 
+// ─── NO-REPEAT content gate (assembly-level) ─────────────────────────────────
+//
+// The slot pipeline guarantees 1:1 slot↔file mapping, but two DIFFERENT slot
+// files can still hold the same PICTURE (a manual upload twice, an engine
+// miss). The timeline validator checks unique assetIds; THIS gate checks the
+// actual PIXELS: a fast 8×8 grayscale aHash per source image (one ffmpeg
+// ~100ms call), then a hamming-distance comparison. Near-identical pairs
+// fail the job HONESTLY — the same image is never repeated across slots.
+// The hash + threshold live in src/lib/video/image-ahash.ts so the fetch
+// engine's SELECT-time gate uses the EXACT same math (see RULE 2).
+
+/** True when any two source images are near-identical (hamming ≤ 6). Returns
+ *  the duplicate slot pairs so the error can point at the exact slots. */
+async function findDuplicateImagePairs(
+  imagePaths: string[]
+): Promise<{ a: number; b: number; dist: number }[]> {
+  const hashes = await Promise.all(
+    imagePaths.map(async (p) => {
+      try {
+        return await imageAhashFile(p)
+      } catch {
+        return null // decode failure is a Stage-A concern, not a dup signal
+      }
+    })
+  )
+  const dups: { a: number; b: number; dist: number }[] = []
+  for (let i = 0; i < hashes.length; i++) {
+    if (!hashes[i]) continue
+    for (let j = i + 1; j < hashes.length; j++) {
+      if (!hashes[j]) continue
+      const dist = hammingHex64(hashes[i]!, hashes[j]!)
+      if (dist <= 6) dups.push({ a: i, b: j, dist })
+    }
+  }
+  return dups
+}
+
 // ─── MOTION TIMELINE (2026-09 owner request) ────────────────────────────────
 // "Pic zoom in or out hogi face or body py" — every image gets a Ken-Burns
 // zoom/pan aimed at its detected FACE (or body/subject zone).
@@ -3022,46 +3100,9 @@ function buildMotionTimelineArgs(o: {
 }
 
 // ─── B-roll splice planning ─────────────────────────────────────────────────
-
-interface SplicePlan {
-  /** window index → the clip spliced into it (at most one per window). */
-  byWindow: Map<number, { clip: BrollClip; take: number }>
-}
-
-/** Choose which image windows host the B-roll clips: spread across the
- * timeline (never the very first/last image), preferring the LARGEST windows
- * so the take is meaningful while the image still holds a beat on each side.
- * Total timeline length is unchanged — a clip CONSUMES part of its window. */
-function planBrollSplices(
-  windows: { startSec: number; endSec: number }[],
-  clips: BrollClip[]
-): SplicePlan {
-  const byWindow = new Map<number, { clip: BrollClip; take: number }>()
-  if (clips.length === 0 || windows.length < 4) return { byWindow }
-  const N = windows.length
-  // Candidate windows: spread from ~12% to ~88% of the timeline, ranked by
-  // duration so short windows never steal a clip from a better host.
-  const candidates: { i: number; dur: number }[] = []
-  for (let i = 1; i < N - 1; i++) {
-    const dur = windows[i].endSec - windows[i].startSec
-    if (dur >= 3.4) candidates.push({ i, dur })
-  }
-  // Sort by duration desc; greedily assign while enforcing MIN SPREAD
-  // (no two clips in adjacent windows — the video breathes between them).
-  const sorted = [...candidates].sort((a, b) => b.dur - a.dur)
-  const want = Math.min(clips.length, Math.max(3, Math.floor(N / 3)))
-  const used = new Set<number>()
-  for (const cand of sorted) {
-    if (byWindow.size >= want || byWindow.size >= clips.length) break
-    if (used.has(cand.i - 1) || used.has(cand.i + 1)) continue
-    const clip = clips[byWindow.size]
-    const take = Math.min(clip.durationSec, Math.max(2.0, cand.dur - 1.4))
-    if (take < 1.8) continue
-    byWindow.set(cand.i, { clip, take: Math.min(clip.durationSec, take) })
-    used.add(cand.i)
-  }
-  return { byWindow }
-}
+// (REMOVED — the ad-hoc "largest windows" splice heuristic was replaced by the
+//  explicit timeline plan: one REAL video clip after every 3 image segments,
+//  validated before rendering. See src/lib/video/timeline.ts.)
 
 /** Stage B: the video-only single-pass encode (the slideshow + karaoke +
  * title/outro ASS, NO audio).
@@ -3204,86 +3245,61 @@ async function runFastVideoAssembly(
   const outroDur = outroEnabled ? OUTRO_DURATION : 0
   const totalDuration = audioDelay + params.audioDuration + outroDur
 
-  // Per-image display windows on the video timeline. EXACT mode: image i is
-  // shown from the moment chunk i's narration starts (audio-relative, + title
-  // delay) until chunk i+1 starts; gaps hold the previous image; image 0
-  // absorbs any leading silence; the last image absorbs the tail. Sum of the
-  // image windows is EXACTLY audioDuration → the concat list lines up with the
-  // voiceover to the millisecond (the 1000% image↔voice sync requirement).
-  const imageWindows: { startSec: number; endSec: number }[] = []
-  if (chunkTimings) {
-    for (let i = 0; i < N; i++) {
-      const start = i === 0 ? audioDelay : audioDelay + chunkTimings[i].startMs / 1000
-      const end =
-        i === N - 1
-          ? audioDelay + params.audioDuration
-          : audioDelay + chunkTimings[i + 1].startMs / 1000
-      imageWindows.push({ startSec: start, endSec: Math.max(start + 0.1, end) })
-    }
-  } else {
-    const durations = hasSegments
-      ? computeVariableDurations(segments, params.audioDuration)
-      : computeFixedDurations(N, params.audioDuration)
-    let cursor = audioDelay
-    for (let i = 0; i < N; i++) {
-      imageWindows.push({ startSec: cursor, endSec: cursor + durations[i] })
-      cursor += durations[i]
+  // ══ RULES 2 + 3 + NO-REPEAT: THE EXPLICIT MEDIA TIMELINE ═════════════════
+  // The duration of every media segment is decided HERE, in code, before a
+  // single frame is encoded — never "let the video engine decide". The plan
+  // (src/lib/video/timeline.ts) materializes segments with explicit
+  // startTime / endTime / duration / assetId:
+  //
+  //   • image slots      = CEILING(voiceoverSeconds / 5) (validated)
+  //   • image duration   ≤ 5.0s — HARD cap; a 40-second image is impossible
+  //                        by construction (residuals go to clip segments or
+  //                        spread across images under the cap)
+  //   • no image repeat  = every assetId unique + a content-level aHash gate
+  //   • clip placement   = one REAL video clip after every 3 image segments
+  //                        (image, image, image, CLIP, …; final partial group
+  //                        of 1-2 images ends the video deterministically)
+  //
+  // The plan is validated (throwing before any encode) and persisted to the
+  // job + <jobDir>/timeline.json so the rendered structure is inspectable.
+
+  // ── NO-REPEAT content gate: two different slot files must never hold the
+  // same picture (duplicate manual uploads / engine misses). ──
+  job.stage = 'validating the media timeline (5s image rule, clip cadence, no repeats)'
+  {
+    const dupPairs = await findDuplicateImagePairs(ctx.imagePaths)
+    if (dupPairs.length > 0) {
+      const pairs = dupPairs
+        .slice(0, 6)
+        .map((d) => `#${d.a + 1} ≈ #${d.b + 1}`)
+        .join(', ')
+      throw new Error(
+        `Duplicate image assets detected — the same picture cannot fill two slots (${pairs}). ` +
+          `Every slot must hold its own unique image; regenerate or remove the duplicates.`
+      )
     }
   }
 
-  // ── WINDOW GUARD (Task 20-b): no image may park on screen > 8s ──
-  // With 1:1 chunk↔image alignment + 60-char chunks every window should be
-  // 3-5s. But if image slots were compacted downstream (fewer images than
-  // chunks → merged windows) or a caller sends degenerate timings, a window
-  // can balloon to the 10-15s the user reported. We LOG the distribution
-  // (min/avg/max) and, as a guard, subdivide any >8s window into ceil(dur/5)
-  // slices in the CONCAT LIST — reusing that chunk's own normalized image for
-  // every slice (static slideshow: the same file repeated is invisible, but
-  // the file/duration structure stays valid). The ASS/captions are untouched.
-  const windowDurs = imageWindows.map((w) => Math.max(0.1, w.endSec - w.startSec))
-  const minWindowSec = Math.min(...windowDurs)
-  const maxWindowSec = Math.max(...windowDurs)
-  const avgWindowSec = windowDurs.reduce((a, b) => a + b, 0) / Math.max(1, windowDurs.length)
-  const oversizedWindows = windowDurs.filter((d) => d > 8).length
-  console.log(
-    `[video] Job ${job.id}: image windows: ${minWindowSec.toFixed(2)}/${avgWindowSec.toFixed(2)}/${maxWindowSec.toFixed(2)}s (min/avg/max)` +
-      (oversizedWindows > 0
-        ? ` — GUARD: ${oversizedWindows} window(s) >8s → subdividing into ~5s slices (same image repeated)`
-        : '')
-  )
-
-  console.log(
-    `[video] Job ${job.id}: FAST single-pass pipeline — ${N} images, ` +
-      `${params.audioDuration.toFixed(1)}s audio, ${geo.label}, ` +
-      `preset=${fastEncoderProfile(geo, params.audioDuration).preset}, ` +
-      `pacing=${chunkTimings ? 'EXACT (chunk-timed)' : hasSegments ? 'VARIABLE' : 'FIXED'}, ` +
-      `karaoke=${karaokeEnabled ? 'ON' : 'off'}, titleCard=${titleCardEnabled ? 'ON' : 'off'}, ` +
-      `highlights=${job.textHighlightsApplied ? `ON (${highlightByIndex.size})` : 'off'}, ` +
-      `outro=${outroEnabled ? 'ON' : 'off'}, music=${params.musicPath ? 'ON' : 'off'}`
-  )
-
-  // ══ OWNER FEATURES (2026-09): B-roll clips + motion + effects ════════════
-  // B-ROLL: 5-7 clean real-footage clips are fetched for EVERY video (YouTube
-  // via the bridge browser's cookies when possible, Wikimedia Commons as the
-  // keyless real-footage source) and spliced INTO image windows — the total
-  // duration stays the same, so the narration lock is untouched.
-  // MOTION: per-image zoom/pan on face/body anchors ("Pic zoom in or out hogi
-  // face or body py") via single-packet branches. Giant timelines (too many
-  // branches) keep the static path — each idle branch holds a frame, so the
-  // count is capped. AUTOTUBE_MOTION=0 disables.
-  const useMotion = process.env.AUTOTUBE_MOTION !== '0' && N <= MOTION_MAX_BRANCHES
+  // ── RULE 3 clip demand + motion decision. Real video clips can only join
+  // the MOTION timeline (the static concat-demuxer path cannot mix codecs);
+  // on the static path (giant videos) the shortfall is reported honestly on
+  // the plan and images fill the time — each still ≤ 5s. ──
+  const clipDemand = requiredClipSlots(N)
+  const useMotion = process.env.AUTOTUBE_MOTION !== '0' && N + clipDemand <= MOTION_MAX_BRANCHES
   const brollDir = path.join(jobDir, 'broll')
   let brollClips: BrollClip[] = []
   let brollSource = 'none'
-  if (process.env.AUTOTUBE_BROLL !== '0' && params.audioDuration >= 25) {
+  if (process.env.AUTOTUBE_BROLL !== '0' && clipDemand >= 1 && useMotion) {
     job.stage = 'fetching B-roll clips (YouTube / Wikimedia)'
     try {
       const characters = extractCharacterNames(segments.join(' '))
       const broll = await fetchBrollClips({
         segments,
         characters,
-        targetMin: BROLL_TARGET_MIN,
-        targetMax: BROLL_TARGET_MAX,
+        // Ask for exactly as many clips as the every-3 rule demands (the
+        // fetcher clamps to its own sane bounds; a shortfall is honest).
+        targetMin: Math.max(3, Math.min(clipDemand, 12)),
+        targetMax: Math.max(BROLL_TARGET_MAX, clipDemand),
         destDir: brollDir
       })
       brollClips = broll.clips.filter((c) => fs.existsSync(c.path) && fs.statSync(c.path).size > 30_000)
@@ -3294,14 +3310,72 @@ async function runFastVideoAssembly(
         err instanceof Error ? err.message : String(err)
       )
     }
-    job.brollApplied = brollClips.length > 0
-    job.brollCount = brollClips.length
-    job.brollSource = brollSource
-  } else {
-    job.brollApplied = false
-    job.brollCount = 0
-    job.brollSource = 'none'
   }
+
+  // ── Build + validate the plan. Static path → clips reported as shortfall. ──
+  const timeline = buildTimelinePlan({
+    voiceoverDuration: params.audioDuration,
+    imageCount: N,
+    availableClips: useMotion ? brollClips.map((c) => ({ durationSec: c.durationSec })) : []
+  })
+  if (!timeline.validation.ok) {
+    throw new Error(
+      `Media timeline validation failed — the video is NOT rendered:\n  - ${timeline.validation.errors.join('\n  - ')}`
+    )
+  }
+  job.timeline = timeline
+  try {
+    fs.writeFileSync(
+      path.join(jobDir, 'timeline.json'),
+      JSON.stringify(timeline, null, 2),
+      'utf-8'
+    )
+  } catch {
+    /* diagnostic artifact only */
+  }
+
+  // Honest B-roll bookkeeping: what the TIMELINE actually contains.
+  const planClipCount = timeline.segments.filter((s) => s.kind === 'clip').length
+  job.brollApplied = planClipCount > 0
+  job.brollCount = planClipCount
+  job.brollSource = planClipCount > 0 ? brollSource : 'none'
+
+  // ── Per-image display windows (absolute clock) derived from the PLAN. ──
+  // (Used by the ASS fallback captions + highlight anchors. The karaoke
+  // captions themselves stay locked to the AUDIO clock via chunkTimings.)
+  const imageWindows: { startSec: number; endSec: number }[] = new Array(N)
+  for (const seg of timeline.segments) {
+    if (seg.kind === 'image' && seg.imageIndex !== undefined) {
+      imageWindows[seg.imageIndex] = {
+        startSec: audioDelay + seg.startTime,
+        endSec: audioDelay + seg.endTime
+      }
+    }
+  }
+  for (let i = 0; i < N; i++) {
+    if (!imageWindows[i]) imageWindows[i] = { startSec: audioDelay, endSec: audioDelay + 0.1 }
+  }
+
+  const planImgDurs = timeline.segments
+    .filter((s) => s.kind === 'image')
+    .map((s) => s.duration)
+  console.log(
+    `[video] Job ${job.id}: TIMELINE PLAN v${timeline.version} — voiceover ${timeline.voiceoverDuration.toFixed(2)}s → ` +
+      `requiredImageSlots=CEILING(${timeline.voiceoverDuration.toFixed(1)}/5)=${timeline.requiredImageSlots}, images=${timeline.imageCount}, ` +
+      `image duration ${Math.min(...planImgDurs).toFixed(2)}/${Math.max(...planImgDurs).toFixed(2)}s (min/max, cap ${MAX_IMAGE_SEGMENT_SECONDS}s), ` +
+      `clips=${timeline.clipCount} (after every 3 images)${timeline.clipsShortfall > 0 ? `, clipsShortfall=${timeline.clipsShortfall} (honest report — images fill, still ≤5s)` : ''}, ` +
+      `segments=${timeline.segments.length} — validation OK`
+  )
+
+  console.log(
+    `[video] Job ${job.id}: FAST single-pass pipeline — ${N} images, ` +
+      `${params.audioDuration.toFixed(1)}s audio, ${geo.label}, ` +
+      `preset=${fastEncoderProfile(geo, params.audioDuration).preset}, ` +
+      `pacing=PLAN (explicit ≤5s segments), ` +
+      `karaoke=${karaokeEnabled ? 'ON' : 'off'}, titleCard=${titleCardEnabled ? 'ON' : 'off'}, ` +
+      `highlights=${job.textHighlightsApplied ? `ON (${highlightByIndex.size})` : 'off'}, ` +
+      `outro=${outroEnabled ? 'ON' : 'off'}, music=${params.musicPath ? 'ON' : 'off'}`
+  )
 
   // Face anchors (motion path only) — one Python/OpenCV batch over the
   // ORIGINAL images; runs concurrently with Stage A below.
@@ -3406,20 +3480,6 @@ async function runFastVideoAssembly(
   // motionApplied/kenBurnsApplied are set by the timeline builder below
   // (true only when the MOTION encode actually runs).
 
-  // ── B-roll splice plan: which windows host which clip ──
-  const splice = planBrollSplices(imageWindows, brollClips)
-  const splicedCount = splice.byWindow.size
-  // Honest bookkeeping: the job reports the clips actually SPLICED INTO the
-  // video (fetched-but-unspliced clips don't count).
-  job.brollApplied = splicedCount > 0
-  job.brollCount = splicedCount
-  if (brollClips.length > 0) {
-    console.log(
-      `[video] Job ${job.id}: B-roll plan — ${splicedCount}/${brollClips.length} clip(s) spliced into windows ` +
-        `(source: ${brollSource})${splicedCount < brollClips.length ? ` — ${brollClips.length - splicedCount} skipped (no roomy window)` : ''}`
-    )
-  }
-
   // ── Build the global ASS ──
   const assPath = captionsEnabled || titleCardEnabled || outroEnabled || job.textHighlightsApplied
     ? path.join(jobDir, 'captions-global.ass')
@@ -3445,9 +3505,12 @@ async function runFastVideoAssembly(
 
   // ══ Timeline construction ════════════════════════════════════════════════
   // MOTION path: single-packet BRANCHES (see the MOTION TIMELINE block) —
-  // B-roll clips join directly as finite video inputs. STATIC path (giant
-  // videos, > MOTION_MAX_BRANCHES): the concat-demuxer entries with B-roll
-  // extracted as JPEG frame sequences.
+  // every PLAN segment becomes exactly one branch: image branches carry
+  // Ken-Burns zoom/pan on their face anchor; CLIP segments join directly as
+  // FINITE VIDEO INPUTS (real footage, not extracted frames). STATIC path
+  // (giant videos, > MOTION_MAX_BRANCHES): concat-demuxer entries; the plan
+  // is built WITHOUT clips there (the demuxer cannot mix h264 with stills —
+  // the shortfall is reported honestly on the plan, images fill, still ≤5s).
   const profile = fastEncoderProfile(geo, params.audioDuration)
   const silentPath = path.join(jobDir, 'silent.mp4')
   const listPath = path.join(jobDir, 'fast-list.txt')
@@ -3455,12 +3518,10 @@ async function runFastVideoAssembly(
 
   if (useMotion) {
     const branches: MotionBranch[] = []
-    // FIX 2 (task fix-2a): every branch is pushed in timeline order carrying
-    // its ABSOLUTE [startSec, endSec) window (cursor = previous branch's end,
-    // first branch starts at 0). Frame quantization in buildMotionTimelineArgs
-    // then derives each branch's frame count from these absolute boundaries
-    // instead of per-branch round(duration·fps), which accumulated ±0.5-frame
-    // errors against the chunk-start clock (±1.5s at ~90 branches).
+    // Every branch is pushed in timeline order carrying its ABSOLUTE
+    // [startSec, endSec) window (cursor = previous branch's end, first
+    // branch starts at 0). Frame quantization in buildMotionTimelineArgs
+    // derives each branch's frame count from these absolute boundaries.
     const pushBranch = (b: Omit<MotionBranch, 'startSec' | 'endSec'>): void => {
       const startSec = branches.length > 0 ? branches[branches.length - 1].endSec : 0
       branches.push({ ...b, startSec, endSec: startSec + b.durationSec })
@@ -3468,57 +3529,28 @@ async function runFastVideoAssembly(
     if (titleCardEnabled) {
       pushBranch({ path: path.join(normDir, 'title.jpg'), kind: 'card', durationSec: TITLE_CARD_DURATION })
     }
-    for (let i = 0; i < N; i++) {
-      const win = imageWindows[i]
-      const imgPath = path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`)
-      const winDur = Math.max(0.1, win.endSec - win.startSec)
-      const anchor = anchorFor(faceAnchors, i)
-      const sp = splice.byWindow.get(i)
-      let spliced = false
-      if (sp) {
-        // B-roll cutaway INSIDE the window: image → clip → image. The take is
-        // clamped to the clip's real length; leading/trailing image holds.
-        // FIX 3 (task fix-2a): the old `trail = Math.max(0.5, winDur - take -
-        // lead)` made lead+take+trail EXCEED the window whenever
-        // winDur−take ∈ [1.2, 1.3) (the 0.8 lead floor + 0.5 trail floor
-        // out-weigh the available slack) — each such splice STRETCHED the
-        // timeline by up to 0.1s. Now: lead keeps its 0.8 floor, but trail
-        // takes EXACTLY the remaining slack; if even 0.1s doesn't fit, the
-        // take shrinks first (≥1.6s floor), then the lead — lead+take+trail
-        // can never exceed winDur.
-        let take = Math.min(sp.take, sp.clip.durationSec - 0.05)
-        if (take >= 1.6 && winDur - take >= 1.2) {
-          let lead = Math.max(0.8, (winDur - take) / 2)
-          let trail = winDur - take - lead
-          if (trail < 0.1) {
-            // Not enough slack for lead floor + 0.1s trail → shrink the take
-            // (respecting the ≥1.6s minimum that gates this splice).
-            take = Math.max(1.6, winDur - lead - 0.1)
-            trail = winDur - take - lead
-            if (trail < 0.1) {
-              // Window still can't fit lead + take + 0.1 trail → shrink the
-              // lead instead. NEVER let lead+take+trail exceed the window.
-              lead = Math.max(0.1, winDur - take - 0.1)
-              trail = winDur - take - lead
-            }
-          }
-          if (lead > 0 && take > 0 && trail > 0) {
-            pushBranch({ path: imgPath, kind: 'image', durationSec: lead, imageIndex: i, anchor })
-            pushBranch({ path: sp.clip.path, kind: 'clip', durationSec: take })
-            pushBranch({ path: imgPath, kind: 'image', durationSec: trail, imageIndex: i, anchor })
-            spliced = true
-          }
-        }
-      }
-      if (!spliced) {
-        // Plain window — window guard: >8s subdivided into ~5s slices (each
-        // slice restarts the motion cycle; no single zoom runs too slow).
-        const slices = winDur > 8 ? Math.ceil(winDur / 5) : 1
-        const sliceDur = winDur / slices
-        for (let s = 0; s < slices; s++) {
-          const dur = s === slices - 1 ? winDur - sliceDur * (slices - 1) : sliceDur
-          pushBranch({ path: imgPath, kind: 'image', durationSec: Math.max(0.1, dur), imageIndex: i, anchor })
-        }
+    // ── PLAN-DRIVEN branches: one branch per timeline segment. Image
+    // segments are ≤ 5s by construction (validated) — the old >8s window
+    // guard/slicing (which reused the same file) is gone: an image appears
+    // exactly ONCE. Clip segments are real video files. ──
+    for (const seg of timeline.segments) {
+      if (seg.kind === 'image') {
+        const i = seg.imageIndex ?? 0
+        pushBranch({
+          path: path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
+          kind: 'image',
+          durationSec: Math.max(0.1, seg.duration),
+          imageIndex: i,
+          anchor: anchorFor(faceAnchors, i)
+        })
+      } else {
+        const clip = brollClips[seg.clipIndex ?? 0]
+        if (!clip) continue // plan/asset mismatch guarded by validation
+        // Clamp to the REAL asset length — the plan already did; this is a
+        // final belt-and-braces bound so the -t input clamp can never cut a
+        // branch short of its window.
+        const take = Math.max(1.0, Math.min(seg.duration, clip.durationSec - 0.05))
+        pushBranch({ path: clip.path, kind: 'clip', durationSec: take })
       }
     }
     if (outroEnabled) {
@@ -3528,8 +3560,8 @@ async function runFastVideoAssembly(
     job.kenBurnsApplied = true
     console.log(
       `[video] Job ${job.id}: MOTION timeline — ${branches.length} branches ` +
-        `(${N} images, ${faceCount} face-locked, ${job.effectsCount} effects, ` +
-        `${splicedCount} B-roll cutaways, zoom ≤${MOTION_ZOOM})`
+        `(${N} images ×≤${MAX_IMAGE_SEGMENT_SECONDS}s, ${planClipCount} REAL video clips, ` +
+        `${faceCount} face-locked, ${job.effectsCount} effects, zoom ≤${MOTION_ZOOM})`
     )
     encodeArgs = buildMotionTimelineArgs({
       branches,
@@ -3542,82 +3574,23 @@ async function runFastVideoAssembly(
       threads: ENCODE_THREADS
     })
   } else {
-    // STATIC path (giant videos): concat-demuxer entries; B-roll becomes a
-    // JPEG frame sequence (codec-matched — the demuxer cannot mix h264 video
-    // files with stills).
+    // STATIC path (giant videos): concat-demuxer entries driven by the SAME
+    // validated plan. The plan has no clip segments on this path (honest
+    // shortfall — the demuxer cannot mix h264 video with stills, and frame
+    // extraction would violate "a clip is an actual video asset"), so entries
+    // are pure image segments: each ≤ 5s, every image shown exactly once,
+    // durations summing to the voiceover length.
     const entries: FastListEntry[] = []
     if (titleCardEnabled) {
       entries.push({ path: path.join(normDir, 'title.jpg'), duration: TITLE_CARD_DURATION })
     }
-    for (let i = 0; i < N; i++) {
-      const win = imageWindows[i]
-      const imgPath = path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`)
-      const winDur = Math.max(0.1, win.endSec - win.startSec)
-      const sp = splice.byWindow.get(i)
-      let brollDone = false
-      if (sp && winDur - Math.min(sp.take, sp.clip.durationSec - 0.05) >= 1.2) {
-        const framesDir = path.join(jobDir, 'broll-frames', String(i))
-        fs.mkdirSync(framesDir, { recursive: true })
-        const framePat = path.join(framesDir, 'f%05d.jpg')
-        const take = Math.min(sp.take, sp.clip.durationSec - 0.05)
-        try {
-          await runFFmpeg([
-            '-y', '-v', 'error',
-            '-t', take.toFixed(3), '-i', sp.clip.path,
-            '-vf', `scale=${geo.w}:${geo.h}:force_original_aspect_ratio=increase,crop=${geo.w}:${geo.h},setsar=1,fps=${geo.fps}`,
-            // TIMELINE FIX: uniform 4:2:0 on every extracted B-roll frame —
-            // mixed JPEG chroma in the concat list glitches the fps filter's
-            // CFR clock (frozen image + stuck captions). See the big comment
-            // on buildFastNormalizeArgs.
-            '-pix_fmt', 'yuvj420p',
-            '-q:v', '3',
-            framePat
-          ])
-          const frameFiles = fs.readdirSync(framesDir).filter((f) => f.endsWith('.jpg')).sort()
-          // STRICT GUARD: the extracted frames must share the normalized
-          // images' EXACT stream parameters — one ffmpeg process produces
-          // uniform JPEGs, so probing the first frame is representative. A
-          // mismatch would glitch the fps filter's CFR clock (frozen picture
-          // + stuck captions) → the splice is dropped, plain image instead.
-          const frameParams = frameFiles.length > 0
-            ? await probeImageParams(path.join(framesDir, frameFiles[0]))
-            : null
-          if (frameParams !== `${geo.w},${geo.h},yuvj420p`) {
-            console.warn(
-              `[video] Job ${job.id}: B-roll frames for window ${i} have mismatched parameters (${frameParams}) — plain image instead (timeline protection)`
-            )
-          } else if (frameFiles.length >= Math.floor(take * geo.fps * 0.9)) {
-            const lead = Math.max(0.8, (winDur - take) / 2)
-            entries.push({ path: imgPath, duration: lead })
-            const frameDur = take / frameFiles.length
-            for (const f of frameFiles) {
-              entries.push({ path: path.join(framesDir, f), duration: frameDur })
-            }
-            entries.push({ path: imgPath, duration: Math.max(0.1, winDur - take - lead) })
-            brollDone = true
-          } else {
-            console.warn(`[video] Job ${job.id}: B-roll frames for window ${i} incomplete — plain image instead`)
-          }
-        } catch (err) {
-          console.warn(
-            `[video] Job ${job.id}: B-roll frame extraction failed for window ${i} — plain image instead:`,
-            err instanceof Error ? err.message : String(err)
-          )
-        }
-      }
-      if (!brollDone) {
-        // WINDOW GUARD (Task 20-b): windows >8s are subdivided into ceil(dur/5)
-        // slices of the SAME normalized image — the slideshow is visually
-        // static either way, but no single concat entry parks an image 10-15s.
-        // Slices are even except the last, which absorbs the rounding residual
-        // so the total (and therefore A/V sync) is unchanged.
-        const slices = winDur > 8 ? Math.ceil(winDur / 5) : 1
-        const sliceDur = winDur / slices
-        for (let s = 0; s < slices; s++) {
-          const dur = s === slices - 1 ? winDur - sliceDur * (slices - 1) : sliceDur
-          entries.push({ path: imgPath, duration: Math.max(0.1, dur) })
-        }
-      }
+    for (const seg of timeline.segments) {
+      if (seg.kind !== 'image') continue // no clips on the static path
+      const i = seg.imageIndex ?? 0
+      entries.push({
+        path: path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
+        duration: Math.max(0.1, seg.duration)
+      })
     }
     if (outroEnabled) {
       entries.push({ path: path.join(normDir, 'outro.jpg'), duration: OUTRO_DURATION })
@@ -3749,6 +3722,13 @@ async function runFastVideoAssembly(
 }
 
 export async function runVideoAssembly(job: VideoJob, params: AssembleParams): Promise<void> {
+  // RULE 5: a job cancelled (deleted) while queued must not start rendering —
+  // cancelVideoJob removes it from the live map, so a detached job object
+  // (or a map entry that no longer points at this object) means STOP.
+  if (jobs.get(job.id) !== job) {
+    console.log(`[video] Job ${job.id} skipped — it was cancelled/deleted before assembly started.`)
+    return
+  }
   const jobDir = path.join(VIDEO_DIR_ROOT, job.id)
   fs.mkdirSync(jobDir, { recursive: true })
 
@@ -3808,6 +3788,22 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
     // ── Stage 2a: per-image clip encoding (Pass 1) ───────────────────────────
     job.stage = 'assembling'
 
+    // NO-REPEAT content gate (same as the fast path — RULE: the same picture
+    // can never fill two slots).
+    {
+      const dupPairs = await findDuplicateImagePairs(imagePaths)
+      if (dupPairs.length > 0) {
+        const pairs = dupPairs
+          .slice(0, 6)
+          .map((d) => `#${d.a + 1} ≈ #${d.b + 1}`)
+          .join(', ')
+        throw new Error(
+          `Duplicate image assets detected — the same picture cannot fill two slots (${pairs}). ` +
+            `Every slot must hold its own unique image; regenerate or remove the duplicates.`
+        )
+      }
+    }
+
     // Phase 5B — variable pacing: if we have at least `imageCount` script
     // segments, distribute the voiceover duration proportionally to each
     // segment's character count (clamped to [3, 5]s). Otherwise fall back to
@@ -3836,6 +3832,36 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
         ? (params.chunkTimings as ChunkTiming[]).slice(0, params.imageCount)
         : null
 
+    // ── RULES 2 + 3 (LEGACY PATH) — the explicit timeline plan governs the
+    // per-image durations here too. The old chunk-timed/variable/fixed pacing
+    // could park one image for 10-40s (residual on the last clip); now the
+    // SAME validated plan drives this path (no B-roll machinery on the legacy
+    // path — the clip shortfall is reported honestly on the plan, images fill
+    // the whole duration, each ≤ 5s).
+    const legacyTimeline = buildTimelinePlan({
+      voiceoverDuration: params.audioDuration,
+      imageCount: params.imageCount,
+      availableClips: []
+    })
+    if (!legacyTimeline.validation.ok) {
+      throw new Error(
+        `Media timeline validation failed — the video is NOT rendered:\n  - ${legacyTimeline.validation.errors.join('\n  - ')}`
+      )
+    }
+    job.timeline = legacyTimeline
+    try {
+      fs.writeFileSync(
+        path.join(jobDir, 'timeline.json'),
+        JSON.stringify(legacyTimeline, null, 2),
+        'utf-8'
+      )
+    } catch {
+      /* diagnostic artifact only */
+    }
+    job.brollApplied = false
+    job.brollCount = 0
+    job.brollSource = 'none'
+
     // When transitions are ON, the xfade filter in Pass 2 overlaps each pair
     // of clips by TRANSITION_DURATION seconds, which SHORTENS the total video by
     // (N-1)*TD. Inflate the per-clip duration budget by exactly that slack so
@@ -3843,25 +3869,24 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
     const transitionOverlap = transitionsEnabled ? (imagePaths.length - 1) * TRANSITION_DURATION : 0
     const effectiveDuration = params.audioDuration + transitionOverlap
 
-    let durations: number[]
-    if (chunkTimings) {
-      const N = params.imageCount
-      const raw = chunkTimings.map((c) => Math.max(0.8, (c.endMs - c.startMs) / 1000))
-      // Exact mode: every clip gets +T (its right boundary blends into the
-      // next clip / outro, or simply holds T longer at the very end).
-      const slack = transitionsEnabled ? TRANSITION_DURATION : 0
-      durations = raw.map((d) => Math.round((d + slack) * 1000) / 1000)
-      // Absorb the total-vs-audio residual into the LAST clip so the video
-      // length still matches the voiceover exactly.
+    // Plan image durations (each ≤ 5s, validated), proportionally inflated by
+    // the xfade overlap budget (still ≤ 5s + one transition span of visual
+    // overlap, never a 40s park). The residual goes to the LAST clip bounded
+    // by the plan cap so RULE 2 can never be breached silently.
+    let durations: number[] = legacyTimeline.segments
+      .filter((s) => s.kind === 'image')
+      .sort((a, b) => (a.imageIndex ?? 0) - (b.imageIndex ?? 0))
+      .map((s) => s.duration)
+    {
+      const scaleFactor = effectiveDuration / params.audioDuration
+      durations = durations.map((d) => Math.round(d * scaleFactor * 1000) / 1000)
       const sum = durations.reduce((a, b) => a + b, 0)
       const residual = effectiveDuration - sum
-      if (Math.abs(residual) > 0.001) {
-        durations[N - 1] = Math.max(0.8, Math.round((durations[N - 1] + residual) * 1000) / 1000)
+      if (Math.abs(residual) > 0.001 && durations.length > 0) {
+        const N = durations.length
+        const per = residual / N
+        durations = durations.map((d) => Math.max(0.8, Math.round((d + per) * 1000) / 1000))
       }
-    } else {
-      durations = hasSegments
-        ? computeVariableDurations(segments, effectiveDuration)
-        : computeFixedDurations(params.imageCount, effectiveDuration)
     }
 
     // Compute the content-aware transition type for each boundary (clip i → i+1).
@@ -4573,6 +4598,9 @@ export interface VideoJobSnapshot {
   brollCount?: number
   /** 'youtube' | 'wikimedia' | 'none' — where the B-roll came from. */
   brollSource?: string
+  /** RULES 2+3 — the validated explicit media timeline (segments with
+   *  startTime/endTime/duration/assetId; ≤5s images; clip after every 3). */
+  timeline?: TimelinePlan
   /** Phase 6 P4 — output resolution ('1080p' default, or '4k'). */
   resolution?: OutputResolution
   /** Phase 6 P4 — measured output width (ffprobe-verified, for UI display). */
@@ -4615,6 +4643,7 @@ export function snapshotJob(job: VideoJob): VideoJobSnapshot {
     brollApplied: job.brollApplied,
     brollCount: job.brollCount,
     brollSource: job.brollSource,
+    timeline: job.timeline,
     resolution: job.resolution,
     videoWidth: job.videoWidth,
     videoHeight: job.videoHeight,

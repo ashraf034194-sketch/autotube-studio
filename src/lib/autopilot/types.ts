@@ -170,6 +170,11 @@ export interface ImagesLive {
   /** Full prompt list ('flow' source) or search-keyword list ('search'
    *  source) — present once ready (handoff / keyword UI). */
   prompts?: string[]
+  /** RULE 1 — alternate queries (mirrored for restart-safe revival). */
+  altPrompts?: string[]
+  /** RULE 1 — the ENTITY each slot's image must depict (index-aligned with
+   *  prompts; the relevance-validation anchor). */
+  slotEntities?: string[]
   error?: string
 }
 
@@ -255,8 +260,10 @@ export interface AutopilotJob {
   /** 'awaiting_images' = paused at the Flow handoff (uploads pending).
    *  'waiting_quota' = the daily AI quota ran out mid-run; the run SLEEPS
    *  (resumeAt) and the recovery scheduler re-drives it automatically when
-   *  the quota resets — the "close the laptop" promise survives the night. */
-  status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed'
+   *  the quota resets — the "close the laptop" promise survives the night.
+   *  'cancelled' = RULE 5 — the user deleted the run (engines halt, the row
+   *  and its artifacts are purged; terminal, never re-driven). */
+  status: 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed' | 'cancelled'
   createdAt: number
   doneAt?: number
   settings: AutopilotSettings
@@ -301,6 +308,21 @@ export interface AutopilotSnapshot {
   resumeAt?: number
   /** waiting_quota only: quota-sleep cycles so far. */
   quotaWaits?: number
+  /** RULE 4 — step-level recovery state for reconnect/resume UI + tests. */
+  recovery?: {
+    generationJobId: string
+    currentStep: AutopilotStageKey | null
+    completedSteps: AutopilotStageKey[]
+    pendingSteps: AutopilotStageKey[]
+    generatedAssets: number
+    totalAssets: number
+    /** 0-based index of the NEXT image slot to generate (null before the
+     *  image stage exists). A resumed run continues from HERE — never 0. */
+    nextAssetIndex: number | null
+    voiceoverStatus: string
+    renderStatus: string
+    connectionStatus: 'connected' | 'paused' | 'closed'
+  }
 }
 
 export const STAGE_LABELS: Record<AutopilotStageKey, string> = {

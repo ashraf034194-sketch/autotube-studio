@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { UNAUTHORIZED_JSON } from '@/lib/auth'
 import { resolveCallerUserId } from '@/lib/autopilot/internal'
 import { finalizeFlowImages, getFlowImageJob } from '@/app/api/images/route'
+import { startSearchAuto, getSearchAutoRun } from '@/lib/autopilot/search-auto'
 import {
   beginStage,
   cleanupExpiredAutopilotJobs,
@@ -58,10 +59,35 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'This run has no image job.' }, { status: 400 })
   }
 
-  // Compact the uploaded images + mark the image job done.
+  // Finalize the handoff — STRICT: every slot must hold its OWN unique
+  // image (RULE: no asset is ever repeated across slots — no neighbor-copy
+  // fills). Missing slots produce an honest shortfall error; for search-mode
+  // runs the fetch engine is automatically re-kicked to fill them (an
+  // approved search strategy); flow-mode runs surface the shortfall to the
+  // user (strict AI mode — no silent photo fallback).
   const res = finalizeFlowImages(job.live.images.jobId)
   if (!res.ok || !res.total) {
-    return NextResponse.json({ error: res.error }, { status: 400 })
+    const missing = res.missingSlots ?? []
+    if (missing.length > 0) {
+      const imageJobMode = getFlowImageJob(job.live.images.jobId)?.mode
+      if (imageJobMode === 'search' || job.settings.imageSource === 'search') {
+        // Approved fallback strategy: re-kick the real-photo engine to fill
+        // the missing slots (it resumes exactly at the pending slots — no
+        // regeneration of completed assets).
+        const already =
+          getSearchAutoRun(job.id)?.status === 'running' ||
+          getSearchAutoRun(job.id)?.status === 'starting'
+        const kick = already ? { ok: true, alreadyRunning: true } : await startSearchAuto(job.id)
+        job.live.images.error = undefined
+        job.live.images.currentLabel =
+          `${res.error} The fetch engine ${kick.ok ? 'is filling the missing slots (no restart — completed images are kept)' : 'could not be restarted'} — retrying…`
+        return NextResponse.json(
+          { error: res.error, missingSlots: missing, engineRetry: kick.ok },
+          { status: 409 }
+        )
+      }
+    }
+    return NextResponse.json({ error: res.error, missingSlots: missing }, { status: 400 })
   }
   const total = res.total
 
@@ -84,22 +110,17 @@ export async function POST(req: NextRequest) {
   }
   job.artifacts.imageCount = total
 
-  const filledFromNeighbor = imageJob?.slots.filter(
-    (s) => (s as { reusedFrom?: number }).reusedFrom !== undefined
-  ).length
-  // TRUTHFUL LABEL (owner complaint 2026-09): the label must reflect the
-  // ACTUAL image source — the imageJob's live mode, not the run's original
-  // setting. A flow-mode run that fell back to the photo engine (explicit
-  // autoFallback) used to report "210/210 images received from Google Flow"
-  // over a grid of random real photos — a lie. mode 'search' → real photos;
-  // mode 'flow' (manual upload or bridge) → Google Flow handoff.
+  // TRUTHFUL LABEL: the label reflects the ACTUAL image source — the
+  // imageJob's live mode, not the run's original setting. mode 'search' →
+  // real photos; mode 'flow' (manual upload or bridge) → Google Flow
+  // handoff. (Slots are never filled by copying a neighbor's photo.)
   const actualMode = imageJob?.mode ?? job.settings.imageSource
   finishStage(
     job,
     'images',
     actualMode === 'search'
-      ? `${total} real photos ready${filledFromNeighbor ? ` — ${filledFromNeighbor} reused a neighbor photo to stay narration-aligned` : ''} (every slot filled).`
-      : `${total}/${total} images received from Google Flow — handoff complete.`
+      ? `${total} unique real photos ready (every slot filled, no repeats).`
+      : `${total}/${total} unique images received — handoff complete.`
   )
 
   // Back to 'running' and fire stage 5 in the background (fire-and-forget —

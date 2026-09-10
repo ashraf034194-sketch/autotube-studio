@@ -328,7 +328,7 @@ export function StudioTool({ variant, onNavigate }: StudioToolProps) {
   const terminalStatus = snap?.status === 'completed' || snap?.status === 'failed'
   // 'waiting_quota' included so the ref can track it (no toast branch for it
   // — the amber banner + badge cover the sleeping state instead).
-  type SnapStatus = 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed' | null
+  type SnapStatus = 'running' | 'awaiting_images' | 'waiting_quota' | 'completed' | 'failed' | 'cancelled' | null
   const notifRef = useRef<SnapStatus | null>(null)
 
   // The page IS the image-source choice — keep the setting locked to it.

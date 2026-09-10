@@ -338,6 +338,15 @@ export async function POST(req: NextRequest) {
   // groups: consecutive chunks collapse into one image window, keeping the
   // REAL audio startMs/endMs and the per-word timings — so image N, caption N
   // and the narration stay locked at ANY image count.
+  //
+  // RULE 2 (2026-12): the image count is now EXACTLY CEILING(duration/5), so
+  // the SPLIT direction matters too (a slow-speech script can have FEWER
+  // chunks than the required slot count). The merge merges AND splits with
+  // the IDENTICAL word-proportional math the images route's
+  // regroupChunksIntoWindows uses (group g covers word tokens
+  // [floor(g·W/G), floor((g+1)·W/G))), so window N here == window N there —
+  // the "image N visualizes exactly its narration window" contract holds in
+  // both directions.
   const mergeChunkTimings = (
     chunks: NonNullable<PostBody['chunks']>,
     groups: number
@@ -345,7 +354,63 @@ export async function POST(req: NextRequest) {
     if (groups <= 0) return []
     const n = chunks.length
     if (n === 0) return []
-    if (n <= groups) return chunks
+    if (n === groups) return chunks
+    if (n < groups) {
+      // SPLIT: distribute the total word tokens across `groups` windows,
+      // proportionally. A sub-window's timing is interpolated from its token
+      // positions inside the source chunk windows (the caption-coverage pass
+      // below then synthesizes per-word timings for the new windows).
+      const tokenStreams = chunks.map((c) => (c.text ?? '').split(/\s+/).filter(Boolean))
+      const totalTokens = tokenStreams.reduce((a, t) => a + t.length, 0)
+      if (totalTokens === 0) return chunks
+      const tokenTime = (ci: number, ti: number): number => {
+        const c = chunks[Math.min(ci, n - 1)]
+        const len = tokenStreams[Math.min(ci, n - 1)].length
+        const startMs = c?.startMs ?? 0
+        const endMs = c?.endMs ?? startMs
+        return Math.round(startMs + (len > 0 ? ti / len : 0) * (endMs - startMs))
+      }
+      const out: NonNullable<PostBody['chunks']> = []
+      let chunkIdx = 0
+      let tokenIdx = 0
+      for (let g = 0; g < groups; g++) {
+        const from = Math.floor((g * totalTokens) / groups)
+        const to = Math.floor(((g + 1) * totalTokens) / groups)
+        const need = Math.max(1, to - from)
+        const parts: string[] = []
+        const startCi = chunkIdx
+        const startTi = tokenIdx
+        let taken = 0
+        while (taken < need && chunkIdx < n) {
+          const stream = tokenStreams[chunkIdx]
+          const remainingInChunk = stream.length - tokenIdx
+          const takeFromChunk = Math.min(remainingInChunk, need - taken)
+          if (takeFromChunk > 0) {
+            parts.push(...stream.slice(tokenIdx, tokenIdx + takeFromChunk))
+          }
+          tokenIdx += takeFromChunk
+          taken += takeFromChunk
+          if (tokenIdx >= stream.length) {
+            chunkIdx++
+            tokenIdx = 0
+          }
+        }
+        const startMs = tokenTime(startCi, startTi)
+        // end: the current position (clamped to the last chunk's end when the
+        // stream is exhausted — the final group runs to the audio tail).
+        const endMs =
+          chunkIdx >= n
+            ? (chunks[n - 1]?.endMs ?? startMs)
+            : tokenTime(chunkIdx, tokenIdx)
+        out.push({
+          text: parts.join(' ') || (chunks[startCi]?.text ?? ''),
+          startMs,
+          endMs: Math.max(startMs + 100, endMs),
+          words: undefined // synthesized by the caption-coverage pass below
+        })
+      }
+      return out
+    }
     // Base group size + spread the remainder over the first groups — keeps
     // groups balanced (±1 chunk) instead of one huge tail group.
     const out: NonNullable<PostBody['chunks']> = []

@@ -1,37 +1,42 @@
 // ── AutoTube real-photo fetch engine ('search' image source) ─────────────────
 //
 // The second image source. When a run uses imageSource 'search', the pipeline
-// writes short search KEYWORDS locally (src/lib/keywords-local.ts — ZERO LLM,
-// instant), pauses in 'awaiting_images' — and THIS engine takes over with
-// ZERO user interaction and ZERO Z.ai involvement:
+// analyzes the script into a ranked ENTITY plan (src/lib/entity-plan.ts),
+// pauses in 'awaiting_images' — and THIS engine takes over:
 //
-//   1. walks the pending image slots (6 searches in parallel),
+//   1. walks the pending image slots (8 searches in parallel),
 //   2. queries the engine ladder in src/lib/google-image-fetch.ts
 //      (Google Custom Search API → live Google browser → always-reachable
-//      web-photo index — see that file; NO Z.ai service anywhere),
-//   3. downloads the best REAL-PHOTO candidate matching the keyword,
+//      web-photo index — see that file),
+//   3. downloads the best REAL-PHOTO candidate matching the slot's
+//      entity-anchored keyword,
 //   4. verifies it LOCALLY (scripts/image_qa.py: exact dimensions, aspect,
 //      sharpness via Laplacian variance, clean-check via OCR — watermarks,
-//      logos and text overlays are rejected) — NO VLM, no AI quota. The
-//      script runs as ONE persistent --daemon process so 387 slots never
-//      pay 387 python interpreter startups,
-//   5. saves it into the slot via saveFlowImage, which normalizes every
+//      logos and text overlays are rejected),
+//   5. RULE 1 RELEVANCE VALIDATION LAYER: every candidate that passes local
+//      QA is validated against the slot's ENTITY (the person / place /
+//      company / product the script analysis anchored this slot to) — a
+//      vision-language-model check of the actual image CONTENT, falling
+//      back to STRICT metadata matching (title/slug must echo the entity or
+//      query) when the VLM is unavailable. Off-topic photos (the random
+//      vegetables / cartoons / unrelated people of the old pipeline) are
+//      rejected BEFORE they can enter the final video timeline.
+//   6. saves it into the slot via saveFlowImage, which normalizes every
 //      image to the EXACT target size — 1920×1080 Full HD or 3840×2160 4K,
 //      always 16:9,
-//   6. mirrors progress onto the autopilot job (the pause UI fills live),
-//   7. when every slot is filled, calls POST /api/autopilot/flow-finish
-//      internally so video assembly resumes with no user click.
+//   7. mirrors progress onto the autopilot job (the pause UI fills live),
+//   8. when EVERY slot is filled with a unique relevant photo, calls POST
+//      /api/autopilot/flow-finish internally so video assembly resumes with
+//      no user click. A shortfall is reported HONESTLY (status 'partial' —
+//      the same image is never repeated across slots).
 //
-// Because this path never touches Z.ai (no LLM keywords, no image-search
-// service, no VLM verification, no AI-generated fallback), it can never get
-// stuck on the shared 300/day AI quota — the reason the user removed Z.ai
-// from this option. A slot that truly cannot be filled with a real photo is
-// marked failed and can be retried (engine restart) or uploaded manually.
+// A slot that truly cannot be filled with a relevant real photo is marked
+// failed and can be retried (engine restart) or uploaded manually.
 
 import { execFile, spawn } from 'child_process'
 import type { ChildProcess } from 'child_process'
 import { promisify } from 'util'
-import { writeFileSync, unlinkSync } from 'fs'
+import { writeFileSync, unlinkSync, existsSync } from 'fs'
 import { tmpdir, freemem } from 'os'
 import { randomUUID } from 'crypto'
 import {
@@ -45,7 +50,9 @@ import {
   type PhotoCandidate
 } from '@/lib/google-image-fetch'
 import { extractKeywordPair, charactersInChunk } from '@/lib/keywords-local'
-import { getFlowImageJob, markFlowSlotError, resetFlowSlotErrors, saveFlowImage } from '@/app/api/images/route'
+import { verifyImageRelevance } from '@/lib/entity-plan'
+import { imageAhashBuffer, imageAhashFile, isNearDuplicateImage, IMAGE_AHASH_NEAR_DUPLICATE_BITS } from '@/lib/video/image-ahash'
+import { getFlowImageJob, markFlowSlotError, resetFlowSlotErrors, saveFlowImage, removeFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
 import {
@@ -555,11 +562,34 @@ export interface SearchAutoRun {
   doneAt: number | null
   stopRequested: boolean
   finishing: boolean
+  /** RULE 4 — automatic re-sweeps this run has consumed (bounded at 1: a
+   *  second sweep re-tried failed slots with fresh candidates before the
+   *  engine settles into an honest 'partial' state). */
+  autoRetries: number
+  /** RULE 1 telemetry — VLM relevance checks performed / rejections. */
+  relevanceChecks: number
+  relevanceRejects: number
   /** Internal (never serialized): URLs already used — no duplicate photos. */
   usedUrls: Set<string>
   /** Internal (never serialized): aHashes of accepted photos — near-duplicate
    *  photos (same picture, different URL/re-encode) are rejected. */
   usedHashes: Set<string>
+  /** Internal (never serialized): ffmpeg 8×8 aHashes (the EXACT hash +
+   *  threshold the assembly-time NO-REPEAT gate uses) of photos this run
+   *  has CLAIMED — checked-and-added inside a per-run SERIALIZED commit so
+   *  parallel slot workers can never commit the same picture twice. The
+   *  PIL-hash gate above is a cheap pre-filter; THIS is the authoritative
+   *  gate. `rawAhashes` hash the downloaded buffers; `fileAhashes` hash the
+   *  SAVED 1920×1080 cover-cropped JPEGs — the assembly gate hashes those
+   *  exact files, and two different photos can CONVERGE after the 16:9 crop
+   *  (distance > 6 raw, ≤ 6 cropped), so the saved artifact is the ground
+   *  truth: a pair the assembly would reject never lands on disk. */
+  savedAhashes: string[]
+  savedRawAhashes: string[]
+  /** Internal (never serialized): serializes the COMMIT section (dup checks
+   *  + claim + save + saved-file check + revert) — the download/QA/relevance
+   *  work stays parallel, only the ~200ms commit is one-at-a-time per run. */
+  commitQueue: Promise<unknown>
   /** Internal (never serialized): which engine served each query (honesty). */
   enginesSeen: Set<string>
   /** Internal (never serialized): per-unique-engineQuery candidate cache —
@@ -620,7 +650,11 @@ export function serializeSearchRun(run: SearchAutoRun): Record<string, unknown> 
     logs: run.logs.slice(-12),
     startedAt: run.startedAt,
     doneAt: run.doneAt,
-    finishing: run.finishing
+    finishing: run.finishing,
+    // RULE 1 telemetry (tests read these to prove the relevance layer ran).
+    relevanceChecks: run.relevanceChecks,
+    relevanceRejects: run.relevanceRejects,
+    autoRetries: run.autoRetries
   }
 }
 
@@ -633,10 +667,49 @@ export function serializeSearchRun(run: SearchAutoRun): Record<string, unknown> 
  *  saturated without starving the 2-core box. */
 const SEARCH_PARALLEL = 8
 
+/** RULE 4 (resume-from-disk): rebuild the duplicate gates from the images
+ *  already saved on disk, so a restarted engine (server restart / reconnect)
+ *  never accepts a near-duplicate of an already-landed photo. The QA daemon
+ *  computes each file's aHash (~1.3s/image, parallel). */
+const IMAGE_DIR_ROOT_LOCAL = process.env.AUTOTUBE_IMAGE_DIR || '/tmp/autotube-images'
+async function seedDuplicateGatesFromDisk(run: SearchAutoRun): Promise<number> {
+  const imageJob = getFlowImageJob(run.imageJobId)
+  if (!imageJob) return 0
+  const doneSlots = imageJob.slots.filter((s) => s.status === 'done')
+  let seeded = 0
+  await Promise.all(
+    doneSlots.map(async (slot) => {
+      const p = `${IMAGE_DIR_ROOT_LOCAL}/${run.imageJobId}/${slot.index}.jpg`
+      if (!existsSync(p)) return
+      try {
+        const r = await qaAnalyze(p)
+        if (r.ahash) {
+          run.usedHashes.add(r.ahash)
+          seeded++
+        }
+      } catch {
+        /* best effort — the URL gate + per-slot file checks remain */
+      }
+      // Seed the AUTHORITATIVE ffmpeg-hash gate too (same hash the assembly
+      // gate uses): on resume, a picture already on disk for slot i must be
+      // rejected for every other slot — never re-downloaded as a "fresh"
+      // candidate and never committed twice.
+      try {
+        const fh = await imageAhashFile(p)
+        if (fh && !isNearDuplicateImage(run.savedAhashes, fh)) run.savedAhashes.push(fh)
+      } catch {
+        /* undecodable file — the URL gate + per-slot checks remain */
+      }
+    })
+  )
+  return seeded
+}
+
 /**
  * Start (or re-attach to) the real-photo fetch engine for an awaiting
  * search-mode run. No bridge, no login — this always CAN run (and never
- * depends on any AI quota).
+ * depends on any AI quota for the FETCH itself; the relevance layer falls
+ * back to strict metadata matching when the VLM is unavailable).
  */
 export async function startSearchAuto(
   autopilotId: string
@@ -650,6 +723,9 @@ export async function startSearchAuto(
 
   const job = getAutopilotJob(autopilotId)
   if (!job) return { ok: false, error: 'Autopilot run not found (it may have expired).' }
+  if (job.status === 'cancelled') {
+    return { ok: false, error: 'This run was deleted — the engine will not start.' }
+  }
   if (job.status !== 'awaiting_images') {
     return { ok: false, error: `This run is not waiting for images (status: ${job.status}).` }
   }
@@ -684,22 +760,32 @@ export async function startSearchAuto(
     doneAt: null,
     stopRequested: false,
     finishing: false,
+    autoRetries: 0,
+    relevanceChecks: 0,
+    relevanceRejects: 0,
     usedUrls: new Set<string>(),
     usedHashes: new Set<string>(),
+    savedAhashes: [],
+    savedRawAhashes: [],
+    commitQueue: Promise.resolve(),
     enginesSeen: new Set<string>(),
     queryCache: new Map<string, { fetched: FetchResult; cachedAt: number; emptyStreak?: number }>(),
     qaCalls: 0,
     processedSlots: 0
   }
   searchAutoRuns.set(autopilotId, run)
+  // RULE 4 — resume, never restart: seed the duplicate gates from the images
+  // already on disk so resumed slots don't collide with completed ones.
+  const seededHashes = await seedDuplicateGatesFromDisk(run)
   const googleApi = hasGoogleCseCredentials(job)
   log(
     run,
-    `Engine started (Z.ai-FREE) — ${run.total} keyword pairs, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9). ` +
+    `Engine started — ${run.total} entity-anchored slots, exact target ${imageJob.targetWidth}×${imageJob.targetHeight} (16:9). ` +
+      `Resuming at image ${imageJob.completed + 1}/${imageJob.total}${seededHashes > 0 ? ` (${seededHashes} existing photo hashes re-armed — no repeats)` : ''}. ` +
       `Engine ladder: ${googleApi ? 'official Google Images API' : 'always-available web-photo index'}${
         process.env.AUTOTUBE_BROWSER_ENGINE === '1' ? ' → live Google browser' : ''
       }. ` +
-      `Every photo is verified LOCALLY (clean via OCR · sharp · exact dimensions) — no AI calls, no quota.${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
+      `Every photo is verified LOCALLY (clean via OCR · sharp · exact dimensions) + validated for ENTITY RELEVANCE before it can enter the timeline.${resetCount > 0 ? ` Retrying ${resetCount} slot(s) that failed earlier.` : ''}`
   )
   void worker(run)
   return { ok: true }
@@ -781,6 +867,10 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   }
   const alternate = imageJob.altPrompts?.[slotIndex] || `${primary.slice(0, 80)} wide shot`
   const chunkText = slot.chunkText ?? ''
+  // RULE 1 — the entity this slot's image must depict (the validation anchor
+  // for the relevance layer below). Legacy jobs without slotEntities fall
+  // back to the primary query.
+  const slotEntity = (imageJob.slotEntities?.[slotIndex] ?? '').trim() || primary
 
   run.currentSlot = slotIndex
   run.currentKeyword = primary
@@ -816,11 +906,27 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       ? [mainCharacter]
       : []
 
+  // ENTITY-ANCHORED fallbacks (RULE 1): the last-resort queries stay tied to
+  // the slot's entity instead of drifting to random chunk-tail nouns — the
+  // old broadened query could pull in completely unrelated subjects.
+  const entityFallbacks: string[] = []
+  if (slotEntity && slotEntity.length >= 3) {
+    entityFallbacks.push(`${slotEntity} photo`)
+    const sceneW = chunkText
+      .replace(/[^a-zA-Z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 4 && !ENGINE_GENERIC_WORDS.has(w.toLowerCase()))
+      .slice(-3)
+      .join(' ')
+    if (sceneW.trim().length >= 4) entityFallbacks.push(`${slotEntity} ${sceneW.trim()}`)
+  }
+
   const queries = [
     ...charQueries,
     primary,
     alternate,
     ...mainCharacterFallback,
+    ...entityFallbacks,
     broadenQuery(primary, chunkText)
   ]
   let lastReject: string | null = null
@@ -932,24 +1038,36 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
         // Local QA (clean · sharp · geometry) on every downloaded buffer in
         // parallel — the warm daemon answers concurrent requests. TS 5.5+
         // infers the null-filter predicate — the QA-passed entries only.
+        // The ffmpeg aHash (the assembly gate's EXACT hash) is computed here
+        // too, so the authoritative NO-REPEAT check below compares apples to
+        // apples with video-assembly's findDuplicateImagePairs.
         const verified = (
           await Promise.all(
             downloaded.map(async (d) => {
               const qa = await localVerifyImage(d.bytes, run)
               // width/height coalesce to 0 only when the daemon omitted them
               // (defensive — the ok-branch guarantees real dimensions).
-              if (qa.ok)
-                return {
-                  ...d,
-                  width: qa.width ?? 0,
-                  height: qa.height ?? 0,
-                  sharpness: qa.sharpness,
-                  ahash: qa.ahash
-                }
-              lastReject = qa.reason ?? 'local verification failed'
-              slotTriedUrls.add(d.cand.url)
-              log(run, `Slot ${slotIndex + 1}: rejected a candidate — ${lastReject}, trying next…`)
-              return null
+              if (!qa.ok) {
+                lastReject = qa.reason ?? 'local verification failed'
+                slotTriedUrls.add(d.cand.url)
+                log(run, `Slot ${slotIndex + 1}: rejected a candidate — ${lastReject}, trying next…`)
+                return null
+              }
+              let ffmpegAhash: string | undefined
+              try {
+                ffmpegAhash = await imageAhashBuffer(d.bytes)
+              } catch {
+                /* undecodable → the assembly gate treats it as a Stage-A
+                   concern, not a dup signal; the PIL-hash gate still applies */
+              }
+              return {
+                ...d,
+                width: qa.width ?? 0,
+                height: qa.height ?? 0,
+                sharpness: qa.sharpness,
+                ahash: qa.ahash,
+                ffmpegAhash
+              }
             })
           )
         ).filter((v) => v !== null)
@@ -966,7 +1084,8 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
             continue
           }
 
-          // The autopilot job must still be paused and waiting.
+          // The autopilot job must still be paused and waiting (a CANCELLED
+          // or otherwise-moved-on job halts the engine too — RULE 5).
           const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
           if (!jobNow || jobNow.status !== 'awaiting_images') {
             log(run, 'The autopilot job left the awaiting state — halting.')
@@ -974,13 +1093,115 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
             return
           }
 
-          const save = await saveFlowImage(
-            run.imageJobId,
-            slotIndex,
-            v.bytes,
-            `real-photo-${slotIndex + 1}.jpg`
-          )
-          if (save.ok) {
+          // ── RULE 1 — RELEVANCE VALIDATION LAYER ──
+          // No image enters the final video timeline without proving it
+          // depicts the slot's entity. VLM check of the actual content when
+          // available; STRICT metadata matching (title/slug must echo the
+          // query or entity) otherwise. This is what keeps bananas,
+          // vegetables, cartoons and random people OUT of an Elon-Musk
+          // video.
+          run.relevanceChecks++
+          const verdict = await verifyImageRelevance({
+            bytes: v.bytes,
+            entity: slotEntity,
+            query: engineQuery,
+            ahash: v.ahash
+          })
+          if (verdict.via === 'vlm') {
+            if (!verdict.relevant) {
+              run.relevanceRejects++
+              lastReject = `relevance — the photo does not depict "${slotEntity}" (${verdict.reason || 'VLM judged it off-topic'})`
+              slotTriedUrls.add(v.cand.url)
+              log(run, `Slot ${slotIndex + 1}: rejected a candidate — ${lastReject}, trying next…`)
+              continue
+            }
+          } else {
+            // VLM unavailable → strict metadata fallback: the candidate's
+            // title/URL slug must share a token with the slot's query or
+            // entity (candidateMatchesQuery returns true when there is NO
+            // text evidence at all — metadata can't prove it off-topic;
+            // local QA stays the quality arbiter).
+            const metaOk =
+              candidateMatchesQuery(v.cand, engineQuery) ||
+              (slotEntity !== engineQuery && candidateMatchesQuery(v.cand, slotEntity))
+            if (!metaOk) {
+              run.relevanceRejects++
+              lastReject = `relevance — photo metadata shares nothing with "${slotEntity}"`
+              slotTriedUrls.add(v.cand.url)
+              log(run, `Slot ${slotIndex + 1}: rejected a candidate — ${lastReject}, trying next…`)
+              continue
+            }
+          }
+
+          // ── RULE 2 (NO REPEAT) — the AUTHORITATIVE content gate, run inside
+          // a per-run SERIALIZED commit. Same hash, same threshold as
+          // video-assembly's encode-time gate (image-ahash.ts), applied to
+          // BOTH the raw buffer AND the saved 1920×1080 cover-cropped JPEG —
+          // the exact artifact the assembly gate hashes. Two different photos
+          // can CONVERGE after the 16:9 crop (distance > 6 raw, ≤ 6 cropped),
+          // so a pair the assembly would reject is reverted BEFORE it can
+          // land; a picture the assembly would accept is claimed atomically.
+          // The serialization makes check+claim+save+revert one indivisible
+          // section — parallel slot workers can never commit the same
+          // picture twice. ──
+          type CommitOutcome =
+            | { kind: 'saved' }
+            | { kind: 'dup'; reason: string }
+            | { kind: 'error'; reason: string }
+          const commit = await new Promise<CommitOutcome>((resolve) => {
+            run.commitQueue = run.commitQueue.then(async (): Promise<CommitOutcome> => {
+              try {
+                // (a) raw-buffer gate — identical/mirrored source files
+                if (v.ffmpegAhash && isNearDuplicateImage(run.savedRawAhashes, v.ffmpegAhash)) {
+                  return { kind: 'dup', reason: `duplicate photo (raw content, hamming ≤ ${IMAGE_AHASH_NEAR_DUPLICATE_BITS}) — an earlier slot already used this picture` }
+                }
+                // (b) save (cover-crop to the exact target inside)
+                const save = await saveFlowImage(
+                  run.imageJobId,
+                  slotIndex,
+                  v.bytes,
+                  `real-photo-${slotIndex + 1}.jpg`
+                )
+                if (!save.ok) return { kind: 'error', reason: save.error ?? 'Saving the image failed.' }
+                // (c) saved-artifact gate — the assembly's exact file + hash.
+                //     A near-duplicate here is REVERTED: slot back to pending,
+                //     file removed, next candidate tried.
+                const savedPath = `${IMAGE_DIR_ROOT_LOCAL}/${run.imageJobId}/${slotIndex}.jpg`
+                let fileAhash: string | undefined
+                try {
+                  fileAhash = await imageAhashFile(savedPath)
+                } catch {
+                  /* undecodable artifact — Stage-A's concern, not a dup signal */
+                }
+                if (fileAhash && isNearDuplicateImage(run.savedAhashes, fileAhash)) {
+                  removeFlowImage(run.imageJobId, slotIndex)
+                  return { kind: 'dup', reason: `duplicate photo (after 16:9 crop, hamming ≤ ${IMAGE_AHASH_NEAR_DUPLICATE_BITS}) — visually the same picture as an earlier slot` }
+                }
+                // (d) CLAIM both hashes — the commit stands.
+                if (v.ffmpegAhash) run.savedRawAhashes.push(v.ffmpegAhash)
+                if (fileAhash) run.savedAhashes.push(fileAhash)
+                return { kind: 'saved' }
+              } catch (err) {
+                return { kind: 'error', reason: err instanceof Error ? err.message : String(err) }
+              }
+            }).then(resolve, (err: unknown) => resolve({ kind: 'error', reason: err instanceof Error ? err.message : String(err) }))
+          })
+
+          if (commit.kind === 'dup') {
+            lastReject = commit.reason
+            slotTriedUrls.add(v.cand.url)
+            log(run, `Slot ${slotIndex + 1}: rejected a candidate — ${lastReject}, trying next…`)
+            continue
+          }
+          if (commit.kind === 'error') {
+            lastReject = commit.reason
+            slotTriedUrls.add(v.cand.url)
+            // saving failed on this candidate — try the next one
+            continue
+          }
+
+          // committed — bookkeeping
+          {
             run.usedUrls.add(v.cand.url)
             if (v.ahash) run.usedHashes.add(v.ahash)
             run.doneCount++
@@ -994,9 +1215,6 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
             saved = true
             break
           }
-          lastReject = save.error ?? 'Saving the image failed.'
-          slotTriedUrls.add(v.cand.url)
-          // saving failed on this candidate — try the next one
         }
       }
 
@@ -1087,9 +1305,32 @@ async function worker(run: SearchAutoRun): Promise<void> {
       )
       await Promise.all(pool)
 
-      // If every slot of THIS pool failed (no new pending), don't loop forever.
+      // ── RULE 1/NO-REPEAT — bounded auto re-sweep: when slots FAILED (not
+      // merely pending), one automatic second pass re-tries them with fresh
+      // candidates (the candidate ladder + relevance layer get another
+      // chance; completed images are never touched). After that the engine
+      // settles into the honest 'partial' state — the same image is never
+      // repeated across slots and nothing is stretched.
       const after = getFlowImageJob(run.imageJobId)
       const stillPending = after?.slots.filter((s) => s.status === 'pending').length ?? 0
+      const failedNow = after?.slots.filter((s) => s.status === 'error').length ?? 0
+      if (
+        stillPending === 0 &&
+        failedNow > 0 &&
+        run.autoRetries < 1 &&
+        !run.stopRequested
+      ) {
+        run.autoRetries++
+        const retried = resetFlowSlotErrors(run.imageJobId)
+        if (retried > 0) {
+          log(
+            run,
+            `Auto re-sweep — ${retried} failed slot(s) get one more pass with fresh candidates (completed images are kept, nothing repeats).`
+          )
+          continue
+        }
+      }
+      // If every slot of THIS pool failed (no new pending), don't loop forever.
       if (stillPending === pending.length && !run.stopRequested) {
         // No progress in this round — all failed. Stop retrying.
         log(run, 'No progress in the last round — stopping (manual upload remains available).')
@@ -1112,6 +1353,7 @@ async function worker(run: SearchAutoRun): Promise<void> {
       const job = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
       const completed = imageJob?.completed ?? 0
       const total = imageJob?.total ?? run.total
+      const missing = Math.max(0, total - completed)
 
       if (
         imageJob &&
@@ -1119,21 +1361,19 @@ async function worker(run: SearchAutoRun): Promise<void> {
         job.status === 'awaiting_images' &&
         !run.stopRequested && // a user STOP must win over auto-finish
         completed > 0 &&
-        total > 0
+        total > 0 &&
+        missing === 0 // RULE: video assembly only starts when EVERY slot
       ) {
-        // FULL AUTOPILOT: resume video assembly automatically. Slots that
-        // could not be filled are NOT a blocker — flow-finish's
-        // fill-don't-compact copies the nearest neighbor's photo into every
-        // missing slot, keeping slot i ↔ chunk i alignment intact (a paused
-        // "assemble manually" state would break the hands-off promise for a
-        // 387-slot video just because 3 slots failed). Only a total failure
-        // (zero photos) stays paused for the manual path.
-        const missing = Math.max(0, total - completed)
+        //                holds its own unique relevant photo — no repeats.
+        // FULL AUTOPILOT: resume video assembly automatically. A shortfall
+        // never reaches this branch (see the honest 'partial' state below) —
+        // the same image is never repeated across slots and no slot is
+        // filled by copying a neighbor.
         run.finishing = true
         mirrorToAutopilot(job, 'search')
         log(
           run,
-          `All done — ${completed} real photos fetched${missing > 0 ? ` (${missing} slot(s) will reuse a neighbor photo to keep narration alignment)` : ''} — resuming video assembly automatically.`
+          `All done — ${completed} unique relevant photos fetched (${run.relevanceChecks} relevance checks, ${run.relevanceRejects} off-topic rejected) — resuming video assembly automatically.`
         )
         const fin = await callRoute(
           flowFinishPOST,
@@ -1160,6 +1400,23 @@ async function worker(run: SearchAutoRun): Promise<void> {
           run,
           `Stopped — ${completed}/${total} photos fetched. Press "Assemble video" or restart the fetch engine.`
         )
+      } else if (completed > 0 && missing > 0) {
+        // ── HONEST SHORTFALL (RULE 1 + NO-IMAGE-REPEAT) ──
+        // Slots that could not be filled with a RELEVANT, UNIQUE photo are
+        // reported — never papered over by repeating an earlier image or
+        // stretching one across two windows. The run stays paused for a
+        // manual retry / upload; the video stage cannot start on an
+        // incomplete timeline.
+        run.status = 'partial'
+        run.lastError =
+          `Insufficient unique relevant images: ${completed}/${total} slots filled. ` +
+          `The same image is never repeated across slots — retry the fetch engine or upload photos for the missing slots.`
+        log(run, run.lastError)
+        const jobPartial = job
+        if (jobPartial && jobPartial.status === 'awaiting_images') {
+          jobPartial.live.images.error = run.lastError
+          mirrorToAutopilot(jobPartial, 'search')
+        }
       } else if (completed > 0) {
         run.status = 'partial'
         log(

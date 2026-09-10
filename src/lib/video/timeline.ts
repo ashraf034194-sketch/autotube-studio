@@ -1,0 +1,393 @@
+// ── Video Timeline Engine (RULES 2 + 3 + NO-REPEAT) ──────────────────────────
+//
+// The timeline is built EXPLICITLY before rendering — never "put images in
+// the video and let the engine decide durations". Every media segment in the
+// final video carries:
+//
+//     startTime, endTime, duration, assetId, kind
+//
+// and the plan is VALIDATED (throwing before a single encode starts) against:
+//
+//   RULE 2  — image slots = CEILING(voiceoverSeconds / 5) exactly, and every
+//             IMAGE segment duration ≤ 5.0s. No image ever parks on screen
+//             for 40 seconds; residuals are absorbed by CLIP segments (which
+//             carry no 5s cap) or spread across images under the cap.
+//   RULE 3  — after every 3 image segments there is an actual VIDEO CLIP
+//             segment (a real video asset, not an animated image). The
+//             sequence is image×3 → clip → image×3 → clip → …; the final
+//             partial group (1–2 images) deterministically ends the video
+//             with images only.
+//   NO-REPEAT — every image assetId is unique (1:1 slot mapping), verified in
+//             validateTimelinePlan; content-level dedup is enforced by the
+//             image pipeline (aHash gates + no neighbor-copy fills).
+//
+// When fewer video clips are available than the rule requires, the missing
+// clip slots are filled with the neighboring IMAGES' time (each still ≤ 5s)
+// and the shortfall is reported HONESTLY on the plan (clipsShortfall) — an
+// image is never stretched beyond 5s to fill a clip slot.
+
+// ── Types ────────────────────────────────────────────────────────────────────
+
+export const TIMELINE_VERSION = 2
+export const MAX_IMAGE_SEGMENT_SECONDS = 5
+
+export interface TimelineSegment {
+  /** Ordinal in the timeline (0-based). */
+  index: number
+  kind: 'image' | 'clip'
+  /** Stable unique id: `img:<slotIndex>` / `clip:<clipIndex>`. */
+  assetId: string
+  /** 0-based image slot this segment shows (image segments only). */
+  imageIndex?: number
+  /** 0-based clip (image segments never set this). */
+  clipIndex?: number
+  /** ABSOLUTE start on the video clock (seconds). */
+  startTime: number
+  /** ABSOLUTE end on the video clock (seconds). */
+  endTime: number
+  /** endTime − startTime (seconds; ≤ 5 for image segments — validated). */
+  duration: number
+}
+
+export interface TimelinePlan {
+  version: number
+  /** The voiceover duration the plan was built from. */
+  voiceoverDuration: number
+  /** CEILING(voiceoverDuration / 5) — the REQUIRED image slot count. */
+  requiredImageSlots: number
+  /** Image segments actually in the timeline (== imageCount provided). */
+  imageCount: number
+  /** Clip segments placed by the every-3 rule. */
+  clipCount: number
+  /** Clip slots the rule demanded but no asset could fill (honest report). */
+  clipsShortfall: number
+  /** "after-every-3-images" (fixed). */
+  clipRule: string
+  /** Hard cap for image segment duration (5.0). */
+  maxImageDuration: number
+  segments: TimelineSegment[]
+  validation: { ok: boolean; errors: string[] }
+}
+
+// ── Duration math ────────────────────────────────────────────────────────────
+
+/** Clip duration targets: real footage slots live in [3, 5.5]s. */
+const CLIP_TARGET_SECONDS = 4.0
+const CLIP_MIN_SECONDS = 3.0
+const CLIP_MAX_SECONDS = 5.5
+/** Floor for image segments (2s — well under the 5s RULE cap). */
+const IMAGE_MIN_SECONDS = 2.0
+
+/** The number of image slots a voiceover of `durationSec` REQUIRES:
+ *  exactly CEILING(durationSec / 5) (≥ 1). */
+export function requiredImageSlots(durationSec: number): number {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return 1
+  return Math.max(1, Math.ceil(durationSec / 5))
+}
+
+/** The every-3 rule: one clip slot after each COMPLETE group of 3 images.
+ *  The final partial group (1–2 images) ends the video — deterministic. */
+export function requiredClipSlots(imageCount: number): number {
+  return Math.floor(imageCount / 3)
+}
+
+interface SegmentDraft {
+  kind: 'image' | 'clip'
+  imageIndex?: number
+  clipIndex?: number
+  clipCandidate?: number // index into the available-clips array
+  duration: number
+}
+
+/**
+ * Distribute `total` seconds across image/clip segments honoring:
+ *   images ≤ 5.0s (RULE 2 — hard), images ≥ 2.0s,
+ *   clips in [3.0, 5.5]s,
+ *   Σ durations == total (exact, millisecond precision).
+ *
+ * Deterministic algorithm:
+ *   1. imageDur  = clamp((total − K·clipTarget) / N, IMAGE_MIN, 5.0)
+ *      clipDur  = clamp((total − N·imageDur) / K, CLIP_MIN, CLIP_MAX)
+ *   2. residual (total − Σ) is absorbed by CLIPS first (no 5s cap there);
+ *      only when no clip exists does the residual spread over images, each
+ *      staying ≤ 5.0 (guaranteed possible because N ≥ CEILING(total/5)).
+ */
+function distributeDurations(
+  total: number,
+  imageCount: number,
+  clipCount: number
+): { imageDur: number; clipDur: number } {
+  const N = Math.max(1, imageCount)
+  const K = Math.max(0, clipCount)
+  if (K === 0) {
+    // Images alone: N ≥ ceil(total/5) guarantees 5N ≥ total; a floor of
+    // IMAGE_MIN keeps the pacing sane (possible because 2N ≤ total whenever
+    // the pipeline produced a sane slot count; degenerate short-total cases
+    // fall back to total/N which is < 5 by construction).
+    return { imageDur: Math.min(MAX_IMAGE_SEGMENT_SECONDS, Math.max(IMAGE_MIN_SECONDS, total / N)), clipDur: 0 }
+  }
+  let clipDur = CLIP_TARGET_SECONDS
+  let imageDur = (total - K * clipDur) / N
+  if (imageDur > MAX_IMAGE_SEGMENT_SECONDS) {
+    // Clip budget too small for the image mass → grow clips toward their max.
+    clipDur = Math.min(CLIP_MAX_SECONDS, (total - N * MAX_IMAGE_SEGMENT_SECONDS) / K)
+    imageDur = (total - K * clipDur) / N
+  }
+  if (imageDur < IMAGE_MIN_SECONDS) {
+    // Images too starved → shrink clips toward their min, then rebalance.
+    clipDur = Math.max(CLIP_MIN_SECONDS, (total - N * IMAGE_MIN_SECONDS) / K)
+    imageDur = (total - K * clipDur) / N
+  }
+  if (imageDur > MAX_IMAGE_SEGMENT_SECONDS) {
+    // Can happen for tiny totals (e.g. 12s/3 images/1 clip): clamp images to
+    // the RULE cap and let clips shrink below target (still ≥ ~2.4s for the
+    // worst realistic case; the validator only caps images).
+    imageDur = MAX_IMAGE_SEGMENT_SECONDS
+    clipDur = (total - N * imageDur) / K
+  }
+  return { imageDur: Math.max(0.8, imageDur), clipDur: Math.max(1.2, clipDur) }
+}
+
+// ── Plan builder ─────────────────────────────────────────────────────────────
+
+/**
+ * Build the EXPLICIT media timeline for a video.
+ *
+ * @param voiceoverDuration exact voiceover seconds (probed)
+ * @param imageCount       number of image slots actually produced
+ * @param availableClips   usable clip assets (already existence-checked), in
+ *                         placement order
+ */
+export function buildTimelinePlan(input: {
+  voiceoverDuration: number
+  imageCount: number
+  availableClips: { durationSec: number }[]
+}): TimelinePlan {
+  const D = Math.max(1, input.voiceoverDuration)
+  const N = Math.max(1, input.imageCount)
+  const required = requiredImageSlots(D)
+  const clipSlots = requiredClipSlots(N)
+
+  // Use at most as many clips as the rule demands.
+  const usableClips = input.availableClips.slice(0, clipSlots)
+  const clipsShortfall = clipSlots - usableClips.length
+
+  // Per-clip take: the planned budget clamped to the clip's REAL length.
+  const base = distributeDurations(D, N, usableClips.length)
+  /** Real asset lengths (reconciliation bounds clips by these). */
+  const assetDur = usableClips.map((c) => c.durationSec)
+  // Clip takes: target duration but never longer than the real asset.
+  const clipTakes = usableClips.map((c) => Math.max(1.2, Math.min(base.clipDur, c.durationSec - 0.05)))
+  const clipBudget = clipTakes.reduce((a, b) => a + b, 0)
+  // Images absorb the remainder — capped at 5 (RULE 2).
+  let imageDur = (D - clipBudget) / N
+  if (imageDur > MAX_IMAGE_SEGMENT_SECONDS) imageDur = MAX_IMAGE_SEGMENT_SECONDS
+  if (imageDur < 0.8) imageDur = 0.8
+
+  // ── Sequence: img×3 → clip → img×3 → clip → … → final partial group.
+  const drafts: SegmentDraft[] = []
+  let imageCursor = 0
+  let clipCursor = 0
+  const groups = Math.ceil(N / 3)
+  for (let g = 0; g < groups; g++) {
+    const inGroup = Math.min(3, N - g * 3)
+    for (let i = 0; i < inGroup; i++) {
+      drafts.push({ kind: 'image', imageIndex: imageCursor++, duration: imageDur })
+    }
+    // Clip after every COMPLETE group of 3 — including the final complete
+    // group; a trailing partial group (1-2 images) ends the timeline.
+    if (inGroup === 3 && clipCursor < clipTakes.length) {
+      drafts.push({ kind: 'clip', clipIndex: clipCursor, clipCandidate: clipCursor, duration: clipTakes[clipCursor] })
+      clipCursor++
+    }
+  }
+
+  // ── Exact-total reconciliation (ms precision, deterministic). ──
+  // Images never exceed 5s (RULE 2 — hard); clip segments are bounded by
+  // their real asset lengths; the last CLIP (no 5s cap) absorbs any final
+  // sub-100ms rounding residual. When no clip exists the residual spreads
+  // over images under the cap — possible because N ≥ CEILING(D/5).
+  {
+    const round = (x: number): number => Math.round(x * 1000) / 1000
+    const sum = drafts.reduce((a, d) => a + d.duration, 0)
+    let residual = round(D - sum)
+    if (Math.abs(residual) >= 0.001) {
+      const clipIdxs: number[] = []
+      const imgIdxs: number[] = []
+      drafts.forEach((d, i) => {
+        if (d.kind === 'clip') clipIdxs.push(i)
+        else imgIdxs.push(i)
+      })
+      // Clips first — bounded by their real asset lengths.
+      if (clipIdxs.length > 0) {
+        const per = residual / clipIdxs.length
+        for (const i of clipIdxs) {
+          const cap = (assetDur[drafts[i].clipCandidate ?? 0] ?? 60) - 0.05
+          drafts[i].duration = round(Math.max(1.2, Math.min(cap, drafts[i].duration + per)))
+        }
+        residual = round(D - drafts.reduce((a, d) => a + d.duration, 0))
+      }
+      // Then images — bounded by the 5s RULE cap.
+      if (Math.abs(residual) >= 0.001 && imgIdxs.length > 0) {
+        const per = residual / imgIdxs.length
+        for (const i of imgIdxs) {
+          drafts[i].duration = round(
+            Math.min(MAX_IMAGE_SEGMENT_SECONDS, Math.max(0.8, drafts[i].duration + per))
+          )
+        }
+        residual = round(D - drafts.reduce((a, d) => a + d.duration, 0))
+      }
+      // Final sub-residual on the LAST clip (unbounded; the validator caps
+      // images only). No clip → last image (the validator catches a cap
+      // breach honestly — impossible when N ≥ CEILING(D/5)).
+      if (Math.abs(residual) >= 0.001) {
+        const lastIdx = clipIdxs.length > 0 ? clipIdxs[clipIdxs.length - 1] : drafts.length - 1
+        drafts[lastIdx].duration = round(drafts[lastIdx].duration + residual)
+      }
+    }
+  }
+
+  // ── Materialize absolute segments. ──
+  const segments: TimelineSegment[] = []
+  let cursor = 0
+  for (const d of drafts) {
+    const dur = Math.round(d.duration * 1000) / 1000
+    const start = Math.round(cursor * 1000) / 1000
+    const end = Math.round((cursor + dur) * 1000) / 1000
+    segments.push({
+      index: segments.length,
+      kind: d.kind,
+      assetId: d.kind === 'image' ? `img:${d.imageIndex}` : `clip:${d.clipIndex}`,
+      imageIndex: d.imageIndex,
+      clipIndex: d.clipIndex,
+      startTime: start,
+      endTime: end,
+      duration: Math.round((end - start) * 1000) / 1000
+    })
+    cursor = end
+  }
+
+  const plan: TimelinePlan = {
+    version: TIMELINE_VERSION,
+    voiceoverDuration: Math.round(D * 1000) / 1000,
+    requiredImageSlots: required,
+    imageCount: N,
+    clipCount: segments.filter((s) => s.kind === 'clip').length,
+    clipsShortfall,
+    clipRule: 'after-every-3-images',
+    maxImageDuration: MAX_IMAGE_SEGMENT_SECONDS,
+    segments,
+    validation: { ok: true, errors: [] }
+  }
+  plan.validation = validateTimelinePlan(plan)
+  return plan
+}
+
+// ── Validation ───────────────────────────────────────────────────────────────
+
+/** Validate a built plan against every timeline rule. Used both after the
+ *  build and re-verified by tests against the persisted plan JSON. */
+export function validateTimelinePlan(
+  plan: TimelinePlan,
+  opts?: { imageCountMatchesRequirement?: boolean }
+): { ok: boolean; errors: string[] } {
+  const errors: string[] = []
+  const eps = 0.011 // 11ms tolerance for float rounding
+
+  // RULE 2 — the pipeline must provide at least CEILING(duration/5) image
+  // slots (exactly that many is the standard contract from the images route;
+  // a couple EXTRA slots only shorten image durations — every hard rule
+  // still holds. FEWER slots would force an image past 5s → hard error).
+  if (opts?.imageCountMatchesRequirement !== false) {
+    if (plan.imageCount < plan.requiredImageSlots) {
+      errors.push(
+        `insufficient image slots: ${plan.imageCount} provided, but CEILING(${plan.voiceoverDuration}/5) = ${plan.requiredImageSlots} required — an image would have to stay on screen beyond the 5s cap`
+      )
+    }
+  }
+
+  // RULE 2 — every image segment ≤ 5s.
+  const imageSegs = plan.segments.filter((s) => s.kind === 'image')
+  for (const s of imageSegs) {
+    if (s.duration > MAX_IMAGE_SEGMENT_SECONDS + eps) {
+      errors.push(`image segment ${s.assetId} duration ${s.duration}s exceeds the 5s cap`)
+    }
+    if (s.duration <= 0.2) {
+      errors.push(`image segment ${s.assetId} has degenerate duration ${s.duration}s`)
+    }
+  }
+
+  // NO-REPEAT — unique image asset ids, each mapping 1:1 to a distinct slot.
+  const ids = imageSegs.map((s) => s.assetId)
+  if (new Set(ids).size !== ids.length) {
+    errors.push('duplicate image assetId in the timeline (the same asset used for two slots)')
+  }
+  const slotIdx = imageSegs.map((s) => s.imageIndex ?? -1)
+  if (new Set(slotIdx).size !== slotIdx.length) {
+    errors.push('duplicate image slot index in the timeline')
+  }
+  if (imageSegs.length > 0) {
+    const expected = Array.from({ length: imageSegs.length }, (_, i) => i)
+    const sortedIdx = [...slotIdx].sort((a, b) => a - b)
+    if (JSON.stringify(sortedIdx) !== JSON.stringify(expected)) {
+      errors.push('image segments are not a complete 0..N-1 slot cover')
+    }
+  }
+
+  // RULE 3 — a clip segment after every complete group of 3 images.
+  // Walk the timeline counting consecutive images; at each multiple of 3 the
+  // next non-image segment must be a clip (or be the end / a reported
+  // shortfall).
+  let consecImages = 0
+  let shortfallAllowed = plan.clipsShortfall
+  for (let i = 0; i < plan.segments.length; i++) {
+    const s = plan.segments[i]
+    if (s.kind === 'image') {
+      consecImages++
+    } else {
+      if (consecImages === 3 && s.kind !== 'clip') {
+        errors.push(`segment ${i}: expected a video clip after 3 images, found ${s.kind}`)
+      }
+      if (s.kind === 'clip' && consecImages < 3 && consecImages !== 0) {
+        errors.push(`segment ${i}: clip placed after only ${consecImages} image(s)`)
+      }
+      if (s.kind === 'clip' && consecImages === 0) {
+        errors.push(`segment ${i}: clip placed before any image`)
+      }
+      consecImages = 0
+    }
+  }
+  // Trailing group: complete groups need a following clip unless the clips
+  // ran out (reported shortfall) or the timeline ended on a partial group.
+  if (consecImages === 3) {
+    const clipSegs = plan.segments.filter((x) => x.kind === 'clip').length
+    const plannedClipSlots = Math.floor(plan.imageCount / 3)
+    if (clipSegs < plannedClipSlots) {
+      // shortfall must account for EVERY missing clip slot
+      if (shortfallAllowed < plannedClipSlots - clipSegs) {
+        errors.push('timeline ends on a complete 3-image group without a clip or a reported shortfall')
+      }
+    } else {
+      errors.push('timeline ends on a complete 3-image group without a trailing clip')
+    }
+  }
+
+  // Timeline continuity — segments tile the clock with no gaps/overlaps.
+  for (let i = 0; i < plan.segments.length; i++) {
+    const s = plan.segments[i]
+    if (Math.abs(s.endTime - s.startTime - s.duration) > eps) {
+      errors.push(`segment ${i}: endTime − startTime ≠ duration`)
+    }
+    if (i > 0 && Math.abs(s.startTime - plan.segments[i - 1].endTime) > eps) {
+      errors.push(`segment ${i}: startTime does not continue the previous segment`)
+    }
+  }
+  const last = plan.segments[plan.segments.length - 1]
+  if (last && Math.abs(last.endTime - plan.voiceoverDuration) > 0.35) {
+    errors.push(
+      `timeline total ${last.endTime}s ≠ voiceover duration ${plan.voiceoverDuration}s (Δ${(last.endTime - plan.voiceoverDuration).toFixed(3)}s)`
+    )
+  }
+
+  return { ok: errors.length === 0, errors }
+}

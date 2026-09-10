@@ -4,7 +4,8 @@ import path from 'path'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { callLLM as callLLMWrapper } from '@/lib/llm-wrapper'
-import { extractKeywordPairs, extractCharacterNames } from '@/lib/keywords-local'
+import { extractCharacterNames } from '@/lib/keywords-local'
+import { analyzeScriptEntities, planSlotQueries, type ScriptEntity } from '@/lib/entity-plan'
 import { resolveCallerUserId } from '@/lib/autopilot/internal'
 import { UNAUTHORIZED_JSON } from '@/lib/auth'
 
@@ -57,6 +58,13 @@ interface ImageJob {
   waiting: number
   failed: number
   slots: ImageSlot[]
+  /** Search mode: the ENTITY each slot's image must depict (RULE 1 — the
+   *  relevance-validation anchor used by the fetch engine + the timeline
+   *  validator). Index-aligned with prompts. */
+  slotEntities?: string[]
+  /** RULE 1 — the ranked entity analysis this job's queries came from
+   *  (persisted onto the run row so restarts keep the same anchoring). */
+  entityPlan?: { source: 'llm' | 'local'; entities: ScriptEntity[] }
   /** Search mode: short search KEYWORDS (the Google-search fetch engine
    *  queries these against the web). PRIMARY queries — one per chunk. */
   prompts: string[]
@@ -611,48 +619,78 @@ function splitTextIntoChunksLocal(text: string, maxLength: number): string[] {
 }
 
 // ─── POST: start a Flow-mode image job (prompts → Google Flow handoff) ─────────
-
-/** AUDIT fix (D8 — the 454-slot problem): merge TTS chunks into VISUAL
- *  WINDOWS. A 20-minute script = 454 × ~48-char voiceover chunks; the old
- *  1:1 chunk→slot coupling made every slot's search keyword degenerate
- *  (~48 chars of context), multiplied fetch work 3×, and forced 454-clips
- *  assembly. Windows target ~7s of narration each (the standard b-roll
- *  pace; the assembly's own fixed pacing rule is 4s/image — 7s sits inside
- *  the comfortable 3-10s range with Ken Burns motion).
- *
- *  ALIGNMENT CONTRACT: the video route re-groups the FULL chunk list down to
- *  the image count via ITS mergeChunkTimings (floor(n/G) + remainder spread
- *  over the first groups). This function replicates that math EXACTLY, so
- *  window N built here == window N the video route assigns to image N — the
- *  "image N visualizes exactly its narration window" guarantee holds. */
-function mergeChunksIntoVisualWindows(chunks: ImageChunk[], groups: number): ImageChunk[] {
-  if (groups <= 0) return []
-  const n = chunks.length
-  if (n === 0) return []
-  if (n <= groups) return chunks
-  const out: ImageChunk[] = []
-  let cursor = 0
-  for (let g = 0; g < groups; g++) {
-    const take = Math.floor(n / groups) + (g < n % groups ? 1 : 0)
-    if (take <= 0 || cursor >= n) break
-    const slice = chunks.slice(cursor, cursor + take)
-    cursor += take
-    out.push({ text: slice.map((c) => c.text).join(' ') })
-  }
-  return out
-}
-
-/** Target visual-window count for a narration of `durationSec` seconds.
- *  ~7s per window, clamped to at least 6 windows (short scripts) and never
- *  more than the chunk count (a no-op merge). */
-function visualWindowTarget(durationSec: number | null, chunks: ImageChunk[]): number {
+// (The visual-window regrouping itself now lives in regroupChunksIntoWindows
+// above — word-proportional, merge AND split, RULE 2-aligned with the video
+// route's mergeChunkTimings.)
+/** RULE 2 (exact 5-second image timing): the number of image slots the
+ *  pipeline must produce is EXACTLY CEILING(voiceoverSeconds / 5) — every
+ *  image may then stay on screen at most 5 seconds. This replaces the old
+ *  ~7s-window heuristic (which left images parked 10-40s whenever the
+ *  assembly's residual landed on one segment). Minimum 1 slot; hard cap
+ *  MAX_IMAGES. */
+export function requiredImageSlots(durationSec: number | null, chunks: ImageChunk[]): number {
   let duration = durationSec
   if (duration == null || !Number.isFinite(duration) || duration <= 0) {
     // No duration passed — estimate from text (~15 chars/sec of narration).
     const totalChars = chunks.reduce((a, c) => a + (c.text?.length ?? 0), 0)
     duration = totalChars / 15
   }
-  return Math.max(6, Math.min(chunks.length, Math.max(1, Math.round(duration / 7))))
+  return Math.min(MAX_IMAGES, Math.max(1, Math.ceil(duration / 5)))
+}
+
+/** REGROUP the TTS chunks into EXACTLY `groups` visual windows — merging
+ *  when there are more chunks than groups AND SPLITTING when there are
+ *  fewer (RULE 2: slot count is fixed by CEILING(duration/5), so a slow-
+ *  speech script with fewer, longer chunks must still yield the full slot
+ *  count).
+ *
+ *  Word-proportional boundaries: window g covers word tokens
+ *  [floor(g·W/G), floor((g+1)·W/G)) of the concatenated narration. The video
+ *  route's mergeChunkTimings implements the IDENTICAL math on the same
+ *  chunks, so window N here == window N the video route assigns to image N —
+ *  the "image N visualizes exactly its narration window" contract holds in
+ *  BOTH directions (merge and split). */
+function regroupChunksIntoWindows(chunks: ImageChunk[], groups: number): ImageChunk[] {
+  if (groups <= 0) return []
+  const n = chunks.length
+  if (n === 0) return []
+  if (n === groups) return chunks
+  // Token stream (whitespace words of each chunk's text, in order).
+  const tokenStreams: string[][] = chunks.map((c) => (c.text ?? '').split(/\s+/).filter(Boolean))
+  const totalTokens = tokenStreams.reduce((a, t) => a + t.length, 0)
+  if (totalTokens === 0) {
+    // Degenerate (no text) — fall back to repeating the chunks round-robin.
+    return Array.from({ length: groups }, (_, g) => ({ text: chunks[g % n].text ?? '' }))
+  }
+  const out: ImageChunk[] = []
+  let chunkIdx = 0
+  let tokenIdx = 0
+  for (let g = 0; g < groups; g++) {
+    const from = Math.floor((g * totalTokens) / groups)
+    const to = Math.floor(((g + 1) * totalTokens) / groups)
+    const need = Math.max(1, to - from)
+    const parts: string[] = []
+    let taken = 0
+    while (taken < need && chunkIdx < n) {
+      const stream = tokenStreams[chunkIdx]
+      const remainingInChunk = stream.length - tokenIdx
+      const takeFromChunk = Math.min(remainingInChunk, need - taken)
+      if (takeFromChunk > 0) {
+        parts.push(...stream.slice(tokenIdx, tokenIdx + takeFromChunk))
+        tokenIdx += takeFromChunk
+        taken += takeFromChunk
+      }
+      if (tokenIdx >= stream.length) {
+        chunkIdx++
+        tokenIdx = 0
+      }
+    }
+    // Degenerate tail (fewer tokens than groups): reuse the nearest window's
+    // text so every slot still carries its narration anchor.
+    const fallback = out.length > 0 ? out[out.length - 1].text : (chunks[0]?.text ?? '')
+    out.push({ text: parts.join(' ') || fallback })
+  }
+  return out
 }
 
 export async function POST(req: NextRequest) {
@@ -728,17 +766,18 @@ export async function POST(req: NextRequest) {
     // HD 1920×1080 (most common) or 4K Ultra HD 3840×2160, always 16:9.
     const targetWidth = mode === 'search' ? (body.targetResolution === '4k' ? 3840 : 1920) : undefined
     const targetHeight = mode === 'search' ? (body.targetResolution === '4k' ? 2160 : 1080) : undefined
-    // AUDIT fix (D8): decouple the image count from the TTS chunk count —
-    // ~7s visual windows (identical grouping to the video route's
-    // mergeChunkTimings) instead of 1 slot per ~48-char chunk. A 454-chunk
-    // run becomes ~N windows with ~4× richer keyword context and 3× less
-    // fetch/QA/assembly work.
-    const windowCount = visualWindowTarget(
+    // RULE 2 (exact 5-second image timing): the slot count is
+    // CEILING(duration/5) — NEVER the chunk count and never a ~7s window
+    // estimate. regroupChunksIntoWindows then merges/splits the TTS chunks
+    // into EXACTLY that many windows (word-proportional, the same math the
+    // video route runs), so slot i ↔ window i stays locked at any speech
+    // rate.
+    const windowCount = requiredImageSlots(
       typeof body.durationSeconds === 'number' ? body.durationSeconds : null,
       rawChunks
     )
-    const chunks = mergeChunksIntoVisualWindows(rawChunks, windowCount)
-    const targetCount = chunks.length
+    const chunks = regroupChunksIntoWindows(rawChunks, windowCount)
+    const targetCount = Math.min(MAX_IMAGES, chunks.length)
     const jobId = `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const job: ImageJob = {
       id: jobId,
@@ -879,6 +918,7 @@ export async function GET(req: NextRequest) {
     })),
     prompts: job.prompts,
     altPrompts: job.altPrompts ?? [],
+    slotEntities: job.slotEntities ?? [],
     characters: job.characters ?? [],
     // CHARACTER LOCK — surfaced so the UI / autopilot mirror can prove the
     // lock is armed on this run.
@@ -982,11 +1022,30 @@ async function processJob(
 
   if (job.mode === 'search' && job.status === 'prompting' && promptRequest) {
     try {
-      // LOCAL extraction — deterministic, instant, never rate-limited.
-      // CHARACTER MODE (owner request): the script's proper-noun characters
-      // are detected once; every chunk mentioning one leads with that
-      // character's query — in EVERY scenario.
-      const keywords = extractKeywordPairs(promptRequest.chunks)
+      // ── RULE 1 (script-relevant images): FULL-SCRIPT ENTITY ANALYSIS ──
+      // The whole script is analyzed FIRST; the main visual entities actually
+      // present in the story (people, organizations, places, products,
+      // objects, events, scenes) are extracted and RANKED by importance.
+      // Every slot's query is then anchored to the highest-ranked entity
+      // mentioned in that slot's narration window (with subject-carry for
+      // windows that mention none) — a slot is NEVER filled by a random noun
+      // that happens to appear once, and generic stock is filtered downstream
+      // by the relevance-validation layer (search-auto.ts).
+      const scriptText = promptRequest.chunks.map((c) => c.text ?? '').join(' ')
+      const entityAnalysis = await analyzeScriptEntities(scriptText, {
+        userId: job.ownerUserId,
+        tag: 'search-keywords'
+      })
+      const slotQueries = planSlotQueries({
+        script: scriptText,
+        chunks: promptRequest.chunks,
+        entities: entityAnalysis.entities
+      })
+      job.entityPlan = {
+        source: entityAnalysis.source,
+        entities: entityAnalysis.entities
+      }
+      job.slotEntities = slotQueries.map((q) => q.entityName)
       // CHARACTER LOCK (owner request, Flow Studio box): when the user
       // described a character/subject, EVERY query is anchored to it — the
       // same subject shows in every photo. Compact search terms (first ~8
@@ -996,12 +1055,17 @@ async function processJob(
         : ''
       const locked = lockTerms.length > 0
       job.prompts = locked
-        ? keywords.primaries.map((q) => `${lockTerms} ${q}`.slice(0, 200))
-        : keywords.primaries
+        ? slotQueries.map((q) => `${lockTerms} ${q.primary}`.slice(0, 200))
+        : slotQueries.map((q) => q.primary)
       job.altPrompts = locked
-        ? keywords.alternates.map((q) => `${lockTerms} ${q}`.slice(0, 200))
-        : keywords.alternates
-      job.characters = keywords.characters
+        ? slotQueries.map((q) => `${lockTerms} ${q.alternate}`.slice(0, 200))
+        : slotQueries.map((q) => q.alternate)
+      // Person entities FIRST (strongest first) — the fetch engine's
+      // character-first ladder and the B-roll search both consume this.
+      job.characters = entityAnalysis.entities
+        .filter((e) => e.type === 'person')
+        .map((e) => e.name)
+        .slice(0, 8)
       job.total = job.prompts.length
       job.slots = job.prompts.map((_, i) => ({
         index: i,
@@ -1009,29 +1073,29 @@ async function processJob(
         chunkText: promptRequest.chunks[i]?.text ?? ''
       }))
       job.status = 'awaiting'
+      const entityPreview = entityAnalysis.entities
+        .slice(0, 5)
+        .map((e) => `${e.name} (${e.type})`)
+        .join(', ')
       job.currentLabel =
         (locked
           ? `Character lock active ("${job.characterPrompt?.slice(0, 60)}") — every photo search is anchored to it — `
-          : keywords.characters.length > 0
-            ? `${keywords.characters.length} characters detected (${keywords.characters
-                .slice(0, 3)
-                .join(', ')}) — `
+          : entityAnalysis.entities.length > 0
+            ? `Entity plan (${entityAnalysis.source}): ${entityPreview} — `
             : '') +
-        `${job.total} search keyword pairs ready (primary + visual alternate) — the fetch engine downloads real photos (${job.targetWidth}×${job.targetHeight})`
+        `${job.total} entity-anchored search queries ready (every image is validated against its entity) — the fetch engine downloads real photos (${job.targetWidth}×${job.targetHeight})`
       console.log(
-        `[images] Job ${job.id} keyword pairs ready LOCALLY: ${job.total} queries (primary+alternate)` +
+        `[images] Job ${job.id} ENTITY PLAN (${entityAnalysis.source}): ${entityAnalysis.entities.length} ranked entities [${entityPreview || 'none'}] → ${job.total} slot queries (RULE 1: script-relevant, ≤5s slots: RULE 2)` +
           (locked
             ? `, CHARACTER LOCK: every query anchored to "${lockTerms}"`
-            : keywords.characters.length > 0
-              ? `, CHARACTERS: ${keywords.characters.slice(0, 5).join(' | ')}`
-              : '') +
-          ' — REAL-PHOTO FETCH (no Z.ai anywhere in this path)'
+            : '') +
+          ' — REAL-PHOTO FETCH + VLM relevance validation'
       )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       job.status = 'error'
-      job.error = `Keyword extraction failed: ${msg.slice(0, 200)}`
-      console.error(`[images] Job ${job.id} keyword extraction failed:`, msg)
+      job.error = `Entity analysis failed: ${msg.slice(0, 200)}`
+      console.error(`[images] Job ${job.id} entity analysis failed:`, msg)
     }
     return
   }
@@ -1202,7 +1266,7 @@ export function reviveImageJobFromRun(run: {
   id: string
   userId: string
   settings: { imageSource: string; characterPrompt?: string }
-  live: { images: { jobId: string | null; prompts?: string[]; styleDna?: string | null; total: number; completed: number; failed: number; slots: Array<{ index: number; status: 'pending' | 'done' | 'error'; chunkText?: string; error?: string }> } }
+  live: { images: { jobId: string | null; prompts?: string[]; altPrompts?: string[]; slotEntities?: string[]; styleDna?: string | null; total: number; completed: number; failed: number; slots: Array<{ index: number; status: 'pending' | 'done' | 'error'; chunkText?: string; error?: string }> } }
 }): boolean {
   const jobId = run.live.images.jobId
   if (!jobId) return false
@@ -1233,6 +1297,10 @@ export function reviveImageJobFromRun(run: {
     failed: run.live.images.failed,
     slots: safeSlots,
     prompts,
+    // RULE 1 anchors survive the restart so a resumed engine validates
+    // against the SAME entities the queries were built from.
+    altPrompts: run.live.images.altPrompts,
+    slotEntities: run.live.images.slotEntities,
     chunks: safeSlots.map((s) => ({ text: s.chunkText ?? '' })),
     characterPrompt: run.settings.characterPrompt,
     styleDna: run.live.images.styleDna ?? undefined,
@@ -1373,20 +1441,29 @@ export function removeFlowImage(jobId: string, slotIndex: number): { ok: boolean
 }
 
 /**
- * Finalize the handoff WITHOUT compacting. Slot i must keep showing chunk
- * i's image — the video pipeline reads ${index}.jpg for i < imageCount and
- * merges the narration chunks into exactly imageCount windows, so the ONLY
- * alignment-safe count is ALL slots. The old compaction renumbered done
- * slots 0..N-1: with 50 of 387 slots failed, image #5 became the photo for
- * original chunk #50 (the "raw/unrelated images" report) and the video stage
- * merged 387 chunks into 337 windows (photos stuck 10-15s instead of 3-5s).
+ * Finalize the handoff WITHOUT compacting and WITHOUT repeating assets.
+ * Slot i must keep showing chunk i's image — the video pipeline reads
+ * ${index}.jpg for i < imageCount — so the ONLY alignment-safe count is ALL
+ * slots, each with its OWN unique image.
  *
- * FILL-DON'T-COMPACT: every slot whose image file is missing (error/pending
- * at finalize time) is filled from the nearest PRECEDING done slot — or, for
- * a leading gap, the nearest FOLLOWING one. Indices stay EXACTLY as created
- * (slot i ↔ chunk i, 1:1). Only if ZERO done slots exist does finalize fail.
+ * RULE (NO IMAGE REPEAT): missing slots are NO LONGER filled by copying a
+ * neighbor's photo — the same asset must never appear in two slots of one
+ * video. Instead the finalize HONESTLY fails with the exact missing-slot
+ * count; the caller (flow-finish) then either retries the fetch engine,
+ * triggers an approved fallback strategy, or surfaces the shortfall to the
+ * user. Insufficient unique relevant assets are reported, never papered
+ * over with duplicates.
+ *
+ * Returns { ok: false, error, missingSlots } when slots are unfilled — the
+ * video stage must NOT start on a timeline that would repeat an asset or
+ * park one image for two windows.
  */
-export function finalizeFlowImages(jobId: string): { ok: boolean; total?: number; error?: string } {
+export function finalizeFlowImages(jobId: string): {
+  ok: boolean
+  total?: number
+  error?: string
+  missingSlots?: number[]
+} {
   const job = jobs.get(jobId)
   if (!job) return { ok: false, error: 'Image job not found.' }
 
@@ -1410,58 +1487,40 @@ export function finalizeFlowImages(jobId: string): { ok: boolean; total?: number
     }
   }
 
-  // Nearest PRECEDING done slot per missing slot; leading gaps fall FORWARD
-  // to the nearest following one (only where no preceding original exists).
-  const reuseFrom = new Array<number>(n).fill(-1)
-  let lastGood = -1
-  for (let i = 0; i < n; i++) {
-    if (hasFile[i]) lastGood = i
-    else reuseFrom[i] = lastGood
-  }
-  if (originals[0] > 0) {
-    let nextGood = -1
-    for (let i = n - 1; i >= 0; i--) {
-      if (hasFile[i]) nextGood = i
-      else if (reuseFrom[i] < 0) reuseFrom[i] = nextGood
-    }
-  }
-
-  let reused = 0
-  for (let i = 0; i < n; i++) {
-    if (hasFile[i]) continue
-    const srcIdx = reuseFrom[i]
-    if (srcIdx < 0) continue // unreachable: at least one original exists
-    fs.mkdirSync(dir, { recursive: true })
-    fs.copyFileSync(path.join(dir, `${srcIdx}.jpg`), path.join(dir, `${i}.jpg`))
-    reused++
-  }
-
-  // Keep the slot array EXACTLY as created (slot i ↔ chunk i). Filled slots
-  // become 'done' and carry the internal reusedFrom marker; the serialized
-  // shape consumed by the UI is unchanged: {index, status, chunkText, error?}.
-  job.slots = job.slots.map((s, i) => {
-    const filled = !hasFile[i] && reuseFrom[i] >= 0
+  const missing = job.slots.filter((_, i) => !hasFile[i]).map((s) => s.index)
+  if (missing.length > 0) {
+    // HONEST SHORTFALL — no neighbor-copy, no compaction. The caller decides
+    // the strategy (engine retry / approved fallback / user report).
     return {
-      index: s.index,
-      status: 'done' as const,
-      chunkText: s.chunkText ?? job.chunks[s.index]?.text ?? '',
-      error: undefined,
-      reusedFrom: filled ? reuseFrom[i] : undefined
+      ok: false,
+      error:
+        `Insufficient unique images: ${n - missing.length} of ${n} slots are filled ` +
+        `(missing: ${missing.slice(0, 12).map((m) => m + 1).join(', ')}${missing.length > 12 ? '…' : ''}). ` +
+        `The same image is never repeated across slots — fill the missing ones, retry the fetch engine, or remove unused slots.`,
+      missingSlots: missing
     }
-  })
+  }
+
+  // Every slot has its own file — mark the job done, statuses exactly as
+  // created (slot i ↔ chunk i, 1:1, no reusedFrom markers anywhere).
+  job.slots = job.slots.map((s, i) => ({
+    index: s.index,
+    status: ('done' as const),
+    chunkText: s.chunkText ?? job.chunks[s.index]?.text ?? '',
+    error: undefined
+  }))
   job.total = n
   job.completed = n
   job.failed = 0
   job.waiting = 0
   job.status = 'done'
   job.doneAt = Date.now()
-  const reuseNote = reused > 0 ? `, ${reused} reused from neighbors to keep narration alignment` : ''
   job.currentLabel =
     job.mode === 'search'
-      ? `${n} photos ready${reuseNote} (${job.targetWidth}×${job.targetHeight}) — video assembly starting`
-      : `${n} images ready${reuseNote} — video assembly starting`
+      ? `${n} unique photos ready (${job.targetWidth}×${job.targetHeight}) — video assembly starting`
+      : `${n} unique images ready — video assembly starting`
   console.log(
-    `[images] Job ${jobId} HANDOFF COMPLETE (${job.mode}) — ${n} photos ready${reused > 0 ? `, ${reused} reused from neighbor slots (fill-don't-compact: slot i stays aligned with chunk i)` : ''}`
+    `[images] Job ${jobId} HANDOFF COMPLETE (${job.mode}) — ${n} unique images ready (no repeats, no neighbor-copy)`
   )
   return { ok: true, total: n }
 }

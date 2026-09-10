@@ -70,8 +70,13 @@ function toMs(v: unknown): number | null {
 }
 
 /** Serialize a job into its DB row (never throws — persistence is
- *  best-effort and must never take the pipeline down with it). */
+ *  best-effort and must never take the pipeline down with it).
+ *
+ *  RULE 5 (delete): a CANCELLED job is never re-persisted — the DELETE flow
+ *  removed its row, and a stale debounce/terminal-flush must not resurrect
+ *  it (the D16 resurrect race, now guarded for every write path). */
 export async function persistRun(job: AutopilotJobInternal): Promise<void> {
+  if (job.status === 'cancelled') return
   try {
     await db.$executeRawUnsafe(
       `INSERT INTO AutopilotRun
@@ -132,6 +137,7 @@ const timers: Map<string, ReturnType<typeof setTimeout>> =
   (gTimers.__autopilotPersistTimers ??= new Map())
 
 export function persistRunSoon(job: AutopilotJobInternal): void {
+  if (job.status === 'cancelled') return // RULE 5 — deleted runs stay deleted
   const existing = timers.get(job.id)
   if (existing) clearTimeout(existing)
   const t = setTimeout(() => {

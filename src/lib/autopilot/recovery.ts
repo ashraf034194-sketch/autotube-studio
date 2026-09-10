@@ -207,9 +207,15 @@ async function tick(): Promise<void> {
       // slot statuses; the resume sidecar carries the voiceover audio +
       // word timings; the images are on disk. Rebuild the in-memory image
       // job and kick the Flow engine — the run continues EXACTLY where it
-      // paused. (Search orphans keep the full re-drive: their engine needs
-      // alt-prompts that the row does not persist.)
-      if (job.status === 'awaiting_images' && (job.settings?.imageSource ?? '') === 'flow') {
+      // paused.
+      //
+      // RULE 4 (2026-12): SEARCH orphans now resume IN PLACE TOO — the run
+      // row persists the entity-anchored queries (prompts + altPrompts +
+      // slotEntities), images are on disk, and the search engine re-seeds
+      // its duplicate gates from those files (seedDuplicateGatesFromDisk).
+      // The re-drive-from-zero path is GONE for both image sources: the run
+      // continues from its LAST COMPLETED image, never from image 1.
+      if (job.status === 'awaiting_images') {
         autopilotJobs.set(job.id, job) // adopt FIRST so the engine can find it
         try {
           const imagesRoute = await import('@/app/api/images/route')
@@ -221,24 +227,40 @@ async function tick(): Promise<void> {
             // see runVideoStage) — either way, no full studio remake.
             const resumeCtx = await loadResumeSidecar(job.id)
             if (resumeCtx) job.resume = resumeCtx
-            const flowAuto = await import('@/lib/autopilot/flow-auto')
-            const res = await flowAuto.startFlowAuto(job.id)
-            if (res.ok) {
-              log(
-                `orphan ${job.id} RESUMED at the image stage (no remake — history intact, ${job.live.images.completed}/${job.live.images.total || '?'} images kept, voiceover ${resumeCtx ? 'reused from sidecar' : 'will re-record at video time'})${res.alreadyRunning ? ' — engine already running' : ''}`
-              )
-            } else {
-              // Honest pause (bridge not connected / login needed) — mirror
-              // the refusal reason into the label so the UI tells the user
-              // exactly what to do (same story the watchdog tells).
-              if (job.live?.images) {
-                job.live.images.currentLabel = (
-                  'Waiting for Google Flow — connect once to resume (strict AI mode: only AI images). ' +
-                  (res.error ?? '')
-                ).slice(0, 240)
-                job.live.images.error = undefined
+            const isFlowRun = (job.settings?.imageSource ?? '') === 'flow'
+            if (isFlowRun) {
+              const flowAuto = await import('@/lib/autopilot/flow-auto')
+              const res = await flowAuto.startFlowAuto(job.id)
+              if (res.ok) {
+                log(
+                  `orphan ${job.id} RESUMED at the image stage (no remake — history intact, ${job.live.images.completed}/${job.live.images.total || '?'} images kept, voiceover ${resumeCtx ? 'reused from sidecar' : 'will re-record at video time'})${res.alreadyRunning ? ' — engine already running' : ''}`
+                )
+              } else {
+                // Honest pause (bridge not connected / login needed) — mirror
+                // the refusal reason into the label so the UI tells the user
+                // exactly what to do (same story the watchdog tells).
+                if (job.live?.images) {
+                  job.live.images.currentLabel = (
+                    'Waiting for Google Flow — connect once to resume (strict AI mode: only AI images). ' +
+                    (res.error ?? '')
+                  ).slice(0, 240)
+                  job.live.images.error = undefined
+                }
+                log(`orphan ${job.id} resumed its state but stays paused (strict AI mode) — ${res.error ?? 'bridge not ready'}`)
+                void persistRun(job)
               }
-              log(`orphan ${job.id} resumed its state but stays paused (strict AI mode) — ${res.error ?? 'bridge not ready'}`)
+              continue
+            }
+            // SEARCH run — kick the photo engine; it resumes at the first
+            // PENDING slot (completed images are re-armed as duplicate gates,
+            // never re-fetched).
+            const searchAuto = await import('@/lib/autopilot/search-auto')
+            const res = await searchAuto.startSearchAuto(job.id)
+            log(
+              `orphan ${job.id} (search) RESUMED at the image stage — ${res.ok ? `engine re-kicked from image ${job.live.images.completed + 1}/${job.live.images.total || '?'} (completed photos kept, no restart from zero)` : `engine could not start: ${res.error ?? 'unknown'}`}`
+            )
+            if (!res.ok && job.live?.images) {
+              job.live.images.error = res.error ?? 'The fetch engine could not be restarted after the server restart.'
               void persistRun(job)
             }
             continue
