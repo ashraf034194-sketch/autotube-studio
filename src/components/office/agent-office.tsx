@@ -25,6 +25,7 @@ import {
   Clock,
   Loader2,
   Package,
+  RotateCw,
   Rocket,
   Users,
   X,
@@ -661,7 +662,15 @@ function ArtScreen({ desk }: { desk: DeskState }) {
   )
 }
 
-function FarmScreen({ desk }: { desk: DeskState }) {
+function FarmScreen({
+  desk,
+  onRetry,
+  retryBusy
+}: {
+  desk: DeskState
+  onRetry?: () => void
+  retryBusy?: boolean
+}) {
   const c = desk.color
   // watcher-ping-2026-11
 // HONESTY FIX (the "stuck rendering in parallel" report): when the engine
@@ -693,7 +702,8 @@ function FarmScreen({ desk }: { desk: DeskState }) {
   }
 
   return (
-    <MonitorShell color={c} active={working}>
+    <div>
+      <MonitorShell color={c} active={working}>
       <div className="grid grid-cols-8 gap-[4px] p-2.5 pb-5">
         {Array.from({ length: shown }, (_, i) => {
           const st = tileState(i)
@@ -744,7 +754,28 @@ function FarmScreen({ desk }: { desk: DeskState }) {
             : `${completed}/${total} scenes${failed > 0 ? ` · ${failed} retry` : ''}${working ? ' · rendering in parallel' : done ? ' · all done' : ''}`
           : 'farm is idle'}
       </ScreenLabel>
-    </MonitorShell>
+      </MonitorShell>
+      {/* RETRY THE FETCH ENGINE (owner report 2026-12: "aik to yaha retry ka
+          button nahi ha") — the honest-pause label SAYS "retry the fetch
+          engine" but there was nothing to click. One tap restarts the search
+          engine server-side: failed slots re-open, fresh sub-topic queries +
+          deep engine pages are tried, completed photos stay on disk. */}
+      {stallError && onRetry && (
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={retryBusy}
+          className="mt-1.5 flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-lg border border-neon/40 bg-neon/10 px-2.5 py-1.5 text-[11px] font-bold text-neon transition-colors hover:bg-neon/20 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {retryBusy ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          ) : (
+            <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+          {retryBusy ? 'Restarting the fetch engine…' : 'Retry the fetch engine'}
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -863,7 +894,15 @@ function PublisherScreen({ desk }: { desk: DeskState }) {
   )
 }
 
-function MonitorContent({ desk }: { desk: DeskState }) {
+function MonitorContent({
+  desk,
+  onRetry,
+  retryBusy
+}: {
+  desk: DeskState
+  onRetry?: () => void
+  retryBusy?: boolean
+}) {
   switch (desk.key) {
     case 'rewrite':
       return <ScriptScreen desk={desk} />
@@ -872,7 +911,7 @@ function MonitorContent({ desk }: { desk: DeskState }) {
     case 'prompts':
       return <ArtScreen desk={desk} />
     case 'images':
-      return <FarmScreen desk={desk} />
+      return <FarmScreen desk={desk} onRetry={onRetry} retryBusy={retryBusy} />
     case 'video':
       return <EditorScreen desk={desk} />
     case 'publish':
@@ -886,9 +925,12 @@ interface DeskCardProps {
   desk: DeskState
   landed: boolean
   deskRef: (el: HTMLDivElement | null) => void
+  /** Images desk only: restart the search fetch engine (honest-pause retry). */
+  onRetry?: () => void
+  retryBusy?: boolean
 }
 
-function DeskCard({ desk, landed, deskRef }: DeskCardProps) {
+function DeskCard({ desk, landed, deskRef, onRetry, retryBusy }: DeskCardProps) {
   const c = desk.color
   const working = desk.status === 'working'
   const errored = desk.status === 'error'
@@ -929,7 +971,7 @@ function DeskCard({ desk, landed, deskRef }: DeskCardProps) {
         <StatusChip status={desk.status} color={c} />
       </div>
 
-      <MonitorContent desk={desk} />
+      <MonitorContent desk={desk} onRetry={onRetry} retryBusy={retryBusy} />
 
       {(desk.detail || desk.status === 'waiting') && (
         <p
@@ -1042,6 +1084,41 @@ export function AgentOffice({ snap, now, aiPaused, aiChecking, demo }: AgentOffi
   const [pulse, setPulse] = useState<{ agent: OfficeAgentKey; id: number } | null>(null)
   const lastEventIdRef = useRef<number>(-1)
   const firstRunRef = useRef(true)
+
+  // ── RETRY THE FETCH ENGINE (search runs, honest-pause state) ───────────────
+  // The run sits in 'awaiting_images' with live.images.error set after the
+  // engine finished 'partial' (unique-photo shortfall). One POST restarts it
+  // server-side — failed slots re-open, fresh sub-topic queries + deep pages
+  // run, completed photos stay. Shown as both the farm-monitor button and
+  // the amber banner below.
+  const [fetchRetry, setFetchRetry] = useState<{ busy: boolean; error?: string }>({ busy: false })
+  const retryFetchEngine = useCallback(async () => {
+    if (!snap?.id || fetchRetry.busy) return
+    setFetchRetry({ busy: true })
+    try {
+      const res = await fetch('/api/autopilot/search-auto', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autopilotId: snap.id })
+      })
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string }
+      if (!res.ok || !json.ok) {
+        setFetchRetry({ busy: false, error: json.error ?? `The engine could not be restarted (HTTP ${res.status}).` })
+      } else {
+        setFetchRetry({ busy: false })
+      }
+    } catch (err) {
+      setFetchRetry({
+        busy: false,
+        error: err instanceof Error ? err.message : 'Network error — please try again.'
+      })
+    }
+  }, [snap, fetchRetry.busy])
+  const searchPaused =
+    !!snap &&
+    snap.status === 'awaiting_images' &&
+    snap.settings.imageSource === 'search' &&
+    !!snap.live.images.error
 
   // Detect NEW handoff events → spawn a flying package + pulse the receiver.
   useEffect(() => {
@@ -1160,7 +1237,14 @@ export function AgentOffice({ snap, now, aiPaused, aiChecking, demo }: AgentOffi
         {/* the desks */}
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" role="list" aria-label="Studio agents at work">
           {desks.map((d) => (
-            <DeskCard key={d.key} desk={d} landed={pulse?.agent === d.key} deskRef={setDeskRef(d.key)} />
+            <DeskCard
+              key={d.key}
+              desk={d}
+              landed={pulse?.agent === d.key}
+              deskRef={setDeskRef(d.key)}
+              onRetry={d.key === 'images' && searchPaused ? retryFetchEngine : undefined}
+              retryBusy={d.key === 'images' && searchPaused ? fetchRetry.busy : undefined}
+            />
           ))}
         </div>
 
@@ -1178,6 +1262,44 @@ export function AgentOffice({ snap, now, aiPaused, aiChecking, demo }: AgentOffi
             <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
             Checking the AI studio… images start filling automatically once it responds.
           </p>
+        )}
+
+        {/* ── THE FETCH-ENGINE RETRY BANNER (search runs, honest-pause state) ──
+            Owner report 2026-12: the run showed "61/81 scenes · paused — retry
+            the fetch engine" with NO button anywhere. This banner (plus the
+            button on Rex's farm monitor) makes the pause actionable in one
+            click: the engine restarts, failed slots re-open, and the run
+            keeps every completed photo. */}
+        {searchPaused && !demo && (
+          <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] p-3">
+            <p className="flex items-start gap-2 text-xs font-semibold leading-relaxed text-amber-500">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {snap?.live.images.completed ?? 0}/{snap?.live.images.total ?? 0} real photos fetched — the
+              fetch engine paused on the rest (unique relevant photos only, never repeats).
+            </p>
+            <p className="mt-1.5 pl-[22px] text-xs leading-relaxed text-muted-foreground">
+              Retry re-opens the failed slots with fresh search queries and deep result pages —
+              completed photos are kept. {snap?.live.images.error ? String(snap.live.images.error).slice(0, 180) : ''}
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2.5 pl-[22px]">
+              <button
+                type="button"
+                onClick={() => void retryFetchEngine()}
+                disabled={fetchRetry.busy}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 text-xs font-bold text-zinc-950 transition-colors hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {fetchRetry.busy ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RotateCw className="h-4 w-4" aria-hidden="true" />
+                )}
+                {fetchRetry.busy ? 'Restarting the fetch engine…' : 'Retry the fetch engine'}
+              </button>
+            </div>
+            {fetchRetry.error && (
+              <p className="mt-2 pl-[22px] text-xs leading-relaxed text-destructive">{fetchRetry.error}</p>
+            )}
+          </div>
         )}
 
         {/* the studio feed */}

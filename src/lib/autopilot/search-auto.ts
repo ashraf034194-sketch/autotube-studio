@@ -52,7 +52,7 @@ import {
 import { extractKeywordPair, charactersInChunk } from '@/lib/keywords-local'
 import { verifyImageRelevance } from '@/lib/entity-plan'
 import { imageAhashBuffer, imageAhashFile, isNearDuplicateImage, IMAGE_AHASH_NEAR_DUPLICATE_BITS } from '@/lib/video/image-ahash'
-import { getFlowImageJob, markFlowSlotError, resetFlowSlotErrors, saveFlowImage, removeFlowImage } from '@/app/api/images/route'
+import { getFlowImageJob, markFlowSlotError, resetFlowSlotErrors, bumpFlowJobRestartCount, saveFlowImage, removeFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
 import { mirrorToAutopilot } from '@/app/api/autopilot/flow-upload/route'
 import {
@@ -566,6 +566,12 @@ export interface SearchAutoRun {
    *  second sweep re-tried failed slots with fresh candidates before the
    *  engine settles into an honest 'partial' state). */
   autoRetries: number
+  /** RESTART SALT (2026-12): seeds the per-occurrence variant rotation with
+   *  the job's lifetime restart count, so each ENGINE RESTART (manual retry
+   *  or watchdog re-kick) searches fresh sub-topic pools + deeper engine
+   *  pages instead of re-running the exact queries that already failed
+   *  (the 54→60→61 diminishing-returns pattern of the Ronaldo run). */
+  restartSalt: number
   /** RULE 1 telemetry — VLM relevance checks performed / rejections. */
   relevanceChecks: number
   relevanceRejects: number
@@ -767,6 +773,10 @@ export async function startSearchAuto(
     stopRequested: false,
     finishing: false,
     autoRetries: 0,
+    // RESTART SALT: bump the job's lifetime restart counter and rotate the
+    // variant/page salt with it — every restart searches FRESH pools (see
+    // the restartSalt field doc above).
+    restartSalt: bumpFlowJobRestartCount(job.live.images.jobId) * 7,
     relevanceChecks: 0,
     relevanceRejects: 0,
     usedUrls: new Set<string>(),
@@ -987,7 +997,7 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       occurrence++
     }
   }
-  const sweepSalt = (run.autoRetries ?? 0) * 7
+  const sweepSalt = (run.autoRetries ?? 0) * 7 + (run.restartSalt ?? 0)
   const variantA = ENTITY_VARIANTS[(occurrence + sweepSalt) % ENTITY_VARIANTS.length]
   const variantB =
     ENTITY_VARIANTS[(occurrence + sweepSalt + 11) % ENTITY_VARIANTS.length]
@@ -1209,9 +1219,19 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
             // entity (candidateMatchesQuery returns true when there is NO
             // text evidence at all — metadata can't prove it off-topic;
             // local QA stays the quality arbiter).
+            // FRAGMENT-ENTITY FIX (2026-12, live-observed on the Ronaldo run):
+            // the entity plan can anchor a slot to a NAME FRAGMENT ("Cristiano"
+            // or "Ronaldo") while the photo's title echoes the OTHER fragment
+            // ("Ronaldo signs for Al Nassr…") — a strictly-correct Ronaldo
+            // photo rejected because neither fragment token overlapped. The
+            // script's FULL character name ("Cristiano Ronaldo") is accepted
+            // as an ADDITIONAL anchor: the metadata still has to echo the
+            // script's character, so RULE 1 keeps its teeth (a vegetable photo
+            // titled "Fresh vegetables" still fails every anchor).
             const metaOk =
               candidateMatchesQuery(v.cand, engineQuery) ||
-              (slotEntity !== engineQuery && candidateMatchesQuery(v.cand, slotEntity))
+              (slotEntity !== engineQuery && candidateMatchesQuery(v.cand, slotEntity)) ||
+              (mainCharacter.length >= 3 && candidateMatchesQuery(v.cand, mainCharacter))
             if (!metaOk) {
               run.relevanceRejects++
               lastReject = `relevance — photo metadata shares nothing with "${slotEntity}"`

@@ -69,6 +69,16 @@ export async function POST(req: NextRequest) {
     )
   }
 
+  // A MANUAL (re)start is a new stall episode — give the watchdog's kick
+  // budget back so future stalls get their automatic re-kicks again (the
+  // budget only guards against SILENT re-kick loops, never user intent).
+  try {
+    const { resetImageEngineWatchdog } = await import('@/lib/autopilot/recovery')
+    resetImageEngineWatchdog(body.autopilotId)
+  } catch {
+    /* best effort — the engine start below is the real work */
+  }
+
   const res = await startSearchAuto(body.autopilotId)
   if (!res.ok) return NextResponse.json(res, { status: 409 })
   return NextResponse.json(res)

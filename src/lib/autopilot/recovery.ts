@@ -336,7 +336,11 @@ const MAX_AUTO_KICKS = 2
 // one photo pool). On load with a HIGHER generation than the process last saw,
 // every stall budget resets ONCE: retries previously written off as futile
 // (duplicate-exhausted) are worth running again under the upgraded engine. ──
-const ENGINE_GENERATION = 2
+// GEN 3 (2026-12): the ZAI web-image-search bonus pool (fresh real-web photos
+// with dimensions + captions, 429-cooldown so it never blocks) + the
+// fragment-entity metadata fix + restart-salt rotation — the engine that
+// actually fills the hard repeated-entity slots (the 61/81 Ronaldo run).
+const ENGINE_GENERATION = 3
 const gWatchGen = globalThis as unknown as { __imageEngineGen?: number }
 if ((gWatchGen.__imageEngineGen ?? 1) < ENGINE_GENERATION) {
   gWatchGen.__imageEngineGen = ENGINE_GENERATION
@@ -366,6 +370,23 @@ function spendReconnectReset(st: { kicks: number; lastResetAt?: number }): boole
   if (Date.now() - (st.lastResetAt ?? 0) < RESET_SPACING_MS) return false
   st.lastResetAt = Date.now()
   return true
+}
+
+/** MANUAL RETRY = NEW EPISODE (2026-12): a user clicking "Retry the fetch
+ *  engine" (agent-office banner / farm button) re-starts the engine through
+ *  the route, which calls this — the watchdog's kick budget is reset so the
+ *  run gets its 2 automatic re-kicks back for any FUTURE stall. A user
+ *  action is explicit intent; the budget only ever guarded against silent
+ *  infinite re-kick loops. */
+export function resetImageEngineWatchdog(autopilotId: string): void {
+  const st = watchState.get(autopilotId)
+  if (st) {
+    st.kicks = 0
+    st.lastCompleted = -1 // force a progress reset — the next tick re-baselines
+    st.lastProgressAt = Date.now()
+    watchState.set(autopilotId, st)
+    log(`watchdog budget reset for ${autopilotId} (manual retry — new stall episode).`)
+  }
 }
 
 async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> {

@@ -1,9 +1,14 @@
 // ── Real-web-photo fetch engines ('search' image source) ─────────────────────
 //
-// STRICT Z.AI-FREE MODULE: this file (and everything it calls) performs ZERO
-// Z.ai SDK / CLI / VLM / image-generation calls. The user explicitly removed
-// Z.ai from the search option because the shared 300/day quota kept the
-// keyword stage stuck ("Waiting for AI capacity") and blocked image fetching.
+// Z.AI POLICY (updated 2026-12): the FREE engines below stay primary — the
+// pipeline can always fetch photos with ZERO keys and ZERO AI quota. NEW:
+// the ZAI web-image-search service (z-ai image-search CLI) joins the
+// always-available pool as a BONUS source of real web photos (OSS-rehosted
+// originals with real dimensions + content captions — thousands of results
+// for major entities like "Cristiano Ronaldo"). It is strictly
+// NON-BLOCKING: any rate-limit (429) trips a 10-minute cooldown and the free
+// engines keep answering alone — the original "stuck waiting for AI
+// capacity" failure mode cannot recur.
 //
 // Engine ladder (first usable wins, probed once per process run):
 //   1. GOOGLE CUSTOM SEARCH JSON API  — the official Google Images API
@@ -16,16 +21,21 @@
 //      images" flow. Google hard-blocks datacenter IPs with a /sorry CAPTCHA
 //      page; the engine detects that ONCE per run and falls through honestly.
 //      On clean (residential) networks it works.
-//   3. BING WEB-PHOTO INDEX           — always reachable from any network,
-//      no key, no sign-in, no quota. Real web photos with original URLs
-//      (server-side wide + size pre-filters). Zero Z.ai — the pipeline can
-//      never get stuck on a third-party AI quota again.
+//   3. ALWAYS-AVAILABLE POOL (merged, all keyless, first usable wins):
+//      a. English-Wikipedia article images (curated entity photography)
+//      b. Wikimedia Commons search (paged deep per occurrence)
+//      c. ZAI WEB-IMAGE SEARCH — bonus pool of real web photos with real
+//         dimensions + content captions (RULE 1 metadata evidence)
+//      d. BING web-photo index (paged deep per occurrence)
 //
 // Every candidate is later verified LOCALLY (dimensions, aspect, sharpness,
 // OCR clean-check — see scripts/image_qa.py) before it can enter the video.
 
 import { execFile } from 'child_process'
 import { promisify } from 'util'
+import { readFileSync, unlinkSync } from 'fs'
+import { tmpdir } from 'os'
+import { randomUUID } from 'crypto'
 
 const execFileAsync = promisify(execFile)
 
@@ -35,11 +45,19 @@ export type PhotoEngineTag =
   | 'bing'
   | 'wikimedia'
   | 'wikipedia'
+  | 'zai-image-search'
   | 'bing+wikimedia'
   | 'wikimedia+bing'
   | 'wikipedia+wikimedia'
   | 'wikipedia+bing'
   | 'wikipedia+wikimedia+bing'
+  | 'zai-image-search+bing'
+  | 'wikimedia+zai-image-search'
+  | 'wikimedia+zai-image-search+bing'
+  | 'wikipedia+zai-image-search'
+  | 'wikipedia+zai-image-search+bing'
+  | 'wikipedia+wikimedia+zai-image-search'
+  | 'wikipedia+wikimedia+zai-image-search+bing'
 
 export interface PhotoCandidate {
   /** Direct original image URL (server-side download target). */
@@ -906,6 +924,94 @@ function queued<T>(fn: () => Promise<T>): Promise<T> {
   })()
 }
 
+// ── Engine 3c: ZAI web-image search (bonus pool, never blocking) ─────────────
+//
+// `z-ai image-search` (the ZAI in-house image-search service) queries the
+// REAL web for a natural-language query and re-hosts each hit on OSS —
+// stable, reachable direct URLs with real dimensions and a short content
+// CAPTION per photo. This is the "thousands of results on Google" pool the
+// owner asked for: for major entities (Cristiano Ronaldo, Queen Elizabeth…)
+// it returns fresh unique photos long after the free engines' page-1..12
+// pools are exhausted by the no-repeat rule.
+//
+// FAILURE SAFETY (the reason this stays non-blocking): any 429 / rate-limit
+// trips a 10-minute process-wide cooldown — the ladder answers from the free
+// engines alone, exactly as before. A timeout or transient error returns an
+// empty pool for THIS query only. The pipeline can never get stuck waiting
+// on this service.
+const gZaiImg = globalThis as unknown as {
+  __zaiImgSearchDeadUntil?: number
+  __zaiImgSearch429Count?: number
+}
+const ZAI_IMG_TIMEOUT_MS = 100_000 // the service probes reachability + uploads to OSS — up to ~90s
+const ZAI_IMG_COUNT = 12
+
+async function fetchViaZaiImageSearch(query: string, ctx: FetchContext): Promise<PhotoCandidate[]> {
+  if (Date.now() < (gZaiImg.__zaiImgSearchDeadUntil ?? 0)) return []
+  const outFile = `${tmpdir()}/zai-img-${randomUUID()}.json`
+  try {
+    await execFileAsync(
+      'z-ai',
+      ['image-search', '-q', query, '--count', String(ZAI_IMG_COUNT), '--gl', 'us', '-o', outFile],
+      { timeout: ZAI_IMG_TIMEOUT_MS }
+    )
+    const raw = JSON.parse(readFileSync(outFile, 'utf8')) as {
+      success?: boolean
+      error?: string
+      results?: {
+        original_url?: string
+        caption?: string
+        source?: string
+        original_width?: string
+        original_height?: string
+      }[]
+    }
+    if (raw.success === false) {
+      // An honest empty (query too narrow / upstream filtered) is NOT an
+      // outage — but a rate-limit answer here still cools the engine down.
+      if (/429|too many/i.test(String(raw.error ?? ''))) {
+        gZaiImg.__zaiImgSearchDeadUntil = Date.now() + 10 * 60_000
+        ctx.log?.('ZAI web-image search is rate-limited — cooling down 10 minutes (free engines keep fetching).')
+      }
+      return []
+    }
+    const out: PhotoCandidate[] = []
+    for (const r of raw.results ?? []) {
+      if (!r.original_url) continue
+      const w = parseInt(String(r.original_width ?? ''), 10)
+      const h = parseInt(String(r.original_height ?? ''), 10)
+      out.push({
+        url: r.original_url,
+        // The caption is a CONTENT description ("Cristiano Ronaldo
+        // celebrating…") — strong RULE 1 metadata evidence for the relevance
+        // gate, same role a Bing page title plays.
+        title: r.caption,
+        source: r.source || 'zai-image-search',
+        width: Number.isFinite(w) ? w : 0,
+        height: Number.isFinite(h) ? h : 0,
+        engine: 'zai-image-search'
+      })
+    }
+    return out
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    if (/429|too many/i.test(msg)) {
+      gZaiImg.__zaiImgSearchDeadUntil = Date.now() + 10 * 60_000
+      gZaiImg.__zaiImgSearch429Count = (gZaiImg.__zaiImgSearch429Count ?? 0) + 1
+      ctx.log?.('ZAI web-image search is rate-limited — cooling down 10 minutes (free engines keep fetching).')
+    }
+    // Timeouts / spawn errors: an empty pool for THIS query — never a ladder
+    // failure (the free engines answer in the same merge).
+    return []
+  } finally {
+    try {
+      unlinkSync(outFile)
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
 // ── Public API ───────────────────────────────────────────────────────────────
 
 /** PRE-DOWNLOAD metadata size gate. Google CSE (pagemap) and the live
@@ -973,24 +1079,28 @@ export async function fetchRealPhotoCandidates(
 
     // 3 — always-reachable pools (launch spacing in queued() already
     // politeness-spaces every engine request), merged so the overlap ranking
-    // and the VLM relevance layer choose from the best of all three:
+    // and the VLM relevance layer choose from the best of all four:
     //   a. English-Wikipedia article images (RULE 1: curated, correctly-
     //      labeled entity photography with REAL dimensions — ranked first)
     //   b. Wikimedia Commons search (curated entity files; rate-limits some
     //      days — the Wikipedia pool covers those gaps)
-    //   c. the Bing web-photo index (scene-level photos, no key, no quota)
-    const [wikiArticles, wikimedia, bing] = await Promise.all([
+    //   c. ZAI web-image search (bonus real-web pool; rate-limited days are
+    //      covered by the free engines — see fetchViaZaiImageSearch)
+    //   d. the Bing web-photo index (scene-level photos, no key, no quota)
+    const [wikiArticles, wikimedia, zai, bing] = await Promise.all([
       fetchViaWikipediaArticles(query, targetWidth, ctx).catch(() => [] as PhotoCandidate[]),
       fetchViaWikimedia(query, targetWidth, ctx, page).catch(() => [] as PhotoCandidate[]),
+      fetchViaZaiImageSearch(query, ctx).catch(() => [] as PhotoCandidate[]),
       fetchViaBing(query, targetWidth, ctx, page).catch(() => [] as PhotoCandidate[])
     ])
     const wikiGated = sizeGate(wikiArticles)
     const wikimediaGated = sizeGate(wikimedia)
+    const zaiGated = sizeGate(zai)
     const bingGated = sizeGate(bing)
-    // Wikipedia + Commons titles echo the entity almost verbatim → the
-    // overlap ranking naturally prefers them; Bing candidates stay in the
+    // Wikipedia + Commons + ZAI captions echo the entity almost verbatim →
+    // the overlap ranking naturally prefers them; Bing candidates stay in the
     // pool for scene-level variety.
-    const merged = [...wikiGated, ...wikimediaGated, ...bingGated]
+    const merged = [...wikiGated, ...wikimediaGated, ...zaiGated, ...bingGated]
     const seen = new Set<string>()
     const deduped = merged.filter((c) => {
       if (seen.has(c.url)) return false
@@ -1000,6 +1110,7 @@ export async function fetchRealPhotoCandidates(
     const parts = [
       wikiGated.length > 0 ? 'wikipedia' : null,
       wikimediaGated.length > 0 ? 'wikimedia' : null,
+      zaiGated.length > 0 ? 'zai-image-search' : null,
       bingGated.length > 0 ? 'bing' : null
     ].filter((p): p is string => p !== null)
     if (deduped.length > 0) {

@@ -94,6 +94,14 @@ interface ImageJob {
   /** Prompt-gen progress (for the UI "Writing prompts (batch X/Y)" label). */
   promptBatchesTotal?: number
   promptBatchesDone?: number
+  /** Search mode: how many times the fetch engine has been (re)started for
+   *  this job. Each restart ROTATES the per-occurrence query-variant salt +
+   * deep-page offset (restartCount × 7), so a retry draws from FRESH
+   * sub-topic pools + deeper engine pages instead of re-hitting the exact
+   * queries that already failed (the 54→60→61 diminishing-returns pattern
+   * of the 2026-12 Ronaldo run). Persisted for the process lifetime —
+   * manual retries + watchdog re-kicks both bump it. */
+  restartCount?: number
   createdAt: number
   doneAt?: number
   error?: string
@@ -1364,6 +1372,16 @@ export function resetFlowSlotErrors(jobId: string): number {
   }
   if (n > 0) recomputeFlowCounters(job)
   return n
+}
+
+/** Bump (and return) the engine-restart counter for a search job — callers
+ *  seed their sweep salt with it so every restart searches DIFFERENT
+ *  sub-topic variants and deeper engine pages than the attempts before it. */
+export function bumpFlowJobRestartCount(jobId: string): number {
+  const job = jobs.get(jobId)
+  if (!job) return 0
+  job.restartCount = (job.restartCount ?? 0) + 1
+  return job.restartCount
 }
 
 /** Recompute the aggregate counters on an image job after slot changes. */
