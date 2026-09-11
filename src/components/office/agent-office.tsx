@@ -121,7 +121,9 @@ interface DeskState {
   detail: string | null
   progress: number | null
   voice: { done: number; total: number; duration?: number; chunks?: number } | null
-  images: { done: number; total: number; failed: number; slots: ImageSlotLive[] } | null
+  images:
+    | { done: number; total: number; failed: number; slots: ImageSlotLive[]; error?: string | null }
+    | null
   video: { progress: number; eta: number | null; stageLabel: string | null; duration?: number; mb?: number } | null
   publish: { status: PublishState['status']; title: string | null; scheduledAt: number | null; error: string | null } | null
   words: { original?: number; rewritten?: number } | null
@@ -282,7 +284,8 @@ function deriveDesks(snap: AutopilotSnapshot | null): DeskState[] {
               done: live.images.completed,
               total: live.images.total,
               failed: live.images.failed,
-              slots: live.images.slots
+              slots: live.images.slots,
+              error: live.images.error ?? null
             }
           : null,
       video:
@@ -505,11 +508,20 @@ function MonitorShell({
   )
 }
 
-function ScreenLabel({ children, color }: { children: React.ReactNode; color: string }) {
+function ScreenLabel({
+  children,
+  color,
+  title
+}: {
+  children: React.ReactNode
+  color: string
+  title?: string
+}) {
   return (
     <p
       className="absolute inset-x-0 bottom-0 truncate bg-black/40 px-2 py-[3px] text-[9.5px] font-medium tabular-nums"
       style={{ color }}
+      title={title}
     >
       {children}
     </p>
@@ -651,7 +663,13 @@ function ArtScreen({ desk }: { desk: DeskState }) {
 
 function FarmScreen({ desk }: { desk: DeskState }) {
   const c = desk.color
-  const working = desk.status === 'working'
+  // watcher-ping-2026-11
+// HONESTY FIX (the "stuck rendering in parallel" report): when the engine
+  // ended partial/paused, live.images.error is set — the farm must NOT keep
+  // animating "rendering in parallel" over a halted engine. A retry
+  // (startSearchAuto) clears the error and the live label returns.
+  const stallError = desk.images?.error ?? null
+  const working = desk.status === 'working' && !stallError
   const done = desk.status === 'done'
   const im = desk.images
   const total = im?.total ?? 0
@@ -719,9 +737,11 @@ function FarmScreen({ desk }: { desk: DeskState }) {
           </span>
         )}
       </div>
-      <ScreenLabel color={done ? '#34d399' : `${c}cc`}>
+      <ScreenLabel color={done ? '#34d399' : stallError ? '#f87171cc' : `${c}cc`} title={stallError ?? undefined}>
         {total > 0
-          ? `${completed}/${total} scenes${failed > 0 ? ` · ${failed} retry` : ''}${working ? ' · rendering in parallel' : done ? ' · all done' : ''}`
+          ? stallError
+            ? `${completed}/${total} scenes · paused — retry the fetch engine`
+            : `${completed}/${total} scenes${failed > 0 ? ` · ${failed} retry` : ''}${working ? ' · rendering in parallel' : done ? ' · all done' : ''}`
           : 'farm is idle'}
       </ScreenLabel>
     </MonitorShell>

@@ -741,6 +741,12 @@ export async function startSearchAuto(
   // Restart semantics: slots that failed earlier (usually transient upstream
   // hiccups) go back to pending — this run is an explicit retry request.
   const resetCount = resetFlowSlotErrors(job.live.images.jobId)
+  // A retry means the previous partial/error verdict is obsolete — clear the
+  // stale live.images.error so the office UI stops showing "paused" and
+  // honestly returns to "rendering in parallel" while the engine works.
+  if (job.live.images.error) {
+    job.live.images.error = undefined
+  }
 
   const run: SearchAutoRun = {
     autopilotId,
@@ -819,6 +825,51 @@ function hasGoogleCseCredentials(job: AutopilotJobInternal): boolean {
  *  zero-overlap hard reject, the candidates that REACH download are far more
  *  likely to pass QA — deep retry chains mostly re-downloaded garbage. */
 const CANDIDATE_ATTEMPTS = 3
+
+// ── PER-OCCURRENCE QUERY DIVERSITY (2026-11 fix for the "77/136 stuck" run) ──
+//
+// A documentary script anchors MOST of its slots to the SAME entity (a
+// 136-slot Queen-Elizabeth script: ~60 slots → "Queen Elizabeth II"). All of
+// those slots used to compact to the IDENTICAL engine query, so every one of
+// them drew from one ~40-photo pool — after the unique landscape photos were
+// claimed, the rest died as duplicates and the run stalled at a honest
+// 'partial' 77/136. The fix: the Nth slot about an entity searches a DIFFERENT
+// sub-topic ("… coronation", "… 1970s", "… state banquet", …), and the plain
+// entity query also pages DEEPER into the engines (Bing `first`, Commons
+// `gsroffset`) as N grows. Relevance is untouched: every variant KEEPS the
+// entity tokens, and the VLM/metadata layer still validates against the
+// slot's entity — diversity of SOURCE, not of subject.
+// watcher-ping-2 (2026-11 server-module reload probe)
+const ENTITY_VARIANTS = [
+  'portrait',
+  'ceremony',
+  'official visit',
+  'public appearance',
+  'meeting',
+  'speech',
+  'young',
+  'vintage',
+  'archive',
+  'press',
+  '1960s',
+  '1970s',
+  '1980s',
+  '1990s',
+  '2000s',
+  '2010s',
+  'documentary',
+  'receiving guests',
+  'state banquet',
+  'parade',
+  'crowd',
+  'stage',
+  'interview',
+  'rare',
+  'greeting',
+  'trooping',
+  'inauguration',
+  'celebration'
+]
 
 /** Fetch + save ONE slot — the zero-Z.ai ladder:
  *  1. PRIMARY keyword (the chunk's literal concrete subject — or its best
@@ -921,7 +972,40 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
     if (sceneW.trim().length >= 4) entityFallbacks.push(`${slotEntity} ${sceneW.trim()}`)
   }
 
+  // ── PER-OCCURRENCE DIVERSITY: how many EARLIER slots target this same
+  // entity? The Nth occurrence searches different sub-topics (and pages
+  // deeper on the plain entity query) so 60 slots about "Queen Elizabeth II"
+  // no longer all draw from one ~40-photo pool and die as duplicates at
+  // slot ~40. The sweep salt (run.autoRetries) rotates the variant pick so an
+  // automatic re-sweep tries FRESH sub-topics, not the same exhausted ones. ──
+  const normEnt = (s: string | undefined | null) => (s ?? '').trim().toLowerCase()
+  const entityList = imageJob.slotEntities ?? []
+  let occurrence = 0
+  for (let j = 0; j < slotIndex; j++) {
+    const ej = normEnt(entityList[j])
+    if (ej ? ej === normEnt(slotEntity) : normEnt(imageJob.prompts[j]) === normEnt(primary)) {
+      occurrence++
+    }
+  }
+  const sweepSalt = (run.autoRetries ?? 0) * 7
+  const variantA = ENTITY_VARIANTS[(occurrence + sweepSalt) % ENTITY_VARIANTS.length]
+  const variantB =
+    ENTITY_VARIANTS[(occurrence + sweepSalt + 11) % ENTITY_VARIANTS.length]
+  const entityVariants: string[] =
+    occurrence > 0 && slotEntity.length >= 3
+      ? [`${slotEntity} ${variantA}`, `${slotEntity} ${variantB}`]
+      : []
+  // Deeper ENGINE pages for the plain-entity query as occurrences pile up
+  // (Bing `first`, Commons `gsroffset` — see fetchRealPhotoCandidates). The
+  // ×3 spread sends consecutive same-entity slots to DIFFERENT depths (page
+  // 1–10 of a major entity's Commons search is thousands of files; pages 5+
+  // measured full of fresh high-res landscape photos after pages 1–4 were
+  // exhausted by the first ~80 slots).
+  const plainEntityKey = compactQueryForEngine(slotEntity)
+  const plainEntityPage = 1 + ((occurrence * 3 + sweepSalt) % 10)
+
   const queries = [
+    ...entityVariants,
     ...charQueries,
     primary,
     alternate,
@@ -937,10 +1021,11 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   // spends the 3 attempts on FRESH candidates instead (9 unique candidates
   // across the 3-query ladder, vs re-trying the same top 3).
   const slotTriedUrls = new Set<string>()
-  // AUDIT fix (B4): ladder steps whose COMPACTED engine query equals an
-  // already-tried step are skipped — the old "alternate/broadened" retries
-  // frequently compacted to the identical query, re-fetching the same empty
-  // result via the cache (zero ladder diversity, measured 0.0s failures).
+  // AUDIT fix (B4): ladder steps whose COMPACTED engine query (incl. the
+  // engine page) equals an already-tried step are skipped — the old
+  // "alternate/broadened" retries frequently compacted to the identical
+  // query, re-fetching the same empty result via the cache (zero ladder
+  // diversity, measured 0.0s failures).
   const slotTriedEngineQueries = new Set<string>()
 
   for (const query of queries) {
@@ -952,19 +1037,21 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       // long descriptive phrases — compact the keyword for the ENGINE call
       // and use the same compacted tokens for overlap ranking.
       const engineQuery = compactQueryForEngine(query)
-      if (slotTriedEngineQueries.has(engineQuery)) {
+      // Deeper page ONLY when this step IS the plain entity query (variants
+      // are diverse on their own — no pagination needed there).
+      const enginePage = engineQuery === plainEntityKey ? plainEntityPage : 1
+      const engineQueryKey = enginePage > 1 ? `${engineQuery}#p${enginePage}` : engineQuery
+      if (slotTriedEngineQueries.has(engineQueryKey)) {
         // identical engine query as an earlier ladder step — the cache would
         // return the same result; spend this slot's time on real diversity.
         continue
       }
-      slotTriedEngineQueries.add(engineQuery)
-      // SPEED + AUDIT fix (B12): cache candidates per unique engineQuery.
+      slotTriedEngineQueries.add(engineQueryKey)
+      // SPEED + AUDIT fix (B12): cache candidates per unique engineQuery
+      // (page included in the key — page 3 of "queen elizabeth ii" is a
+      // DIFFERENT result set than page 1).
       // Successful fetches cache for the run's lifetime. EMPTY results used
-      // to cache for a flat 60s — with every engine failing, each 60s window
-      // re-fetched every distinct failing engineQuery across slots (wasted
-      // requests holding the 3-permit engine gate). The negative TTL now
-      // ESCALATES with the streak: 60s → 5min → 15min.
-      const cached = run.queryCache.get(engineQuery)
+      const cached = run.queryCache.get(engineQueryKey)
       let fetched: FetchResult | null = null
       if (cached) {
         if (cached.fetched.candidates.length > 0) {
@@ -978,9 +1065,10 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       if (!fetched) {
         fetched = await fetchRealPhotoCandidates(engineQuery, {
           targetWidth: imageJob.targetWidth ?? 1920,
-          ctx: fetchCtx
+          ctx: fetchCtx,
+          page: enginePage
         })
-        run.queryCache.set(engineQuery, {
+        run.queryCache.set(engineQueryKey, {
           fetched,
           cachedAt: Date.now(),
           emptyStreak:
@@ -1306,18 +1394,20 @@ async function worker(run: SearchAutoRun): Promise<void> {
       await Promise.all(pool)
 
       // ── RULE 1/NO-REPEAT — bounded auto re-sweep: when slots FAILED (not
-      // merely pending), one automatic second pass re-tries them with fresh
-      // candidates (the candidate ladder + relevance layer get another
-      // chance; completed images are never touched). After that the engine
-      // settles into the honest 'partial' state — the same image is never
-      // repeated across slots and nothing is stretched.
+      // merely pending), up to TWO automatic passes re-try them — and the
+      // sweep salt (run.autoRetries) rotates the per-occurrence query
+      // VARIANTS, so each re-sweep searches FRESH sub-topics for repeated
+      // entities instead of re-hitting the same exhausted photo pool
+      // (completed images are never touched). After that the engine settles
+      // into the honest 'partial' state — the same image is never repeated
+      // across slots and nothing is stretched.
       const after = getFlowImageJob(run.imageJobId)
       const stillPending = after?.slots.filter((s) => s.status === 'pending').length ?? 0
       const failedNow = after?.slots.filter((s) => s.status === 'error').length ?? 0
       if (
         stillPending === 0 &&
         failedNow > 0 &&
-        run.autoRetries < 1 &&
+        run.autoRetries < 2 &&
         !run.stopRequested
       ) {
         run.autoRetries++
@@ -1325,7 +1415,7 @@ async function worker(run: SearchAutoRun): Promise<void> {
         if (retried > 0) {
           log(
             run,
-            `Auto re-sweep — ${retried} failed slot(s) get one more pass with fresh candidates (completed images are kept, nothing repeats).`
+            `Auto re-sweep #${run.autoRetries} — ${retried} failed slot(s) get another pass with fresh sub-topic queries for repeated entities (completed images are kept, nothing repeats).`
           )
           continue
         }

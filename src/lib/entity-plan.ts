@@ -393,6 +393,30 @@ const gVlm = globalThis as unknown as {
 }
 const vlmCache: Map<string, RelevanceVerdict> = (gVlm.__vlmRelevanceCache ??= new Map())
 const vlmGate = (gVlm.__vlmRelevanceQueue ??= [])
+
+// ── VLM 429 COOLDOWN (2026-11): the relevance VLM is a shared quota — during
+// a rate-limit storm EVERY relevance check still paid a full round-trip to
+// fail (log spam + slot latency, live-observed: "API request failed with
+// status 429" for minutes on end). Three consecutive 429s open a 5-minute
+// cooldown: checks short-circuit to via:'unavailable' (the caller's strict
+// metadata fallback stays the gate — RULE 1 never weakens), and the first
+// check after the window re-probes the VLM for real. ──
+const gVlmHealth = globalThis as unknown as { __vlm429Streak?: number; __vlm429Until?: number }
+function vlmCooldownActive(): boolean {
+  return Date.now() < (gVlmHealth.__vlm429Until ?? 0)
+}
+function noteVlmOutcome(errText: string | null): void {
+  if (errText && /429|too many requests/i.test(errText)) {
+    gVlmHealth.__vlm429Streak = (gVlmHealth.__vlm429Streak ?? 0) + 1
+    if ((gVlmHealth.__vlm429Streak ?? 0) >= 3) {
+      gVlmHealth.__vlm429Until = Date.now() + 5 * 60_000
+      gVlmHealth.__vlm429Streak = 0
+    }
+  } else if (!errText) {
+    gVlmHealth.__vlm429Streak = 0
+    gVlmHealth.__vlm429Until = 0
+  }
+}
 const VLM_MAX_CONCURRENT = 2
 const VLM_TIMEOUT_MS = 30_000
 const VLM_CACHE_MAX = 600
@@ -434,6 +458,11 @@ export async function verifyImageRelevance(args: {
   const cacheKey = `${args.ahash ?? ''}:${args.entity.toLowerCase()}`
   const cached = vlmCache.get(cacheKey)
   if (cached) return cached
+  // Rate-limit cooldown → straight to the caller's metadata fallback. Do NOT
+  // cache this verdict (the VLM may be back any minute).
+  if (vlmCooldownActive()) {
+    return { relevant: false, via: 'unavailable', reason: 'VLM rate-limited (cooldown — metadata gate applies)', confidence: 0 }
+  }
 
   let verdict: RelevanceVerdict
   try {
@@ -471,6 +500,7 @@ export async function verifyImageRelevance(args: {
         reason: typeof parsed.reason === 'string' ? parsed.reason.slice(0, 120) : '',
         confidence: Math.max(0, Math.min(1, Number(parsed.confidence) || 0))
       }
+      noteVlmOutcome(null) // a real answer resets the 429 streak
     } else {
       verdict = { relevant: false, via: 'unavailable', reason: 'VLM returned no JSON', confidence: 0 }
     }
@@ -481,6 +511,10 @@ export async function verifyImageRelevance(args: {
       reason: err instanceof Error ? err.message.slice(0, 120) : 'VLM unavailable',
       confidence: 0
     }
+    noteVlmOutcome(verdict.reason) // 429s advance the cooldown circuit
+    // Transient unavailability must not poison the per-image cache — a
+    // re-tried slot after the quota recovers deserves a REAL VLM look.
+    return verdict
   }
 
   if (vlmCache.size > VLM_CACHE_MAX) vlmCache.clear()

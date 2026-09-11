@@ -683,6 +683,7 @@ async function runAutopilot(job: AutopilotJobInternal, transcript: string): Prom
   }
 }
 
+// (2026-11) trace gen bump — force module re-eval
 // ── Re-drive support (recovery scheduler) ───────────────────────────────────
 
 /** Reset a revived run for a FULL re-drive: stages back to pending (with the

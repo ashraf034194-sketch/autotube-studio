@@ -513,15 +513,20 @@ function noteEngineSuccess(): void {
 async function fetchViaBing(
   query: string,
   targetWidth: number,
-  ctx: FetchContext
+  ctx: FetchContext,
+  page = 1
 ): Promise<PhotoCandidate[]> {
   const sizeFilter =
     targetWidth >= 3840
       ? 'filterui:imagesize-wallpaper' // large bucket for 4K targets
       : 'filterui:imagesize-custom_1920_1080'
   const q = encodeURIComponent(query)
+  // PER-OCCURRENCE DIVERSITY: `first` pages deeper into the same query's
+  // result set (1 → 36 → 71 → …) — the Nth slot about the same entity gets
+  // page N, not the same page-1 photos every other slot already claimed.
+  const first = Math.max(1, (page - 1) * 35 + 1)
   const buildUrl = (withSizeFilter: boolean, page1 = true): string =>
-    `https://www.bing.com/images/async?q=${q}&first=${page1 ? 1 : 36}&count=35&mmasync=1` +
+    `https://www.bing.com/images/async?q=${q}&first=${page1 ? first : first + 35}&count=35&mmasync=1` +
     `&qft=+filterui:aspect-wide${withSizeFilter ? `+${sizeFilter}` : ''}`
   const headers = {
     'User-Agent': BROWSER_UA,
@@ -778,7 +783,8 @@ async function fetchViaWikipediaArticles(
 async function fetchViaWikimedia(
   query: string,
   targetWidth: number,
-  ctx: FetchContext
+  ctx: FetchContext,
+  page = 1
 ): Promise<PhotoCandidate[]> {
   const thumbWidth = Math.max(1600, Math.min(targetWidth, 2560))
   const params = new URLSearchParams({
@@ -788,6 +794,11 @@ async function fetchViaWikimedia(
     gsrsearch: `${query} filetype:bitmap`,
     gsrnamespace: '6',
     gsrlimit: '25',
+    // PER-OCCURRENCE DIVERSITY: page N of the same search returns the (N-1)*25
+    // onward files — a fresh photo pool for the Nth slot about this entity
+    // without changing the subject (Commons holds thousands of files for a
+    // major entity; page 1 was exhausted long before the 60th duplicate).
+    gsroffset: String(Math.max(0, (page - 1) * 25)),
     prop: 'imageinfo',
     iiprop: 'url|size|mime',
     iiurlwidth: String(thumbWidth)
@@ -923,10 +934,18 @@ export function passesMetadataSizeGate(c: PhotoCandidate, targetWidth: number): 
  *  undersized the ladder falls through to the next engine. */
 export async function fetchRealPhotoCandidates(
   query: string,
-  opts: { targetWidth?: number; ctx: FetchContext }
+  opts: { targetWidth?: number; ctx: FetchContext; page?: number }
 ): Promise<FetchResult> {
   const targetWidth = opts.targetWidth ?? 1920
   const ctx = opts.ctx
+  // Engine result-page index (1-based, clamped 1–12). Page N pages deeper
+  // into the SAME query's results (Bing `first`, Commons `gsroffset`) — used
+  // by search-auto's per-occurrence ladder so repeated entities draw from
+  // deep, fresh pools instead of the same page-1 photos. Commons plain
+  // searches hold THOUSANDS of files for a major entity — offsets 100–275
+  // (pages 5–12) were measured full of high-res landscape photos while page
+  // 1–4 was exhausted by the first ~80 slots.
+  const page = Math.max(1, Math.min(opts.page ?? 1, 12))
 
   return queued(async () => {
     const sizeGate = (cands: PhotoCandidate[]): PhotoCandidate[] => {
@@ -962,8 +981,8 @@ export async function fetchRealPhotoCandidates(
     //   c. the Bing web-photo index (scene-level photos, no key, no quota)
     const [wikiArticles, wikimedia, bing] = await Promise.all([
       fetchViaWikipediaArticles(query, targetWidth, ctx).catch(() => [] as PhotoCandidate[]),
-      fetchViaWikimedia(query, targetWidth, ctx).catch(() => [] as PhotoCandidate[]),
-      fetchViaBing(query, targetWidth, ctx).catch(() => [] as PhotoCandidate[])
+      fetchViaWikimedia(query, targetWidth, ctx, page).catch(() => [] as PhotoCandidate[]),
+      fetchViaBing(query, targetWidth, ctx, page).catch(() => [] as PhotoCandidate[])
     ])
     const wikiGated = sizeGate(wikiArticles)
     const wikimediaGated = sizeGate(wikimedia)

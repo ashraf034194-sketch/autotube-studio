@@ -1265,7 +1265,7 @@ export function getFlowImageJob(jobId: string): ImageJob | undefined {
 export function reviveImageJobFromRun(run: {
   id: string
   userId: string
-  settings: { imageSource: string; characterPrompt?: string }
+  settings: { imageSource: string; characterPrompt?: string; resolution?: string }
   live: { images: { jobId: string | null; prompts?: string[]; altPrompts?: string[]; slotEntities?: string[]; styleDna?: string | null; total: number; completed: number; failed: number; slots: Array<{ index: number; status: 'pending' | 'done' | 'error'; chunkText?: string; error?: string }> } }
 }): boolean {
   const jobId = run.live.images.jobId
@@ -1304,6 +1304,23 @@ export function reviveImageJobFromRun(run: {
     chunks: safeSlots.map((s) => ({ text: s.chunkText ?? '' })),
     characterPrompt: run.settings.characterPrompt,
     styleDna: run.live.images.styleDna ?? undefined,
+    // EXACT-TARGET FIX (2026-11, live-observed): the revived job previously
+    // lost targetWidth/targetHeight — every image saved after a restart
+    // landed at RAW size (1920×1275 etc.) instead of the normalized
+    // 1920×1080/3840×2160 16:9 crop. Derive the target from the run's
+    // resolution setting, exactly like job creation does.
+    targetWidth:
+      run.settings.imageSource === 'search'
+        ? run.settings.resolution === '4k'
+          ? 3840
+          : 1920
+        : undefined,
+    targetHeight:
+      run.settings.imageSource === 'search'
+        ? run.settings.resolution === '4k'
+          ? 2160
+          : 1080
+        : undefined,
     createdAt: Date.now(),
     currentLabel: `${run.live.images.completed}/${total} images received — resuming after the restart`
   }
@@ -1392,9 +1409,13 @@ export async function saveFlowImage(
   fs.writeFileSync(tmpPath, buf)
 
   // Search mode → exact-size cover-crop; Flow mode → native resolution.
+  // DEFENSIVE (2026-11): a search job that somehow lost its target (legacy
+  // revival path) still normalizes to Full HD — NEVER saves raw-size files
+  // into a search timeline (the exact-size guarantee is part of the stage
+  // contract: 1920×1080 or 3840×2160, always 16:9).
   const targetSize =
-    job.mode === 'search' && job.targetWidth && job.targetHeight
-      ? { w: job.targetWidth, h: job.targetHeight }
+    job.mode === 'search'
+      ? { w: job.targetWidth ?? 1920, h: job.targetHeight ?? 1080 }
       : null
   const ffArgs = ['-y', '-i', tmpPath]
   if (targetSize) {

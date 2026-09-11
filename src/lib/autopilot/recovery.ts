@@ -330,6 +330,27 @@ const watchState: Map<string, { lastCompleted: number; lastProgressAt: number; k
 
 const STALL_MS = 3 * 60 * 1000
 const MAX_AUTO_KICKS = 2
+// ── ENGINE GENERATION (2026-11): bumped whenever the photo engine's
+// CAPABILITIES change materially (gen 2 = per-occurrence query variants +
+// Bing/Commons result paging — the fix for repeated-entity scripts exhausting
+// one photo pool). On load with a HIGHER generation than the process last saw,
+// every stall budget resets ONCE: retries previously written off as futile
+// (duplicate-exhausted) are worth running again under the upgraded engine. ──
+const ENGINE_GENERATION = 2
+const gWatchGen = globalThis as unknown as { __imageEngineGen?: number }
+if ((gWatchGen.__imageEngineGen ?? 1) < ENGINE_GENERATION) {
+  gWatchGen.__imageEngineGen = ENGINE_GENERATION
+  let reset = 0
+  for (const st of watchState.values()) {
+    if (st.kicks > 0) {
+      st.kicks = 0
+      reset++
+    }
+  }
+  log(
+    `photo engine generation ${ENGINE_GENERATION} deployed — stall budgets reset${reset > 0 ? ` (${reset} run(s) get fresh retries)` : ''} (per-occurrence query variants + engine paging).`
+  )
+}
 /** Reconnect-reset spacing (feed-spam fix, live-observed 2026-09-09): the
  *  bridge kept answering loginState 'ready' while Google demanded login per
  *  generation, so the reset fired on EVERY 3-minute stall tick and the feed
@@ -364,6 +385,17 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
   }
   watchState.set(job.id, st)
   if (Date.now() - st.lastProgressAt < STALL_MS) return // not stalled long enough
+  // TEMP instrumentation (2026-11 watchdog trace): why does a stalled partial
+  // run not get re-kicked? Print the decision inputs once per stalled tick.
+  try {
+    const searchAutoMod = await import('@/lib/autopilot/search-auto')
+    const er = searchAutoMod.getSearchAutoRun(job.id)
+    log(
+      `watchdog trace ${job.id.slice(0, 8)}: stalled ${Math.round((Date.now() - st.lastProgressAt) / 1000)}s, completed=${completed}/${total}, kicks=${st.kicks}, engine=${er?.status ?? 'none'}`
+    )
+  } catch {
+    /* trace best-effort */
+  }
 
   // ── RECONNECT RESET (flow runs, before the budget gate): the engine died
   // waiting for the Google Flow session and the budget is spent → if the
@@ -507,18 +539,33 @@ async function kickStalledImageEngine(job: AutopilotJobInternal): Promise<void> 
     /* module load issue — fall through to the kick attempt */
   }
 
-  st.kicks++
   st.lastProgressAt = Date.now() // give the re-kick a fresh stall window
   watchState.set(job.id, st)
   const imageJobId = job.live?.images?.jobId
-  const pending = (job.live?.images?.slots ?? []).filter((s) => s.status === 'pending').length
-  if (!imageJobId || pending === 0) return
+  const slots = job.live?.images?.slots ?? []
+  const pending = slots.filter((s) => s.status === 'pending').length
+  // PARTIAL-RUN RE-KICK (2026-11): a search run that ended 'partial'
+  // (unique-photo exhaustion) holds ERROR slots but ZERO pending — the old
+  // gate returned early and such runs sat "rendering in parallel" forever
+  // with no engine attached. With per-occurrence query variants + engine
+  // paging a re-kick now draws from FRESH sub-topic pools, so failed slots
+  // are worth one more automatic attempt — startSearchAuto resets them to
+  // pending itself, and MAX_AUTO_KICKS (checked above) still bounds the
+  // total number of engine starts per stall episode.
+  if (!imageJobId || (pending === 0 && !slots.some((s) => s.status === 'error'))) return
   try {
     const searchAuto = await import('@/lib/autopilot/search-auto')
     const res = await searchAuto.startSearchAuto(job.id)
     if (res.ok) {
+      // KICK-BUDGET FAIRNESS (mirrors the flow path): ONLY a successful engine
+      // start consumes the budget. The old `st.kicks++` before the gate above
+      // burned the whole budget on no-op kicks that never started anything —
+      // a partial run with 0 pending slots spent its 2 kicks in 6 minutes and
+      // could never be re-kicked again, even after the engine was upgraded.
+      st.kicks++
+      watchState.set(job.id, st)
       log(
-        `watchdog re-kicked the photo engine for ${job.id} (${pending} slot(s) pending, kick #${st.kicks})${res.alreadyRunning ? ' — engine was already running' : ''}`
+        `watchdog re-kicked the photo engine for ${job.id} (${pending} pending + ${slots.length - pending - (slots.filter((s) => s.status === 'done').length)} failed slot(s), kick #${st.kicks})${res.alreadyRunning ? ' — engine was already running' : ''}`
       )
     } else {
       log(`watchdog could not re-kick the engine for ${job.id}: ${res.error ?? 'unknown'}`)
