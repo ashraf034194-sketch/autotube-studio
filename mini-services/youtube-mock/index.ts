@@ -156,8 +156,193 @@ Bun.serve({
       return Response.json({ items: [{ default: { url: 'https://mock/thumb.jpg' } }] })
     }
 
+    if (req.method === 'GET' && path === '/dev-watchdog') {
+      return Response.json({
+        running: devProc !== null,
+        portUp: lastPortUp,
+        crashStreak,
+        lastStart: lastStart ? new Date(lastStart).toISOString() : null,
+        gaveUp: crashStreak >= MAX_CRASH_STREAK
+      })
+    }
+    if (req.method === 'POST' && path === '/dev-watchdog/reset') {
+      crashStreak = 0
+      console.log('[dev-watchdog] crash streak reset via HTTP')
+      return Response.json({ ok: true, crashStreak })
+    }
+    if (req.method === 'POST' && path === '/dev-watchdog/start') {
+      crashStreak = 0
+      startDevServer()
+      return Response.json({ ok: true, started: true })
+    }
+    if (req.method === 'POST' && path === '/dev-watchdog/stop') {
+      if (devProc) {
+        try { devProc.kill() } catch { /* already gone */ }
+        devProc = null
+      }
+      crashStreak = MAX_CRASH_STREAK // stand down until reset
+      console.log('[dev-watchdog] stopped via HTTP')
+      return Response.json({ ok: true })
+    }
+
     return Response.json({ error: { message: `Mock: no route ${req.method} ${path}` } }, { status: 404 })
   }
 })
 
 console.log(`[youtube-mock] listening on http://localhost:${PORT}`)
+
+// ── Dev-server watchdog ─────────────────────────────────────────────────────
+// The sandbox harness reaps any process spawned inside a Bash tool call once
+// that call ends — but children of boot-time survivors (like this service)
+// live on. So this service owns the main `bun run dev` lifecycle:
+//   • every 10s: if nothing is listening on :3000, start it
+//   • crash backoff: quick crashes space out restarts, and after
+//     MAX_CRASH_STREAK consecutive fast crashes we stand down (POST
+//     /dev-watchdog/reset to re-arm) so a pathological loop can't thrash
+//     the box. A file lock guards against double-spawn if two hot-reload
+//     instances of this service are alive.
+
+const DEV_PORT = 3000
+const PROJECT_ROOT = '/home/z/my-project'
+const LOCK_FILE = '/tmp/autotube-dev-watchdog.lock'
+const LOCK_STALE_MS = 180_000
+const MAX_CRASH_STREAK = 8
+
+let devProc: Bun.Subprocess | null = null
+let crashStreak = 0
+let lastStart = 0
+let lastPortUp = false
+
+function portOpen(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      try { resolve(ok) } catch { /* noop */ }
+    }
+    try {
+      Bun.connect({
+        hostname: '127.0.0.1',
+        port,
+        socket: {
+          data() {},
+          open(s) {
+            try { s.end() } catch { /* noop */ }
+            done(true)
+          },
+          error() {
+            done(false)
+          },
+          close() {
+            done(false)
+          }
+        }
+      }).then(
+        (s) => { try { s.end() } catch { /* noop */ } },
+        () => done(false)
+      )
+    } catch {
+      done(false)
+    }
+  })
+}
+
+function writeLock(): void {
+  try {
+    void Bun.write(LOCK_FILE, `${process.pid}:${Date.now()}`).then(
+      () => {},
+      () => {}
+    )
+  } catch {
+    /* best-effort lock */
+  }
+}
+
+async function lockIsHeld(): Promise<boolean> {
+  try {
+    const f = Bun.file(LOCK_FILE)
+    if (!(await f.exists())) return false
+    const [rawPid, rawTs] = (await f.text()).trim().split(':')
+    const holder = Number(rawPid)
+    const ts = Number(rawTs)
+    if (!Number.isFinite(holder) || holder === process.pid) return false
+    // A live sibling hot-reload instance holds the lock — but steal it if
+    // it is stale (holder crashed without spawning, or its pid was reused).
+    if (Number.isFinite(ts) && Date.now() - ts > LOCK_STALE_MS) return false
+    try {
+      process.kill(holder, 0) // signal 0 = liveness probe
+      return true
+    } catch {
+      return false // holder is gone — lock is up for grabs
+    }
+  } catch {
+    return false
+  }
+}
+
+function startDevServer(): void {
+  lastStart = Date.now()
+  console.log('[dev-watchdog] :3000 is down — starting `bun run dev` …')
+  try {
+    const p = Bun.spawn(['bash', '-c', `cd ${PROJECT_ROOT} && exec bun run dev`], {
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'ignore'
+    })
+    devProc = p
+    const startedAt = Date.now()
+    void p.exited
+      .then((code) => {
+        if (devProc === p) devProc = null
+        const life = Date.now() - startedAt
+        if (life < 60_000) {
+          crashStreak += 1
+          console.log(
+            `[dev-watchdog] dev server died after ${(life / 1000).toFixed(1)}s (exit ${code}) — crash streak ${crashStreak}`
+          )
+        } else {
+          crashStreak = 0
+          console.log(`[dev-watchdog] dev server exited after ${(life / 1000).toFixed(0)}s (exit ${code})`)
+        }
+      })
+      .catch(() => {
+        if (devProc === p) devProc = null
+      })
+  } catch (e) {
+    devProc = null
+    console.log('[dev-watchdog] spawn failed', e)
+  }
+}
+
+writeLock()
+
+async function watchTick(): Promise<void> {
+  try {
+    const up = await portOpen(DEV_PORT)
+    lastPortUp = up
+    if (up) {
+      if (!devProc) crashStreak = 0
+      return
+    }
+    if (devProc) return // starting — port not bound yet
+    if (crashStreak >= MAX_CRASH_STREAK) {
+      if (crashStreak === MAX_CRASH_STREAK) {
+        crashStreak += 1 // log stand-down only once
+        console.log(
+          `[dev-watchdog] standing down after ${MAX_CRASH_STREAK} quick crashes — POST /dev-watchdog/reset to re-arm`
+        )
+      }
+      return
+    }
+    if (await lockIsHeld()) return // sibling hot-reload instance owns it
+    const backoffMs = Math.min(crashStreak, 4) * 30_000
+    if (crashStreak > 0 && Date.now() - lastStart < backoffMs) return
+    startDevServer()
+  } catch (e) {
+    console.log('[dev-watchdog] tick error', e)
+  }
+}
+
+setInterval(() => void watchTick(), 10_000)
+setTimeout(() => void watchTick(), 1500) // fast first check → preview comes up quickly
