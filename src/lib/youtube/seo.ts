@@ -3,13 +3,18 @@
 // One call turns the finished video's NARRATION SCRIPT into a complete,
 // upload-ready YouTube SEO pack:
 //
-//   • TITLE        ≤70 chars, curiosity + main keyword (CTR-optimized)
+//   • TITLE        ≤70 chars, curiosity + main keyword (CTR-optimized) —
+//                  the LLM proposes 5 DISTINCT candidates; the best one is
+//                  picked LOCALLY by scoreTitle() (never trust the LLM to
+//                  pick its own favorite)
 //   • DESCRIPTION  hook (first 2 lines = above-the-fold) + keyword-rich body +
 //                  ⏱ TIMESTAMPS chapters block (YouTube auto-chapters) +
 //                  subscribe CTA + hashtags
 //   • TAGS         15-20 broad+narrow+long-tail, ≤480 chars total
-//   • THUMBNAIL    3-6 word ALL-CAPS overlay text + a background image concept
-//                  for /api/youtube/thumbnail
+//   • THUMBNAIL    2-5 word ALL-CAPS overlay text + a background image concept
+//                  for /api/youtube/thumbnail + thumbnailCuriosity — the
+//                  visual question the thumbnail should create (feeds the V2
+//                  composite engine's curiosity angle)
 //
 // The LLM proposes CONTENT; this module owns the STRUCTURE — chapter
 // timestamps are computed locally from the real video duration (the LLM never
@@ -31,13 +36,20 @@ export interface SeoChapter {
 
 export interface YoutubeSeoPack {
   title: string
+  /** V2 (rule #29): every candidate title the LLM proposed — the LOCAL
+   *  scorer picked the winner; kept for transparency/telemetry. */
+  titleCandidates?: string[]
   description: string
   tags: string[] // total ≤480 chars
   hashtags: string[] // 3-5, no # prefix
   chapters: SeoChapter[]
   categoryId: string // YouTube category id
-  thumbnailText: string // 3-6 words, ALL CAPS
+  thumbnailText: string // 2-5 words, ALL CAPS
   thumbnailConcept: string // image-gen prompt for the background
+  /** V2 (rule #23): the visual question the thumbnail should create — the
+   *  CURIOSITY angle ("a young Ronaldo contrasted with the older one — how
+   *  did he get from there to here?"). Descriptive ≠ curiosity-driven. */
+  thumbnailCuriosity?: string
 }
 
 export interface SeoRequest {
@@ -194,15 +206,17 @@ ${req.primarySubject ? `- THE VIDEO'S MAIN SUBJECT: ${req.primarySubject} — th
 
 Return ONLY a valid JSON object (no markdown fences, no commentary) with EXACTLY these keys:
 {
-  "title": "≤70 characters. One irresistible line: main keyword + curiosity/power word. NO clickbait lies, NO ALL-CAPS screaming, no emoji spam (max 1 emoji allowed).",
+  "titles": ["5 DISTINCT candidate titles for this exact video: each ≤70 characters, each a DIFFERENT angle (curiosity gap, transformation, question, stakes, legacy). Each must contain the main keyword naturally where it fits. NO clickbait lies, NO ALL-CAPS screaming (max 1 emoji total). The system scores and picks the best one itself."],
+  "title": "≤70 characters — your single best title, repeated from the candidates above (kept for compatibility).",
   "hook": "1-2 sentences for the very top of the description — must contain the main keyword naturally and make the viewer want to watch. Above-the-fold text.",
   "body": "2-3 short paragraphs for the description: what the video covers (drawn from the ACTUAL script), naturally weaving in 6-10 relevant search keywords. Plain text, no markdown headers.",
   "tags": ["15-20 tags: mix of broad (e.g. documentary) + specific + long-tail keyword phrases from the script's real subject"],
   "hashtags": ["3-5 short hashtags without the # symbol, snake case words"],
   "chapters": ["6-8 SHORT chapter titles (3-6 words each) IN ORDER as the script actually unfolds, first must cover the intro"],
   "categoryId": "one of: 1 Film, 2 Autos, 10 Music, 15 Pets, 17 Sports, 19 Travel, 20 Gaming, 22 People, 23 Comedy, 24 Entertainment, 25 News, 26 Howto, 27 Education, 28 SciTech, 29 Nonprofit — give just the NUMBER",
-  "thumbnailText": "3-6 ALL-CAPS words for the thumbnail overlay — punchy, emotional, the video's core shock/curiosity. Not a sentence.",
-  "thumbnailConcept": "one vivid sentence describing a YouTube thumbnail BACKGROUND image: main subject of the video, dramatic lighting, high contrast, vibrant colors, cinematic composition. NO text in the image."
+  "thumbnailText": "2-5 ALL-CAPS words for the thumbnail overlay — punchy, emotional, the video's core shock/curiosity. Not a sentence. Must NOT just repeat the title's words — it adds a different angle.",
+  "thumbnailConcept": "one vivid sentence describing a YouTube thumbnail BACKGROUND image: main subject of the video, dramatic lighting, high contrast, vibrant colors, cinematic composition. NO text in the image.",
+  "thumbnailCuriosity": "one sentence describing the visual question/tension the thumbnail should create (e.g. 'a young Ronaldo contrasted with the older Ronaldo — how did he go from there to here?')"
 }
 
 NARRATION SCRIPT:
@@ -239,7 +253,11 @@ async function callLlmOnce(prompt: string, ownerUserId?: string): Promise<string
 
 function packFromJson(json: Record<string, unknown>, req: SeoRequest): YoutubeSeoPack {
   const durationSeconds = req.durationSeconds
-  const title = clampText(String(json.title ?? ''), TITLE_MAX)
+  // Req 28 — the LLM proposes 5 candidates; the LOCAL scoreTitle() picks the
+  // winner (never trust the LLM to rank its own output). The single "title"
+  // key is merged in as a 6th candidate for models that skip the array.
+  const candidates = cleanTitleCandidates(json.titles, json.title)
+  const title = candidates.length > 0 ? pickBestTitle(candidates, req) : ''
   const hook = clampText(String(json.hook ?? ''), 300)
   const body = clampMultiline(String(json.body ?? '').trim(), 2200)
   const tags = cleanTags(json.tags)
@@ -252,8 +270,19 @@ function packFromJson(json: Record<string, unknown>, req: SeoRequest): YoutubeSe
   const categoryId = VALID_CATEGORY_IDS.has(String(json.categoryId))
     ? String(json.categoryId)
     : '27'
-  const thumbnailText = clampText(String(json.thumbnailText ?? ''), 40)
+  let thumbnailText = clampText(String(json.thumbnailText ?? ''), 40)
   const thumbnailConcept = clampText(String(json.thumbnailConcept ?? ''), 400)
+  const thumbnailCuriosity = clampText(String(json.thumbnailCuriosity ?? ''), 300) || undefined
+
+  // Req 28 (title ≠ thumbnail): the overlay must ADD information, not repeat
+  // the title — rewrite it from curiosity/topic words when ≥60% overlaps.
+  const diversified = diversifyThumbnailText(title, thumbnailText, thumbnailCuriosity, req.topic)
+  if (diversified !== thumbnailText) {
+    console.log(
+      `[youtube-seo] req28: thumbnailText overlapped the title — rewrote "${thumbnailText}" → "${diversified}"`
+    )
+    thumbnailText = diversified
+  }
 
   const assembled: YoutubeSeoPack = {
     title,
@@ -263,9 +292,102 @@ function packFromJson(json: Record<string, unknown>, req: SeoRequest): YoutubeSe
     chapters,
     categoryId,
     thumbnailText,
-    thumbnailConcept
+    thumbnailConcept,
+    ...(thumbnailCuriosity ? { thumbnailCuriosity } : {})
   }
   return assembled
+}
+
+// ── title candidate selection (req 28) ─────────────────────────────────────
+
+/** Normalize the LLM's candidate pool: the "titles" array (5 candidates) plus
+ * the legacy single "title" key, clamped, de-duplicated, empties dropped. */
+function cleanTitleCandidates(rawTitles: unknown, rawSingle: unknown): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (v: unknown): void => {
+    if (typeof v !== 'string') return
+    const t = clampText(v, TITLE_MAX).replace(/\s+/g, ' ').trim()
+    if (t.length < 5) return
+    const key = t.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(t)
+  }
+  if (Array.isArray(rawTitles)) rawTitles.slice(0, 12).forEach(push)
+  push(rawSingle)
+  return out
+}
+
+/** Pick the best title LOCALLY: highest scoreTitle() wins; ties → shorter.
+ * (The LLM never ranks its own candidates — this side owns the pick.) */
+export function pickBestTitle(candidates: string[], req: SeoRequest): string {
+  let best = ''
+  let bestScore = -1
+  for (const c of candidates) {
+    const t = clampText(String(c ?? ''), TITLE_MAX).replace(/\s+/g, ' ').trim()
+    if (t.length < 5) continue
+    const s = scoreTitle(t, req)
+    if (s > bestScore || (s === bestScore && best && t.length < best.length)) {
+      best = t
+      bestScore = s
+    }
+  }
+  return best
+}
+
+// ── req 28 (title ≠ thumbnail) — the overlay must not repeat the title ───────
+
+const THUMB_OVERLAP_FRAC = 0.6
+
+function wordsOf(s: string): string[] {
+  return (s.toLowerCase().match(/[a-z0-9']+/g) ?? []).filter(Boolean)
+}
+
+/** Fraction of the thumbnail text's words that also appear in the title. */
+export function thumbnailTitleOverlap(title: string, thumbnailText: string): number {
+  const tw = wordsOf(thumbnailText)
+  if (tw.length === 0) return 0
+  const titleWords = new Set(wordsOf(title))
+  let shared = 0
+  for (const w of tw) if (titleWords.has(w)) shared++
+  return shared / tw.length
+}
+
+/** Req 28: if the thumbnail text shares ≥60% of its words with the chosen
+ * title (case-insensitive), rewrite it from up to 3 distinctive words found in
+ * the curiosity sentence / topic that the title does NOT use (ALL CAPS). The
+ * thumbnail must ADD a reason to click — not parrot the title. */
+export function diversifyThumbnailText(
+  title: string,
+  thumbnailText: string,
+  curiosity?: string,
+  topic?: string
+): string {
+  const original = (thumbnailText ?? '').replace(/\s+/g, ' ').trim()
+  if (thumbnailTitleOverlap(title, original) < THUMB_OVERLAP_FRAC) return original
+
+  const titleWords = new Set(wordsOf(title))
+  const pool: string[] = []
+  const seen = new Set<string>()
+  for (const source of [curiosity ?? '', topic ?? '', original]) {
+    for (const w of wordsOf(source)) {
+      if (
+        w.length >= 3 &&
+        !STOPWORDS.has(w) &&
+        !titleWords.has(w) &&
+        !seen.has(w) &&
+        w.length <= 14 // giant overlay words only
+      ) {
+        seen.add(w)
+        pool.push(w)
+      }
+    }
+    if (pool.length >= 3) break
+  }
+  if (pool.length === 0) return original // nothing distinctive available — keep honest
+  const rewritten = pool.slice(0, 3).join(' ').toUpperCase().slice(0, 40).trim()
+  return rewritten.length >= 3 ? rewritten : original
 }
 
 // ── local fallback (no LLM) — heuristic, always succeeds ─────────────────────
@@ -312,13 +434,22 @@ function localFallbackPack(req: SeoRequest): YoutubeSeoPack {
   const chapters = buildChapters(chapterLabels, req.durationSeconds)
 
   const hashtags = topWords.slice(0, 3).map((w) => w.slice(0, 24))
-  const thumbnailText = clampText(
+  const subjectish =
+    req.primarySubject?.trim() || req.topic?.trim() || topWords.slice(0, 2).join(' ') || 'this story'
+  const thumbnailCuriosity =
+    `The thumbnail should make the viewer ask: what is the untold side of ${subjectish} ` +
+    'that nobody shows — and what happened behind the scenes?'
+  let thumbnailText = clampText(
     (req.topic || topWords.slice(0, 3).join(' ') || 'watch this now').toUpperCase(),
     40
   )
   const thumbnailConcept =
     `Cinematic documentary photograph related to ${topWords.slice(0, 5).join(', ') || 'the story'}, ` +
     'dramatic golden-hour lighting, high contrast, vibrant colors, epic wide composition'
+
+  // Req 28 applies to the fallback too (a topic-derived title + topic-derived
+  // overlay text would otherwise be 100% identical words).
+  thumbnailText = diversifyThumbnailText(title, thumbnailText, thumbnailCuriosity, req.topic)
 
   return {
     title,
@@ -333,7 +464,8 @@ function localFallbackPack(req: SeoRequest): YoutubeSeoPack {
     chapters,
     categoryId: '27',
     thumbnailText,
-    thumbnailConcept
+    thumbnailConcept,
+    thumbnailCuriosity
   }
 }
 
@@ -455,7 +587,7 @@ function scoreThumbnail(pack: YoutubeSeoPack, req: SeoRequest): number {
   // SUBJECT RULE (#25): the thumbnail prioritizes the video's main subject.
   if (subject && (concept.includes(subject) || concept.includes(subject.split(/\s+/)[0]))) s += 35
   const textWords = pack.thumbnailText.trim().split(/\s+/).filter(Boolean)
-  if (textWords.length >= 2 && textWords.length <= 6) s += 15
+  if (textWords.length >= 2 && textWords.length <= 5) s += 15
   const letters = pack.thumbnailText.replace(/[^A-Za-z]/g, '')
   if (letters.length > 0 && (pack.thumbnailText.match(/[A-Z]/g)?.length ?? 0) === letters.length) s += 5
   if (/high contrast|contrast|dramatic|vibrant|bold/i.test(concept)) s += 15

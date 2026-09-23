@@ -202,6 +202,10 @@ interface PostBody {
   audioBase64?: string
   audioDuration?: number
   mimeType?: string
+  // V2 DOCUMENTARY ENGINE — the run's persistent primary subject
+  // (PRIMARY_SUBJECT_PROFILE). Anchors scene-directed B-roll queries so the
+  // main character dominates images AND clips.
+  primarySubject?: string
   // Phase 5A — music:
   musicSource?: 'library' | 'upload' | 'none'
   musicTrack?: string
@@ -590,6 +594,9 @@ export async function POST(req: NextRequest) {
   // Phase 6 P4 — resolution is a pure user-choice (no LLM dependency, no
   // fail-soft needed). Default to '1080p' when the body field is missing.
   const resolution = body.resolution === '4k' ? '4k' : '1080p'
+  // V2 — the run's persistent primary subject (scene-director anchor).
+  const primarySubject =
+    typeof body.primarySubject === 'string' ? body.primarySubject.trim().slice(0, 80) || undefined : undefined
   const job = createVideoJob({
     imageJobId: body.imageJobId,
     imageCount: body.imageCount as number,
@@ -612,7 +619,8 @@ export async function POST(req: NextRequest) {
     textHighlights: highlights,
     outroEnabled: effectiveOutroEnabled,
     outroCtaText: outroCtaText ?? undefined,
-    resolution
+    resolution,
+    primarySubject
   })
 
   const jobDir = path.join(VIDEO_DIR_ROOT, job.id)
@@ -673,7 +681,8 @@ export async function POST(req: NextRequest) {
     textHighlights: highlights,
     outroEnabled: effectiveOutroEnabled,
     outroCtaText: outroCtaText ?? undefined,
-    resolution
+    resolution,
+    primarySubject
   })
 
   const snap = snapshotJob(job)

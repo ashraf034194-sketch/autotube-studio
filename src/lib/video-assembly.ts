@@ -15,8 +15,15 @@ import {
   validateTimelinePlan,
   MAX_IMAGE_SEGMENT_SECONDS,
   type TimelinePlan,
-  type TimelineSegment
+  type TimelineSegment,
+  type TimelineScene
 } from '@/lib/video/timeline'
+import {
+  directScenes,
+  slotSfxWindows,
+  type SceneDirection,
+  type SfxWindow
+} from '@/lib/video/scene-director'
 
 const execFileAsync = promisify(execFile)
 
@@ -611,6 +618,13 @@ export interface VideoJob {
    *  validateTimelinePlan BEFORE any encode started. Persisted to
    *  <jobDir>/timeline.json and exposed in the job snapshot (tests read it). */
   timeline?: TimelinePlan
+  /** V2 SCENE DIRECTION — the SCENE_VISUAL_PLAN summary the edit followed
+   *  (scenes, emotions, transitions, sound design). Human-readable lines
+   *  surfaced in the snapshot for telemetry + the office UI. */
+  editSummary?: string[]
+  /** V2 SOUND DESIGN — the ambience windows actually mixed into the video
+   *  (Level 2: above the music bed, under the narration, ducked by it). */
+  sfxApplied?: string[]
   /** Phase 6 P4 — output resolution. Default '1080p'. '4k' = 3840×2160. */
   resolution?: OutputResolution
   /** Phase 6 P4 — measured output width (ffprobe-verified, for UI display). */
@@ -1443,6 +1457,13 @@ export interface AssembleParams {
    * pipeline keeps each step memory-bounded so 4K won't OOM.
    */
   resolution?: OutputResolution
+  /**
+   * V2 DOCUMENTARY ENGINE — the video's persistent PRIMARY subject (V1
+   * PRIMARY_SUBJECT_PROFILE, mirrored from the image pipeline). Anchors the
+   * scene director's B-roll queries so the main character stays visually
+   * dominant across images AND clips (V2 requirement #7).
+   */
+  primarySubject?: string
 }
 
 function getImagePath(imageJobId: string, index: number): string {
@@ -2033,7 +2054,11 @@ async function muxFinalAudio(
   musicPath: string | null | undefined,
   audioDelay: number,
   outroDuration: number,
-  onProgress?: (secondsEncoded: number) => void
+  onProgress?: (secondsEncoded: number) => void,
+  /** V2 SOUND DESIGN (requirement #16): procedural ambience windows, Level 2
+   *  (above the music bed, under the narration, sidechain-ducked by the
+   *  voice). At most 2 windows; empty = no ambience. */
+  sfx?: SfxWindow[]
 ): Promise<void> {
   // ── Measure (rule #15: adaptive, never one blind fixed number) ──
   const ducking = await computeMusicDucking(audioPath, musicPath)
@@ -2058,7 +2083,8 @@ async function muxFinalAudio(
       musicPath,
       audioDelay,
       outroDuration,
-      bedGain
+      bedGain,
+      sfx
     )
     await runFFmpeg(args, onProgress)
 
@@ -2124,7 +2150,45 @@ async function muxFinalAudio(
  * the full bed). The `-t` flag is extended to `audioDuration + audioDelay` so
  * the muxed output covers the title card + the full voiceover.
  */
-function buildConcatArgs(
+/** V2 SOUND DESIGN — one lavfi input + shaping chain per ambience window
+ *  (requirement #16). Procedural, zero-asset, always available: brown noise
+ *  low-passed + tremolo = stadium crowd murmur; white noise band-passed =
+ *  rain; pink noise slow-tremolo = wind. Levels sit ABOVE the music bed but
+ *  UNDER the narration, and the voice sidechain-duck them like the music
+ *  (audio priority rules #17-18). */
+function sfxLavfiInput(kind: SfxWindow['kind'], durationSec: number): string {
+  const d = Math.max(2, durationSec).toFixed(3)
+  switch (kind) {
+    case 'crowd':
+      return `anoisesrc=color=brown:amplitude=0.5:d=${d}`
+    case 'rain':
+      return `anoisesrc=color=white:amplitude=0.25:d=${d}`
+    case 'wind':
+      return `anoisesrc=color=pink:amplitude=0.4:d=${d}`
+    default:
+      return `anoisesrc=color=pink:amplitude=0.3:d=${d}`
+  }
+}
+
+function sfxShaping(kind: SfxWindow['kind']): string {
+  switch (kind) {
+    case 'crowd':
+      return 'lowpass=f=500,tremolo=f=0.4:d=0.3'
+    case 'rain':
+      return 'highpass=f=800,lowpass=f=5000'
+    case 'wind':
+      return 'lowpass=f=400,tremolo=f=0.15:d=0.5'
+    default:
+      return 'lowpass=f=600'
+  }
+}
+
+/** Base gain of an ambience bed (dB) — above the music bed (voice −12 dB),
+ *  under the narration, further sidechain-ducked by the voice (~8-12 dB more
+ *  while the narrator speaks). */
+const SFX_BASE_GAIN_DB = -24
+
+export function buildConcatArgs(
   listPath: string,
   audioPath: string,
   outPath: string,
@@ -2134,14 +2198,17 @@ function buildConcatArgs(
   outroDuration: number = 0,
   /** Measured music bed gain in dB (computeMusicDucking). Null/undefined →
    *  a safe −12 dB default. */
-  musicGainDb?: number | null
+  musicGainDb?: number | null,
+  /** V2 procedural ambience windows (at most 2, pre-clamped by the caller). */
+  sfx?: SfxWindow[]
 ): string[] {
+  const sfxList = (sfx ?? []).filter((w) => w.kind !== 'none' && w.endSec - w.startSec >= 2).slice(0, 2)
   const baseArgs = [
     '-y', '-hide_banner',
     '-f', 'concat',
     '-safe', '0',
     '-i', listPath,    // input 0: video clips (concatenated)
-    '-i', audioPath     // input 1: voiceover
+    '-i', audioPath    // input 1: voiceover
   ]
 
   // Phase 6 P3 — when the outro is enabled, we use a slightly longer fade-out
@@ -2165,6 +2232,11 @@ function buildConcatArgs(
     // is omitted because the looped music is infinite; when outro is off, we
     // keep `-shortest` as a safety cap).
     baseArgs.push('-stream_loop', '-1', '-i', musicPath)
+    // Ambience inputs 3+ (lavfi) — AFTER music so the graph indices stay
+    // stable (0=video, 1=voice, 2=music, 3..=ambience).
+    for (const w of sfxList) {
+      baseArgs.push('-f', 'lavfi', '-i', sfxLavfiInput(w.kind, totalDuration))
+    }
 
     // Build the audio filter graph (narration-dominant mix — rules #13-16).
     //
@@ -2217,10 +2289,11 @@ function buildConcatArgs(
     // ends exactly at totalDuration, so amix duration=first bounds the mix to
     // the full video length; the padded tail is real silence, never speech.
     chainParts.push(`apad=whole_dur=${totalDuration.toFixed(3)}`)
-    // asplit=2 clones the (delayed+padded) voice into [v1] (sidechain key)
+    // asplit clones the (delayed+padded) voice into [v1] (sidechain key)
     // + [v2] (mix input) — FFmpeg auto-clones INPUT pads but NOT filter
     // outputs, so we need the explicit asplit before referencing [v1]/[v2].
-    chainParts.push('asplit=2[v1][v2]')
+    // V2 SFX: a third clone [v3] keys the ambience compressor.
+    chainParts.push(sfxList.length > 0 ? 'asplit=3[v1][v2][v3]' : 'asplit=2[v1][v2]')
     const filters: string[] = [
       `[1:a]${chainParts.join(',')}`,
       // Music (2:a): measured bed gain first (its own labeled pad — the
@@ -2230,15 +2303,46 @@ function buildConcatArgs(
       // the narrator) → tail fade. The voice never passes through afade, so
       // the final spoken words are never attenuated.
       `[2:a]volume=${bedGain}dB[bgm]`,
-      `[bgm][v1]sidechaincompress=threshold=0.05:ratio=6:attack=0.02:release=0.4:makeup=1,afade=t=out:st=${fadeOutStart}:d=${fadeOutDuration}[duck]`,
-      // Mix voice + faded ducked music at their set levels (weights 1 1 —
-      // the measured bed gain above owns the music level), then a −1 dBFS
-      // look-ahead limiter so the summed output can never clip.
-      // duration=first = end the mix when the FIRST input (the padded voice)
-      // ends — at totalDuration, so the music rides through the tail and ends
-      // with the -t cap exactly where its fade completes.
-      `[v2][duck]amix=inputs=2:duration=first:weights=1 1:normalize=0,alimiter=level_in=1:level_out=1:limit=0.891:attack=5:release=50:level=disabled[aout]`
+      `[bgm][v1]sidechaincompress=threshold=0.05:ratio=6:attack=0.02:release=0.4:makeup=1,afade=t=out:st=${fadeOutStart}:d=${fadeOutDuration}[duck]`
     ]
+    // V2 SOUND DESIGN: shape each ambience to its scene window, then duck it
+    // under the narration with the voice as the sidechain key (Level 2 —
+    // above the music bed, always under the narrator). The final mix gains a
+    // third amix input; duration=first (the padded voice) still bounds it.
+    let mixInputs = '[v2][duck]'
+    let mixCount = 2
+    if (sfxList.length > 0) {
+      let fxBuffers: string[] = []
+      sfxList.forEach((w, wi) => {
+        const inIdx = 3 + wi // inputs 3.. follow music
+        const winLen = Math.max(2, w.endSec - w.startSec)
+        const fadeD = Math.min(1.5, winLen / 4)
+        filters.push(
+          `[${inIdx}:a]${sfxShaping(w.kind)},volume=${SFX_BASE_GAIN_DB}dB,` +
+            `atrim=start=${Math.max(0, w.startSec).toFixed(3)}:end=${Math.min(totalDuration, w.endSec).toFixed(3)},` +
+            `asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeD.toFixed(2)},afade=t=out:st=${Math.max(0, winLen - fadeD).toFixed(2)}:d=${fadeD.toFixed(2)}[fx${wi}]`
+        )
+        fxBuffers.push(`[fx${wi}]`)
+      })
+      if (fxBuffers.length === 2) {
+        filters.push(`${fxBuffers[0]}${fxBuffers[1]}amix=inputs=2:duration=shortest:dropout_transition=0:weights=1 1:normalize=0[fxmix]`)
+        fxBuffers = ['[fxmix]']
+      }
+      filters.push(
+        `${fxBuffers[0]}[v3]sidechaincompress=threshold=0.03:ratio=8:attack=0.01:release=0.3:makeup=1[sfxduck]`
+      )
+      mixInputs = '[v2][duck][sfxduck]'
+      mixCount = 3
+    }
+    // Mix voice + faded ducked music (+ ducked ambience) at their set levels
+    // (weights 1 — the measured bed gain above owns the music level), then a
+    // −1 dBFS look-ahead limiter so the summed output can never clip.
+    // duration=first = end the mix when the FIRST input (the padded voice)
+    // ends — at totalDuration, so the music rides through the tail and ends
+    // with the -t cap exactly where its fade completes.
+    filters.push(
+      `${mixInputs}amix=inputs=${mixCount}:duration=first:weights=${Array(mixCount).fill(1).join(' ')}:normalize=0,alimiter=level_in=1:level_out=1:limit=0.891:attack=5:release=50:level=disabled[aout]`
+    )
     const filterComplex = filters.join(';')
 
     baseArgs.push(
@@ -2258,8 +2362,56 @@ function buildConcatArgs(
       outPath
     )
   } else {
-    // No music — voiceover is the only audio.
-    if (needsVoiceChain) {
+    // No music — voiceover (+ V2 ambience) is the audio. Ambience inputs are
+    // 2+ here (0=video, 1=voice, 2..=ambience — no music input exists).
+    for (const w of sfxList) {
+      baseArgs.push('-f', 'lavfi', '-i', sfxLavfiInput(w.kind, totalDuration))
+    }
+    if (sfxList.length > 0) {
+      // V2 SOUND DESIGN without music: the ambience still ducks under the
+      // narration (voice sidechain), and the same limiter protects the mix.
+      const delayMs = Math.round(audioDelay * 1000)
+      const voiceParts: string[] = []
+      if (needsDelay) voiceParts.push(`adelay=${delayMs}|${delayMs}`)
+      voiceParts.push(`apad=whole_dur=${totalDuration.toFixed(3)}`)
+      voiceParts.push('asplit=2[v1][v2]')
+      const filters: string[] = [`[1:a]${voiceParts.join(',')}`]
+      const fxBuffers: string[] = []
+      sfxList.forEach((w, wi) => {
+        const inIdx = 2 + wi // music is absent; ambience starts at input 2
+        const winLen = Math.max(2, w.endSec - w.startSec)
+        const fadeD = Math.min(1.5, winLen / 4)
+        filters.push(
+          `[${inIdx}:a]${sfxShaping(w.kind)},volume=${SFX_BASE_GAIN_DB}dB,` +
+            `atrim=start=${Math.max(0, w.startSec).toFixed(3)}:end=${Math.min(totalDuration, w.endSec).toFixed(3)},` +
+            `asetpts=PTS-STARTPTS,afade=t=in:st=0:d=${fadeD.toFixed(2)},afade=t=out:st=${Math.max(0, winLen - fadeD).toFixed(2)}:d=${fadeD.toFixed(2)}[fx${wi}]`
+        )
+        fxBuffers.push(`[fx${wi}]`)
+      })
+      let fxBuf: string
+      if (fxBuffers.length === 2) {
+        filters.push(`${fxBuffers[0]}${fxBuffers[1]}amix=inputs=2:duration=shortest:dropout_transition=0:weights=1 1:normalize=0[fxmix]`)
+        fxBuf = '[fxmix]'
+      } else {
+        fxBuf = fxBuffers[0]
+      }
+      filters.push(`${fxBuf}[v1]sidechaincompress=threshold=0.03:ratio=8:attack=0.01:release=0.3:makeup=1[sfxduck]`)
+      filters.push(
+        `[v2][sfxduck]amix=inputs=2:duration=first:weights=1 1:normalize=0,alimiter=level_in=1:level_out=1:limit=0.891:attack=5:release=50:level=disabled[aout]`
+      )
+      baseArgs.push(
+        '-filter_complex', filters.join(';'),
+        '-map', '0:v',
+        '-map', '[aout]',
+        '-c:v', 'copy',
+        '-c:a', 'aac',
+        '-b:a', '192k',
+        '-ar', '48000',
+        '-t', totalDuration.toFixed(3),
+        '-movflags', '+faststart',
+        outPath
+      )
+    } else if (needsVoiceChain) {
       // Delay the voiceover (title card) AND/OR pad it with silence (outro).
       // FFmpeg filter graph syntax: [input]filter1,filter2,...[output] — the
       // input label has NO comma after it, and the output label attaches to
@@ -3193,11 +3345,23 @@ interface MotionBranch {
   imageIndex?: number
   /** face/body anchor — image branches only. */
   anchor?: FaceAnchor
+  /** V2 SCENE DIRECTION — per-branch emotion knobs: zoom cap, motion family,
+   *  and the SCENE-BOUNDARY TRANSITION (fadeIn/fadeOut seconds; 0 = clean
+   *  cut inside a scene, 0.2 = minor boundary soft fade, 0.35 = major
+   *  boundary dip-to-black — requirement #9/#13/#15). */
+  direction?: {
+    zMax: number
+    style: 'dynamic' | 'calm'
+    fadeIn: number
+    fadeOut: number
+  }
 }
 
 type MotionVariant = 'face-zoom-in' | 'face-zoom-out' | 'face-drift-in' | 'body-zoom-in'
 
 const MOTION_VARIANTS: MotionVariant[] = ['face-zoom-in', 'face-zoom-out', 'face-drift-in', 'body-zoom-in']
+/** Calm-family variants (reflective scenes — requirement #15). */
+const CALM_MOTION_VARIANTS: MotionVariant[] = ['face-zoom-out', 'face-drift-in']
 
 /** Branch input args (single packet for images, -t clamp for clips). */
 function motionInputArgs(b: MotionBranch): string[] {
@@ -3211,7 +3375,9 @@ function motionInputArgs(b: MotionBranch): string[] {
  * FIX 2 (task fix-2a): `frames` is computed by the CALLER from the branch's
  * ABSOLUTE timeline boundaries (round(end·fps) − round(start·fps)), NOT from
  * this branch's own durationSec — each branch rounding independently is what
- * accumulated the ±1.5s drift. */
+ * accumulated the ±1.5s drift.
+ * V2: the branch's scene direction chooses the zoom cap (emotion intensity)
+ * and its boundary fades (clean cut / soft fade / dip-to-black). */
 function motionBranchFilter(
   b: MotionBranch,
   geo: OutputGeometry,
@@ -3238,30 +3404,44 @@ function motionBranchFilter(
     )
   }
   const a = b.anchor ?? { ax: 0.5, ay: 0.38, bx: 0.5, by: 0.62, hasFace: false, index: -1 }
-  const zMax = MOTION_ZOOM.toFixed(4)
+  const zMax = (b.direction?.zMax ?? MOTION_ZOOM).toFixed(4)
   const t = frames
   const clampX = (fx: string): string => `max(0,min(${fx}*iw-(iw/zoom)/2,iw-iw/zoom))`
   const clampY = (fy: string): string => `max(0,min(${fy}*ih-(ih/zoom)/2,ih-ih/zoom))`
   const common = `:d=${frames}:fps=${geo.fps}:s=${geo.w}x${geo.h}`
+  let motion: string
   switch (variant) {
     case 'face-zoom-in':
       // 1.0 → zMax while the crop center holds the FACE.
-      return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,zoompan=z='1+(${zMax}-1)*on/${t}':x='${clampX(a.ax.toFixed(4))}':y='${clampY(a.ay.toFixed(4))}'${common},format=yuv420p${out}`
+      motion = `zoompan=z='1+(${zMax}-1)*on/${t}':x='${clampX(a.ax.toFixed(4))}':y='${clampY(a.ay.toFixed(4))}'${common}`
+      break
     case 'face-zoom-out':
       // zMax → 1.0 — the face fills the frame, then relaxes to the full shot.
-      return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,zoompan=z='${zMax}-(${zMax}-1)*on/${t}':x='${clampX(a.ax.toFixed(4))}':y='${clampY(a.ay.toFixed(4))}'${common},format=yuv420p${out}`
+      motion = `zoompan=z='${zMax}-(${zMax}-1)*on/${t}':x='${clampX(a.ax.toFixed(4))}':y='${clampY(a.ay.toFixed(4))}'${common}`
+      break
     case 'face-drift-in':
       // Zoom 1.0 → zMax while drifting horizontally INTO the face column.
-      return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,zoompan=z='1+(${zMax}-1)*on/${t}':x='max(0,min((0.5+(${a.ax.toFixed(4)}-0.5)*on/${t})*iw-(iw/zoom)/2,iw-iw/zoom))':y='${clampY(a.ay.toFixed(4))}'${common},format=yuv420p${out}`
+      motion = `zoompan=z='1+(${zMax}-1)*on/${t}':x='max(0,min((0.5+(${a.ax.toFixed(4)}-0.5)*on/${t})*iw-(iw/zoom)/2,iw-iw/zoom))':y='${clampY(a.ay.toFixed(4))}'${common}`
+      break
     default: // body-zoom-in — the torso under the face.
-      return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,zoompan=z='1+(${zMax}-1)*on/${t}':x='${clampX(a.bx.toFixed(4))}':y='${clampY(a.by.toFixed(4))}'${common},format=yuv420p${out}`
+      motion = `zoompan=z='1+(${zMax}-1)*on/${t}':x='${clampX(a.bx.toFixed(4))}':y='${clampY(a.by.toFixed(4))}'${common}`
   }
+  // V2 SCENE-BOUNDARY TRANSITIONS (requirement #13): clean cut inside a
+  // scene (no fade), a short soft fade across a minor boundary, and a
+  // dip-to-black across a major story change. Fade times are branch-LOCAL
+  // seconds; zoompan has already consumed the branch's frames.
+  const fadeIn = b.direction?.fadeIn ?? 0
+  const fadeOut = b.direction?.fadeOut ?? 0
+  const branchSec = frames / geo.fps
+  if (fadeIn > 0) motion += `,fade=t=in:st=0:d=${fadeIn}`
+  if (fadeOut > 0) motion += `,fade=t=out:st=${Math.max(0, branchSec - fadeOut).toFixed(3)}:d=${fadeOut}`
+  return `[${inLabel}]scale=${geo.w}:${geo.h},setsar=1,${motion},format=yuv420p${out}`
 }
 
 /** Stage B (MOTION): ONE encode over single-packet branches. Same OOM-safe
  *  shape as the static fast path — video-only, -an, single x264 pass; the
  *  ASS + fades burn on the concatenated timeline. */
-function buildMotionTimelineArgs(o: {
+export function buildMotionTimelineArgs(o: {
   branches: MotionBranch[]
   assPath: string | null
   outputPath: string
@@ -3292,9 +3472,13 @@ function buildMotionTimelineArgs(o: {
       `[video] MOTION frame quantization: Σframes=${frameSum} ≠ round(total·fps)=${totalFrames} (Δ${frameSum - totalFrames}) — timeline may be off by that many frames`
     )
   }
-  const chains = o.branches.map((b, i) =>
-    motionBranchFilter(b, o.geo, i, MOTION_VARIANTS[i % MOTION_VARIANTS.length], branchFrames[i])
-  )
+  const chains = o.branches.map((b, i) => {
+    // V2: the variant family follows the branch's scene emotion — energetic
+    // scenes rotate all four variants, reflective scenes stay in the calm
+    // family (requirement #15: the editing reflects the story).
+    const family = b.direction?.style === 'calm' ? CALM_MOTION_VARIANTS : MOTION_VARIANTS
+    return motionBranchFilter(b, o.geo, i, family[i % family.length], branchFrames[i])
+  })
   const concatIn = o.branches.map((_, i) => `[m${i}]`).join('')
   const fadeOutStart = Math.max(0, o.totalDuration - 0.6).toFixed(3)
   let post = `format=yuv420p,fade=t=in:st=0:d=${FADE_SECONDS},fade=t=out:st=${fadeOutStart}:d=0.6`
@@ -3513,21 +3697,43 @@ async function runFastVideoAssembly(
   // the MOTION timeline (the static concat-demuxer path cannot mix codecs);
   // on the static path (giant videos) the shortfall is reported honestly on
   // the plan and images fill the time — each still ≤ 5s. ──
-  const clipDemand = requiredClipSlots(N)
+  //
+  // V2: the SCENE DIRECTOR decides demand. Clips anchor to scene boundaries
+  // (the story decides where footage helps — requirement #1/#4), capped at
+  // floor(N/2.5); the every-3 counter is only the fallback when no narration
+  // windows exist (no captions/chunks).
+  const sceneDirection: SceneDirection = directScenes({
+    slotTexts: segments.slice(0, N).map((s) => s ?? ''),
+    primarySubject: params.primarySubject
+  })
+  const hasNarrationWindows = segments.some((s) => (s ?? '').trim().length > 0)
+  const sceneDemand = Math.max(
+    1,
+    Math.min(Math.floor(N / 2.5), Math.max(sceneDirection.clipQueries.length, 1))
+  )
+  const clipDemand = hasNarrationWindows ? sceneDemand : requiredClipSlots(N)
   const useMotion = process.env.AUTOTUBE_MOTION !== '0' && N + clipDemand <= MOTION_MAX_BRANCHES
+  job.editSummary = sceneDirection.summary
+  console.log(
+    `[video] Job ${job.id}: SCENE DIRECTOR — ${sceneDirection.summary.join(' · ')}; primary subject ${
+      params.primarySubject ? `"${params.primarySubject}"` : '(none detected)'
+    }`
+  )
   const brollDir = path.join(jobDir, 'broll')
   let brollClips: BrollClip[] = []
   let brollSource = 'none'
   if (process.env.AUTOTUBE_BROLL !== '0' && clipDemand >= 1 && useMotion) {
-    job.stage = 'fetching B-roll clips (YouTube / Wikimedia)'
+    job.stage = 'fetching scene-relevant B-roll clips (YouTube / Wikimedia)'
     try {
       const characters = extractCharacterNames(segments.join(' '))
       const broll = await fetchBrollClips({
         segments,
         characters,
-        // Ask for exactly as many clips as the every-3 rule demands (the
-        // fetcher clamps to its own sane bounds; a shortfall is honest).
-        targetMin: Math.max(3, Math.min(clipDemand, 12)),
+        // V2 — semantic, subject-anchored targets from the scene director
+        // (requirement #2/#6: a clip is chosen because it serves the scene,
+        // never for variety's sake).
+        sceneQueries: sceneDirection.clipQueries,
+        targetMin: Math.max(2, Math.min(clipDemand, 8)),
         targetMax: Math.max(BROLL_TARGET_MAX, clipDemand),
         destDir: brollDir
       })
@@ -3542,10 +3748,17 @@ async function runFastVideoAssembly(
   }
 
   // ── Build + validate the plan. Static path → clips reported as shortfall. ──
+  // V2: scenes + per-slot rhythm weights drive the plan when narration
+  // windows exist; otherwise the every-3 fallback (v2 behavior, unchanged).
+  const timelineScenes: TimelineScene[] | undefined = hasNarrationWindows
+    ? sceneDirection.scenes.map((s) => ({ startSlot: s.startSlot, endSlot: s.endSlot }))
+    : undefined
   const timeline = buildTimelinePlan({
     voiceoverDuration: params.audioDuration,
     imageCount: N,
-    availableClips: useMotion ? brollClips.map((c) => ({ durationSec: c.durationSec })) : []
+    availableClips: useMotion ? brollClips.map((c) => ({ durationSec: c.durationSec })) : [],
+    scenes: timelineScenes,
+    slotWeights: hasNarrationWindows ? sceneDirection.slots.map((s) => s.weight) : undefined
   })
   if (!timeline.validation.ok) {
     throw new Error(
@@ -3585,6 +3798,14 @@ async function runFastVideoAssembly(
     if (!imageWindows[i]) imageWindows[i] = { startSec: audioDelay, endSec: audioDelay + 0.1 }
   }
 
+  // ── V2 SOUND DESIGN (requirement #16): subtle procedural ambience for the
+  // scenes that warrant it (crowd / rain / wind), Level 2 — above the music
+  // bed, UNDER the narration, sidechain-ducked by it (requirement #17). The
+  // windows use the ABSOLUTE video clock (title-card delay included). ──
+  const sfxWindows: SfxWindow[] =
+    process.env.AUTOTUBE_SFX === '0' ? [] : slotSfxWindows(sceneDirection, imageWindows)
+  job.sfxApplied = sfxWindows.map((w) => w.label)
+
   const planImgDurs = timeline.segments
     .filter((s) => s.kind === 'image')
     .map((s) => s.duration)
@@ -3592,7 +3813,7 @@ async function runFastVideoAssembly(
     `[video] Job ${job.id}: TIMELINE PLAN v${timeline.version} — voiceover ${timeline.voiceoverDuration.toFixed(2)}s → ` +
       `requiredImageSlots=CEILING(${timeline.voiceoverDuration.toFixed(1)}/5)=${timeline.requiredImageSlots}, images=${timeline.imageCount}, ` +
       `image duration ${Math.min(...planImgDurs).toFixed(2)}/${Math.max(...planImgDurs).toFixed(2)}s (min/max, cap ${MAX_IMAGE_SEGMENT_SECONDS}s), ` +
-      `clips=${timeline.clipCount} (after every 3 images)${timeline.clipsShortfall > 0 ? `, clipsShortfall=${timeline.clipsShortfall} (honest report — images fill, still ≤5s)` : ''}, ` +
+      `clips=${timeline.clipCount} (${timeline.clipRule})${timeline.clipsShortfall > 0 ? `, clipsShortfall=${timeline.clipsShortfall} (honest report — images fill, still ≤5s)` : ''}, ` +
       `segments=${timeline.segments.length} — validation OK`
   )
 
@@ -3761,16 +3982,22 @@ async function runFastVideoAssembly(
     // ── PLAN-DRIVEN branches: one branch per timeline segment. Image
     // segments are ≤ 5s by construction (validated) — the old >8s window
     // guard/slicing (which reused the same file) is gone: an image appears
-    // exactly ONCE. Clip segments are real video files. ──
+    // exactly ONCE. Clip segments are real video files. Each image branch
+    // carries its SLOT DIRECTION from the scene director (emotion zoom cap,
+    // motion family, scene-boundary fade) so the edit reflects the story. ──
     for (const seg of timeline.segments) {
       if (seg.kind === 'image') {
         const i = seg.imageIndex ?? 0
+        const dir = sceneDirection.slots[i]
         pushBranch({
           path: path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
           kind: 'image',
           durationSec: Math.max(0.1, seg.duration),
           imageIndex: i,
-          anchor: anchorFor(faceAnchors, i)
+          anchor: anchorFor(faceAnchors, i),
+          direction: dir
+            ? { zMax: dir.zMax, style: dir.style, fadeIn: dir.fadeIn, fadeOut: dir.fadeOut }
+            : undefined
         })
       } else {
         const clip = brollClips[seg.clipIndex ?? 0]
@@ -3872,7 +4099,9 @@ async function runFastVideoAssembly(
   try {
     // NARRATION-DOMINANT MUX: measures both sources, mixes with the computed
     // bed gain + ducking + limiter, and audio-QCs the finished file (rules
-    // #13-16 — one bounded re-mux if anything clipped).
+    // #13-16 — one bounded re-mux if anything clipped). V2: the procedural
+    // ambience windows (scene-directed sound design) join the same graph,
+    // Level 2 under the narration.
     await muxFinalAudio(
       job,
       muxListPath,
@@ -3885,7 +4114,8 @@ async function runFastVideoAssembly(
       (secondsEncoded) => {
         const pct = Math.min(1, secondsEncoded / Math.max(1, totalDuration))
         job.progress = Math.min(98, Math.round(85 + pct * 13))
-      }
+      },
+      sfxWindows
     )
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
@@ -4851,6 +5081,11 @@ export interface VideoJobSnapshot {
   /** RULES 2+3 — the validated explicit media timeline (segments with
    *  startTime/endTime/duration/assetId; ≤5s images; clip after every 3). */
   timeline?: TimelinePlan
+  /** V2 SCENE DIRECTION — the SCENE_VISUAL_PLAN summary the edit followed
+   *  (scenes · emotions · transitions · sound design). */
+  editSummary?: string[]
+  /** V2 SOUND DESIGN — the ambience labels actually mixed in (Level 2). */
+  sfxApplied?: string[]
   /** Phase 6 P4 — output resolution ('1080p' default, or '4k'). */
   resolution?: OutputResolution
   /** Phase 6 P4 — measured output width (ffprobe-verified, for UI display). */
@@ -4905,6 +5140,8 @@ export function snapshotJob(job: VideoJob): VideoJobSnapshot {
     brollCount: job.brollCount,
     brollSource: job.brollSource,
     timeline: job.timeline,
+    editSummary: job.editSummary,
+    sfxApplied: job.sfxApplied,
     resolution: job.resolution,
     videoWidth: job.videoWidth,
     videoHeight: job.videoHeight,

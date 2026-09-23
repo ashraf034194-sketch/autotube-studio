@@ -516,7 +516,11 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
           outroEnabled: job.settings.outro,
           musicSource: job.settings.music === 'none' ? 'none' : 'library',
           musicTrack: job.settings.music === 'none' ? undefined : job.settings.music,
-          resolution: job.settings.resolution
+          resolution: job.settings.resolution,
+          // V2 DOCUMENTARY ENGINE — the run's persistent primary subject
+          // (mirrored by the image pipeline) anchors the scene director.
+          primarySubject:
+            (job.live.images as { primarySubject?: string } | undefined)?.primarySubject ?? undefined
         },
         job.userId
       )
@@ -549,6 +553,8 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
       outroApplied?: boolean
       resolution?: string
       audioQc?: AutopilotArtifacts['audioQc']
+      editSummary?: string[]
+      sfxApplied?: string[]
     }>((resolve, reject) => {
       const deadline = Date.now() + DEADLINE.video
       const tick = async (): Promise<void> => {
@@ -588,6 +594,8 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
               outroApplied?: boolean
               resolution?: string
               audioQc?: AutopilotArtifacts['audioQc']
+              editSummary?: string[]
+              sfxApplied?: string[]
             }
           | undefined
 
@@ -629,6 +637,17 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
 
     // ═══ COMPLETED ═══
     const features: string[] = []
+    // V2 SCENE DIRECTION — the documentary edit summary (scenes · emotions ·
+    // B-roll targets · transitions · sound design) is mirrored onto the
+    // artifacts so the office report can show WHAT the editor decided.
+    const editSummary = videoDone.editSummary
+    const sfxApplied = videoDone.sfxApplied
+    if (Array.isArray(editSummary) && editSummary.length > 0) {
+      features.push(...editSummary)
+    }
+    if (Array.isArray(sfxApplied) && sfxApplied.length > 0) {
+      features.push(`ambience: ${sfxApplied.join(' + ')}`)
+    }
     if (videoDone.kenBurnsApplied) features.push('Ken Burns motion')
     if (videoDone.wordSyncApplied) features.push('Word-synced karaoke captions')
     else if (videoDone.captionsApplied) features.push('Burn-in captions')

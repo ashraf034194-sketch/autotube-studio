@@ -4,10 +4,15 @@
 // plan finishes its video. The user may have already closed the browser /
 // shut their laptop — nothing here needs a browser:
 //
-//   1. AI SEO pack   — title, description with ⏱ chapters, tags, category
+//   1. AI SEO pack   — title (5 LLM candidates, best picked LOCALLY by
+//                      scoreTitle), description with ⏱ chapters, tags,
+//                      category + thumbnailCuriosity (the visual question
+//                      the thumbnail should create)
 //                      (buildYoutubeSeoPack — direct call, no gateway, no
 //                      timeouts; falls back to a local pack if the LLM is slow)
-//   2. Viral thumbnail — AI background + giant ALL-CAPS overlay
+//   2. Viral thumbnail — V2 composite from the run's REAL image assets
+//                      (face-biased crop + gradient panel + 2-5 word overlay
+//                      + VLM QC loop; AI background fallback)
 //                      (generateViralThumbnail — direct call)
 //   3. Persist the video file — copy from /tmp/autotube-videos into
 //                      db/videos/<jobId>/ so /tmp expiry or a reboot can
@@ -45,6 +50,32 @@ function primarySubjectOf(job: AutopilotJobInternal): string | undefined {
   }
   const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
   return top?.[0]
+}
+
+/** V2 COMPOSITE THUMBNAIL input: the run's real, successfully-selected image
+ * files (the same photos the finished video actually shows). /tmp images may
+ * have expired on OLD runs — an empty list honestly falls back to the AI
+ * background path inside generateViralThumbnail. */
+function realImageAssetsOf(job: AutopilotJobInternal): string[] {
+  try {
+    const imageJobId = (job.live?.images as { jobId?: string | null } | undefined)?.jobId
+    if (!imageJobId) return []
+    const imageDir = path.join(
+      process.env.AUTOTUBE_IMAGE_DIR || '/tmp/autotube-images',
+      imageJobId
+    )
+    if (!fs.existsSync(imageDir)) return []
+    return fs
+      .readdirSync(imageDir)
+      .filter((f) => f.endsWith('.jpg'))
+      .sort(
+        (a, b) =>
+          (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0) || a.localeCompare(b)
+      )
+      .map((f) => path.join(imageDir, f))
+  } catch {
+    return []
+  }
 }
 
 /**
@@ -116,7 +147,8 @@ export async function finalizeScheduledPublish(
       reason: 'Upload scheduled — package generated during publish preparation.'
     }
 
-    // ── 2 — viral thumbnail (AI image, direct call — best-effort) ──
+    // ── 2 — viral thumbnail (V2: composed from the run's REAL assets,
+    //      best-effort — a failure never blocks the upload) ──
     publish.status = 'thumbnail'
     logOfficeEvent(job, 'publish', 'info', 'Painting the viral thumbnail')
     let thumbnailPath: string | null = null
@@ -124,7 +156,10 @@ export async function finalizeScheduledPublish(
       const thumb = await generateViralThumbnail({
         videoJobId,
         text: pack.thumbnailText,
-        concept: pack.thumbnailConcept
+        concept: pack.thumbnailConcept,
+        assetPaths: realImageAssetsOf(job),
+        primarySubject: primarySubject ?? undefined,
+        curiosity: pack.thumbnailCuriosity
       })
       const resolved = path.resolve(thumb.path)
       if (
@@ -302,7 +337,10 @@ export async function ensureCompletionPackage(
       const thumb = await generateViralThumbnail({
         videoJobId,
         text: pack.thumbnailText,
-        concept: pack.thumbnailConcept
+        concept: pack.thumbnailConcept,
+        assetPaths: realImageAssetsOf(job),
+        primarySubject: primarySubject ?? undefined,
+        curiosity: pack.thumbnailCuriosity
       })
       const resolved = path.resolve(thumb.path)
       if (

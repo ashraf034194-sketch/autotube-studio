@@ -106,6 +106,12 @@ export interface BrollResult {
 interface FetchOpts {
   segments: string[]
   characters: string[]
+  /** V2 SCENE-DIRECTED QUERIES (requirement #2/#6): semantic, subject-
+   *  anchored queries from the scene director ("Cristiano Ronaldo Manchester
+   *  United", "stadium crowd celebration"). They come FIRST in the ladder —
+   *  a clip must be semantically relevant to a scene, never random B-roll
+   *  grabbed just for variety. */
+  sceneQueries?: string[]
   targetMin?: number
   targetMax?: number
   destDir: string
@@ -427,10 +433,27 @@ export async function fetchBrollClips(opts: FetchOpts): Promise<BrollResult> {
     return result
   }
 
-  // Queries: characters FIRST (the owner's rule), then topic pairs.
-  const queries = [...opts.characters.slice(0, 3).map((c) => c.trim()), ...topicQueries(opts.segments)].filter(
-    (q) => q.length >= 3
-  )
+  // Queries: V2 SCENE QUERIES first (subject-anchored, semantically relevant
+  // to an actual scene — requirement #2/#6), then characters (the owner's
+  // rule), then topic pairs. Duplicated/short queries drop out.
+  const queries: string[] = []
+  const seenQuery = new Set<string>()
+  const pushQuery = (q: string): void => {
+    const t = q.replace(/\s+/g, ' ').trim()
+    if (t.length < 3 || seenQuery.has(t)) return
+    seenQuery.add(t)
+    queries.push(t)
+  }
+  for (const q of opts.sceneQueries ?? []) pushQuery(q)
+  for (const c of opts.characters.slice(0, 3)) pushQuery(c.trim())
+  for (const q of topicQueries(opts.segments)) pushQuery(q)
+  if (opts.sceneQueries && opts.sceneQueries.length > 0) {
+    logLine(
+      log,
+      `Scene-directed B-roll targets: ${opts.sceneQueries.slice(0, 3).join(' | ').slice(0, 120)}`,
+      opts.log
+    )
+  }
   result.queries = queries
   if (queries.length === 0) {
     logLine(log, 'No usable search material for B-roll (empty script?).', opts.log)
