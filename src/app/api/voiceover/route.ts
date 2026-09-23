@@ -182,7 +182,10 @@ function attachWordCollector(
 // zero failures — a 3-worker pool brings the same script's voiceover down to
 // ~2-3 minutes, keeping the 20-min-video-in-30-min promise reachable. The
 // per-chunk retry + fresh-socket-per-chunk behavior is unchanged.
-const TTS_PARALLEL = 3
+// RIO v4 (rule 23 end-to-end budget): raised 3 → 6 — TTS synthesis is
+// network-bound (Edge TTS websocket), so 6 workers roughly halves voiceover
+// wall-clock on long scripts without touching CPU-bound renders.
+const TTS_PARALLEL = 6
 
 // ─── Job store (in-memory; survives across requests in the server process) ────
 

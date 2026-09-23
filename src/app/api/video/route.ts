@@ -206,6 +206,9 @@ interface PostBody {
   // (PRIMARY_SUBJECT_PROFILE). Anchors scene-directed B-roll queries so the
   // main character dominates images AND clips.
   primarySubject?: string
+  // Rio v4 render mode (user rule 16): 'preview' renders a fast 360p/12fps
+  // validation pass; 'final' (default) is the full-quality render.
+  renderMode?: 'final' | 'preview'
   // Phase 5A — music:
   musicSource?: 'library' | 'upload' | 'none'
   musicTrack?: string
@@ -682,6 +685,7 @@ export async function POST(req: NextRequest) {
     outroEnabled: effectiveOutroEnabled,
     outroCtaText: outroCtaText ?? undefined,
     resolution,
+    renderMode: body.renderMode === 'preview' ? 'preview' : 'final',
     primarySubject
   })
 
@@ -715,7 +719,8 @@ export async function POST(req: NextRequest) {
     brollSource: snap.brollSource,
     resolution: snap.resolution,
     videoWidth: snap.videoWidth,
-    videoHeight: snap.videoHeight
+    videoHeight: snap.videoHeight,
+    renderMode: body.renderMode === 'preview' ? 'preview' : 'final'
   })
 }
 

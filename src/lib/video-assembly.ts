@@ -24,6 +24,29 @@ import {
   type SceneDirection,
   type SfxWindow
 } from '@/lib/video/scene-director'
+import { buildEditPlan, type EditPlan } from '@/lib/video/edit-plan'
+import {
+  renderEditPlanChunks,
+  concatChunkFiles,
+  premixAudioFile,
+  muxPremixedAudio,
+  availableMemoryMb,
+  type ChunkRenderCtx
+} from '@/lib/video/chunk-render'
+import {
+  detectEncoderProfile,
+  libx264Profile,
+  outputFps,
+  type EncoderProfile
+} from '@/lib/video/hw-encode'
+import {
+  cacheKey,
+  cacheFilePath,
+  cacheCommitFile,
+  cachedJson,
+  contentHashSync,
+  cacheStats
+} from '@/lib/video/render-cache'
 
 const execFileAsync = promisify(execFile)
 
@@ -645,10 +668,148 @@ export interface VideoJob {
     clipped?: boolean
     fixed?: boolean
   }
+  /** Rio v4 (user rule 22) — wall-clock performance telemetry for THIS render. */
+  telemetry?: VideoTelemetry
   createdAt: number
   startedAt?: number
   doneAt?: number
   etaSeconds?: number
+}
+
+// ─── Rio v4 performance telemetry (user rule 22) ────────────────────────────
+//
+// "At the end of every generation, record: total video duration, total
+//  processing time, asset preparation time, scene planning time, audio
+//  processing time, FFmpeg render time, thumbnail time, parallel workers
+//  used, cache hit rate. If the 50-minute target is missed, we need to know
+//  exactly which stage caused it."
+
+export interface VideoTelemetry {
+  engine: 'v4-chunked' | 'v3-fast' | 'legacy'
+  renderMode: 'final' | 'preview'
+  /** measured output duration (seconds). */
+  videoDurationSec: number
+  /** TOTAL wall-clock processing (ms) — job start → done. */
+  totalProcessingMs: number
+  /** per-stage wall-clock (ms), in execution order. */
+  stages: { stage: string; ms: number }[]
+  /** parallel chunk renderers used. */
+  chunkWorkers: number
+  /** chunk render modes actually used. */
+  chunkModes: string[]
+  /** encoder actually used. */
+  encoder: { encoder: string; isHardware: boolean; preset: string; crf: string; fps: number }
+  /** render cache hit rate for this job. */
+  cache: { hits: number; misses: number; hitRatePct: number }
+  /** video seconds produced per processing second. */
+  speedRatio: number
+  /** the 50-minute budget verdict (rule 23), null when not applicable. */
+  budget: { targetMin: number; ratio: number; verdict: 'ok' | 'warning' | 'over' | 'critical' } | null
+  /** measured memory ceiling observed during chunk renders (MB). */
+  minAvailableMemoryMb?: number
+}
+
+/** Telemetry collector — stage marks with wall-clock times. */
+class TelemetryCollector {
+  private marks: { stage: string; ms: number }[] = []
+  private t0 = Date.now()
+  private openStage: string | null = null
+  private openT = 0
+  minMemoryMb: number | null = null
+
+  mark(stage: string): void {
+    if (this.openStage) {
+      this.marks.push({ stage: this.openStage, ms: Date.now() - this.openT })
+    }
+    this.openStage = stage
+    this.openT = Date.now()
+  }
+
+  end(): void {
+    if (this.openStage) {
+      this.marks.push({ stage: this.openStage, ms: Date.now() - this.openT })
+      this.openStage = null
+    }
+  }
+
+  observeMemory(): void {
+    const mb = availableMemoryMb()
+    if (mb != null && (this.minMemoryMb == null || mb < this.minMemoryMb)) this.minMemoryMb = mb
+  }
+
+  elapsedMs(): number {
+    return Date.now() - this.t0
+  }
+
+  build(partial: {
+    engine: VideoTelemetry['engine']
+    renderMode: VideoTelemetry['renderMode']
+    videoDurationSec: number
+    chunkWorkers: number
+    chunkModes: string[]
+    encoder: VideoTelemetry['encoder']
+  }): VideoTelemetry {
+    this.end()
+    const totalMs = Date.now() - this.t0
+    const speedRatio = totalMs > 0 ? partial.videoDurationSec / (totalMs / 1000) : 0
+    // Rule 23 budget — SCALED: the 50-min cap applies to 30-min videos;
+    // shorter videos get max(10 min, 5/3 × duration) so the FIXED
+    // asset-acquisition floor (B-roll searches) isn't misread as a render
+    // failure. The bottleneck stage is attributed so a miss is actionable.
+    const totalMin = totalMs / 60_000
+    const budgetMin = Math.max(10, (partial.videoDurationSec / 60) * (5 / 3))
+    let budget: VideoTelemetry['budget'] = null
+    if (partial.renderMode === 'final') {
+      const verdict: NonNullable<VideoTelemetry['budget']>['verdict'] =
+        totalMin <= budgetMin ? 'ok' : totalMin <= budgetMin * 1.4 ? 'warning' : totalMin <= budgetMin * 2 ? 'over' : 'critical'
+      budget = {
+        targetMin: Math.round(budgetMin),
+        ratio: Math.round(speedRatio * 100) / 100,
+        verdict
+      }
+    }
+    const cs = cacheStats()
+    return {
+      engine: partial.engine,
+      renderMode: partial.renderMode,
+      videoDurationSec: partial.videoDurationSec,
+      totalProcessingMs: totalMs,
+      stages: this.marks,
+      chunkWorkers: partial.chunkWorkers,
+      chunkModes: partial.chunkModes,
+      encoder: partial.encoder,
+      cache: cs,
+      speedRatio: Math.round(speedRatio * 100) / 100,
+      budget,
+      minAvailableMemoryMb: this.minMemoryMb ?? undefined
+    }
+  }
+}
+
+/** Human-readable telemetry report (user rule 22's exact shape). */
+export function formatTelemetryReport(t: VideoTelemetry): string[] {
+  const mm = (ms: number): string => {
+    const s = Math.round(ms / 1000)
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+  }
+  const lines = [
+    `VIDEO: ${mm(t.videoDurationSec * 1000)}  TOTAL: ${mm(t.totalProcessingMs)}  (speed ${t.speedRatio.toFixed(2)}×)`,
+    ...t.stages.map((s) => `  ${s.stage}: ${mm(s.ms)}`)
+  ]
+  lines.push(
+    `workers: ${t.chunkWorkers} (${t.chunkModes.join(',')}), encoder: ${t.encoder.encoder}${t.encoder.isHardware ? ' (HW)' : ''} @${t.encoder.fps}fps ${t.encoder.preset}/crf${t.encoder.crf}`
+  )
+  lines.push(`cache hit rate: ${t.cache.hitRatePct}% (${t.cache.hits}/${t.cache.hits + t.cache.misses})`)
+  if (t.budget) {
+    const bottleneck =
+      t.stages.length > 0
+        ? t.stages.reduce((a, b) => (b.ms > a.ms ? b : a)).stage
+        : 'unknown'
+    lines.push(
+      `processing budget: ${t.budget.verdict.toUpperCase()} (video ${mm(t.videoDurationSec * 1000)} in ${mm(t.totalProcessingMs)} vs ${t.budget.targetMin}-min target — bottleneck: ${bottleneck})`
+    )
+  }
+  return lines
 }
 
 // ─── In-memory job store (TTL 2 hours) ────────────────────────────────────────
@@ -1457,6 +1618,15 @@ export interface AssembleParams {
    * pipeline keeps each step memory-bounded so 4K won't OOM.
    */
   resolution?: OutputResolution
+  /**
+   * Rio v4 RENDER MODE (user rule 16):
+   *   • 'final' (default) — full-quality render.
+   *   • 'preview' — fast timeline validation: 640×360 @ 12fps, ultrafast
+   *     crf 30, no effects, no music/SFX — a ~4-minute video previews in
+   *     well under a minute. The user NEVER waits for a full render just to
+   *     discover the timeline is wrong.
+   */
+  renderMode?: 'final' | 'preview'
   /**
    * V2 DOCUMENTARY ENGINE — the video's persistent PRIMARY subject (V1
    * PRIMARY_SUBJECT_PROFILE, mirrored from the image pipeline). Anchors the
@@ -3578,6 +3748,605 @@ function fastEncoderProfile(geo: OutputGeometry, audioDuration: number): { prese
   return { preset: 'veryfast', crf: '22' }
 }
 
+// ─── RIO v4 — CHUNK-PARALLEL PROFESSIONAL ENGINE (2026-12 upgrade) ──────────
+//
+// The user's performance + professional-editing overhaul (25 rules). Layer A
+// (edit-plan.ts) decides WHAT happens; this function orchestrates and Layer B
+// (chunk-render.ts) renders chunks in PARALLEL + premixes audio CONCURRENTLY
+// (rule 20), then stream-copy assembles. Every ffmpeg call is stall-guarded
+// (rule 18); every reusable artifact is cached (rule 13); the encoder is
+// hardware-detected once (rule 15); preview mode renders 360p/12fps for
+// timeline validation (rule 16); telemetry records every stage's wall-clock
+// (rule 22). Kill-switch: AUTOTUBE_V4=0 restores the v3 fast pipeline.
+
+const V4_ENABLED = process.env.AUTOTUBE_V4 !== '0'
+
+/** v4 geometry: same OutputGeometry shape, but the fps follows the v4 engine
+ *  (24 default — cinematic + 20% fewer frames). Preview mode → 640×360@12. */
+function v4Geometry(resolution: OutputResolution | undefined, isPreview: boolean): OutputGeometry {
+  if (isPreview) {
+    return { w: 640, h: 360, fps: 12, fontScale: 0.5, label: 'preview 640×360' }
+  }
+  const base = getOutputGeometry(resolution)
+  return { ...base, fps: outputFps(), label: `${base.label} @${outputFps()}fps` }
+}
+
+/** The v4 pipeline. Same shared prep as runFastVideoAssembly (image/audio
+ *  staging happens in runVideoAssembly before this). Throws on failure. */
+async function runV4VideoAssembly(
+  job: VideoJob,
+  params: AssembleParams,
+  ctx: { imagePaths: string[]; geo: OutputGeometry; stagedAudio: string; outputPath: string }
+): Promise<void> {
+  const isPreview = params.renderMode === 'preview'
+  const tel = new TelemetryCollector()
+  const jobDir = path.join(VIDEO_DIR_ROOT, job.id)
+  const normDir = path.join(jobDir, 'norm')
+  const chunkDir = path.join(jobDir, 'chunks')
+  fs.mkdirSync(normDir, { recursive: true })
+  fs.mkdirSync(chunkDir, { recursive: true })
+
+  // v4 preview overrides the geometry the caller computed.
+  const geo = isPreview ? v4Geometry(params.resolution, true) : { ...ctx.geo, fps: outputFps() }
+  if (isPreview) {
+    job.resolution = '1080p' // the FINAL output resolution is unaffected
+  }
+
+  const N = ctx.imagePaths.length
+
+  // ── Flags + timings (same extraction as the v3 fast path) ──
+  const hasSegments = Array.isArray(params.segments) && params.segments.length >= N
+  const segments = hasSegments ? (params.segments as string[]).slice(0, N) : new Array(N).fill('')
+  const chunkTimings =
+    Array.isArray(params.chunkTimings) && params.chunkTimings.length >= N
+      ? (params.chunkTimings as ChunkTiming[]).slice(0, N)
+      : null
+  const titleCardEnabled =
+    !!params.titleCardEnabled &&
+    typeof params.titleCardText === 'string' &&
+    params.titleCardText.trim().length > 0
+  const titleCardText = titleCardEnabled ? (params.titleCardText as string).trim() : ''
+  const outroEnabled =
+    !!params.outroEnabled &&
+    typeof params.outroCtaText === 'string' &&
+    params.outroCtaText.trim().length > 0
+  const outroCtaText = outroEnabled ? (params.outroCtaText as string).trim() : ''
+  const highlightsEnabled =
+    !!params.textHighlightsEnabled &&
+    Array.isArray(params.textHighlights) &&
+    params.textHighlights.length > 0
+  const highlightByIndex = new Map<number, string>()
+  if (highlightsEnabled) {
+    for (const h of params.textHighlights as TextHighlight[]) {
+      if (
+        typeof h.segmentIndex === 'number' &&
+        h.segmentIndex >= 0 &&
+        h.segmentIndex < N &&
+        typeof h.text === 'string' &&
+        h.text.trim().length > 0
+      ) {
+        highlightByIndex.set(h.segmentIndex, h.text.trim())
+      }
+    }
+  }
+  job.textHighlightsApplied = highlightsEnabled && highlightByIndex.size > 0
+  job.textHighlightsCount = highlightByIndex.size
+  job.titleCardApplied = titleCardEnabled
+  job.titleCardText = titleCardEnabled ? titleCardText : undefined
+  job.outroApplied = outroEnabled
+  job.outroCtaText = outroEnabled ? outroCtaText : undefined
+  job.transitionsApplied = false // v4 transitions are fade-pairs inside chunks
+
+  const captionsEnabled = !!params.captionsEnabled && (hasSegments || !!chunkTimings)
+  const karaokeEnabled =
+    captionsEnabled && !!chunkTimings && chunkTimings.some((c) => Array.isArray(c.words) && c.words.length > 0)
+  job.captionsApplied = captionsEnabled
+  job.wordSyncApplied = karaokeEnabled
+  job.variablePacingApplied = true // v4 emotion pacing
+
+  const audioDelay = titleCardEnabled ? TITLE_CARD_DURATION : 0
+  const outroDur = outroEnabled ? OUTRO_DURATION : 0
+  const totalDuration = audioDelay + params.audioDuration + outroDur
+
+  // ══ LAYER A: the edit decisions ═══════════════════════════════════════════
+  // 1) Scene direction (analyzing script → building scene plan).
+  job.stage = 'analyzing script'
+  tel.mark('scene planning (scene director)')
+  const sceneDirection: SceneDirection = directScenes({
+    slotTexts: segments.slice(0, N).map((s) => s ?? ''),
+    primarySubject: params.primarySubject
+  })
+  job.editSummary = [...sceneDirection.summary]
+  console.log(
+    `[video] Job ${job.id}: SCENE DIRECTOR — ${sceneDirection.summary.join(' · ')}; primary subject ${
+      params.primarySubject ? `"${params.primarySubject}"` : '(none detected)'
+    }`
+  )
+
+  // 2) B-roll clips (video clips are FIRST-CLASS assets — user rule 6).
+  job.stage = 'preparing assets'
+  tel.mark('B-roll clip fetch')
+  const hasNarrationWindows = segments.some((s) => (s ?? '').trim().length > 0)
+  const sceneDemand = Math.max(
+    1,
+    Math.min(Math.floor(N / 2.5), Math.max(sceneDirection.clipQueries.length, 1))
+  )
+  const clipDemand = hasNarrationWindows ? sceneDemand : requiredClipSlots(N)
+  const brollDir = path.join(jobDir, 'broll')
+  let brollClips: BrollClip[] = []
+  let brollSource = 'none'
+  if (process.env.AUTOTUBE_BROLL !== '0' && clipDemand >= 1) {
+    try {
+      const characters = extractCharacterNames(segments.join(' '))
+      const broll = await fetchBrollClips({
+        segments,
+        characters,
+        sceneQueries: sceneDirection.clipQueries,
+        targetMin: Math.max(2, Math.min(clipDemand, 8)),
+        targetMax: Math.max(BROLL_TARGET_MAX, clipDemand),
+        destDir: brollDir
+      })
+      brollClips = broll.clips.filter((c) => fs.existsSync(c.path) && fs.statSync(c.path).size > 30_000)
+      brollSource = brollClips.length > 0 ? broll.source : 'none'
+    } catch (err) {
+      console.warn(
+        `[video] Job ${job.id}: B-roll fetch failed (continuing without clips):`,
+        err instanceof Error ? err.message : String(err)
+      )
+    }
+  }
+
+  // 3) Media timeline v3 (validated slot/asset structure) …
+  job.stage = 'building timeline'
+  tel.mark('media timeline (v3 validation)')
+  const timelineScenes: TimelineScene[] | undefined = hasNarrationWindows
+    ? sceneDirection.scenes.map((s) => ({ startSlot: s.startSlot, endSlot: s.endSlot }))
+    : undefined
+  const timeline = buildTimelinePlan({
+    voiceoverDuration: params.audioDuration,
+    imageCount: N,
+    availableClips: brollClips.map((c) => ({ durationSec: c.durationSec })),
+    scenes: timelineScenes,
+    slotWeights: hasNarrationWindows ? sceneDirection.slots.map((s) => s.weight) : undefined
+  })
+  if (!timeline.validation.ok) {
+    throw new Error(
+      `Media timeline validation failed — the video is NOT rendered:\n  - ${timeline.validation.errors.join('\n  - ')}`
+    )
+  }
+  job.timeline = timeline
+  try {
+    fs.writeFileSync(path.join(jobDir, 'timeline.json'), JSON.stringify(timeline, null, 2), 'utf-8')
+  } catch {
+    /* diagnostic artifact only */
+  }
+  const planClipCount = timeline.segments.filter((s) => s.kind === 'clip').length
+  job.brollApplied = planClipCount > 0
+  job.brollCount = planClipCount
+  job.brollSource = planClipCount > 0 ? brollSource : 'none'
+
+  // 4) …and the v4 EDIT PLAN on top (Layer A's actual decision output).
+  tel.mark('edit plan (v4 Layer A)')
+  const faceAnchors = await v4FaceAnchorsCached(ctx.imagePaths)
+  const editPlan: EditPlan = buildEditPlan(
+    {
+      timeline,
+      sceneDirection,
+      chunkTimings,
+      segments,
+      voiceoverDuration: params.audioDuration,
+      audioDelaySec: audioDelay,
+      clipDurations: brollClips.map((c) => c.durationSec),
+      seed: hashString(job.id),
+      titleCardEnabled,
+      outroEnabled,
+      titleCardDurationSec: TITLE_CARD_DURATION,
+      outroDurationSec: OUTRO_DURATION
+    },
+    faceAnchors
+  )
+  job.editSummary = [...sceneDirection.summary, ...editPlan.summary]
+  try {
+    fs.writeFileSync(path.join(jobDir, 'edit-plan.json'), JSON.stringify(editPlan, null, 2), 'utf-8')
+  } catch {
+    /* diagnostic artifact only */
+  }
+  const faceCount = [...(faceAnchors?.values() ?? [])].filter((a) => a.hasFace).length
+  job.faceZoomApplied = faceCount > 0
+  job.faceZoomCount = faceCount
+  job.motionApplied = true
+  job.kenBurnsApplied = true
+  job.effectsApplied = !isPreview && N >= EFFECT_EVERY_N
+  job.effectsCount = 0
+  if (!isPreview) {
+    for (let i = 0; i < N; i++) if (effectForIndex(i)) job.effectsCount = (job.effectsCount ?? 0) + 1
+  }
+  console.log(
+    `[video] Job ${job.id}: ${editPlan.summary.join('\n  · ')} — ${faceCount} face-locked anchors`
+  )
+
+  // ── Sound-design windows (same scene-directed logic). ──
+  const imageWindows: { startSec: number; endSec: number }[] = new Array(N)
+  for (const shot of editPlan.shots) {
+    if (shot.kind === 'image' && shot.assetIndex < N) {
+      imageWindows[shot.assetIndex] = { startSec: shot.startSec, endSec: shot.endSec }
+    }
+  }
+  for (let i = 0; i < N; i++) {
+    if (!imageWindows[i]) imageWindows[i] = { startSec: audioDelay, endSec: audioDelay + 0.1 }
+  }
+  const sfxWindows: SfxWindow[] =
+    isPreview || process.env.AUTOTUBE_SFX === '0' ? [] : slotSfxWindows(sceneDirection, imageWindows)
+  job.sfxApplied = sfxWindows.map((w) => w.label)
+
+  // ── Global ASS (karaoke + title + outro + highlights). ──
+  tel.mark('caption track build')
+  const assPath =
+    captionsEnabled || titleCardEnabled || outroEnabled || job.textHighlightsApplied
+      ? path.join(jobDir, 'captions-global.ass')
+      : null
+  let assContent: string | null = null
+  if (assPath) {
+    assContent = buildFastGlobalAss({
+      chunks: captionsEnabled ? chunkTimings : null,
+      audioDelaySec: audioDelay,
+      totalDurationSec: totalDuration,
+      title: titleCardEnabled ? { text: titleCardText, durationSec: TITLE_CARD_DURATION } : undefined,
+      outro: outroEnabled
+        ? { ctaText: outroCtaText, startSec: totalDuration - OUTRO_DURATION }
+        : undefined,
+      highlights: [...highlightByIndex.entries()].map(([i, text]) => ({
+        startSec: imageWindows[i]?.startSec ?? 0,
+        text
+      })),
+      segments: captionsEnabled ? segments : undefined,
+      imageWindows
+    })
+    fs.writeFileSync(assPath, assContent, 'utf-8')
+  }
+
+  // ══ LAYER B: parallel asset prep + render + audio premix ══════════════════
+  // Stage A — normalize with the persistent render cache (rule 13). Motion
+  // supersample 1.25× so zoompan ALWAYS crops DOWN (crisp at every zoom).
+  job.stage = 'preparing assets'
+  tel.mark('image normalization (cached)')
+  const ss = isPreview ? 1 : 1.25
+  const normW = Math.round(geo.w * ss)
+  const normH = Math.round(geo.h * ss)
+  interface NormTask {
+    idx: number
+    src: string
+    dst: string
+    blurred: boolean
+    effectVf?: string
+  }
+  const normTasks: NormTask[] = []
+  if (titleCardEnabled) {
+    normTasks.push({ idx: -1, src: ctx.imagePaths[0], dst: path.join(normDir, 'title.jpg'), blurred: true })
+  }
+  for (let i = 0; i < N; i++) {
+    normTasks.push({
+      idx: i,
+      src: ctx.imagePaths[i],
+      dst: path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
+      blurred: false,
+      effectVf: !isPreview ? effectForIndex(i)?.vf : undefined
+    })
+  }
+  if (outroEnabled) {
+    normTasks.push({ idx: -2, src: ctx.imagePaths[N - 1], dst: path.join(normDir, 'outro.jpg'), blurred: true })
+  }
+  const normWorkers = Math.min(PASS1_PARALLEL_WORKERS, normTasks.length)
+  let normDone = 0
+  let nextNorm = 0
+  let normCacheHits = 0
+  const runNormWorkerV4 = async (): Promise<void> => {
+    for (;;) {
+      const t = normTasks[nextNorm++]
+      if (!t) return
+      // Cache lookup: content hash + geometry + effect (rule 13 — the SAME
+      // asset is NEVER processed twice).
+      const key = cacheKey(
+        'norm',
+        t.src,
+        `${normW}x${normH}|${t.blurred ? 'blur' : 'sharp'}|${t.effectVf ?? 'none'}`
+      )
+      const cached = cacheFilePath('norm', key)
+      if (cached) {
+        try {
+          fs.copyFileSync(cached, t.dst)
+          normCacheHits++
+          normDone++
+          continue
+        } catch {
+          /* fall through to fresh normalize */
+        }
+      }
+      const args = buildFastNormalizeArgs(t.src, t.dst, geo, t.blurred, {
+        supersample: ss,
+        effect: t.effectVf
+      })
+      try {
+        await runFFmpeg(args)
+        cacheCommitFile('norm', key, t.dst, false)
+      } catch (firstErr) {
+        try {
+          await runFFmpeg(args)
+          cacheCommitFile('norm', key, t.dst, false)
+        } catch (err2) {
+          throw new Error(
+            `Stage A could not normalize image ${t.idx < 0 ? '(card background)' : `#${t.idx + 1}`}: ${
+              err2 instanceof Error ? err2.message : String(err2)
+            } (first attempt: ${firstErr instanceof Error ? firstErr.message : String(firstErr)})`
+          )
+        }
+      }
+      normDone++
+      job.progress = Math.min(20, Math.round((normDone / normTasks.length) * 20))
+    }
+  }
+  await Promise.all(Array.from({ length: Math.max(1, normWorkers) }, () => runNormWorkerV4()))
+  console.log(
+    `[video] Job ${job.id}: Stage A done — ${normTasks.length} images normalized (${normCacheHits} cache hits, ${normWorkers} workers)`
+  )
+  await assertUniformInputs(
+    normTasks.map((t) => t.dst),
+    `${normW},${normH},yuvj420p`,
+    'Stage A normalized images (v4 supersampled)'
+  )
+
+  // ── Chunk-parallel render + audio premix, CONCURRENTLY (rule 20) ──
+  job.stage = 'rendering video'
+  tel.mark('chunk renders + audio premix (parallel)')
+  const encoder = await detectEncoderProfile()
+  const libProfile = libx264Profile(geo.fontScale, params.audioDuration)
+  const preset = isPreview ? 'ultrafast' : libProfile.preset
+  const crf = isPreview ? '30' : libProfile.crf
+  const chunkWorkers = Math.max(1, Math.min(EFFECTIVE_CPU_CORES, plan_chunkCap(editPlan)))
+  const threadsPerChunk = Math.max(1, Math.floor(EFFECTIVE_CPU_CORES / chunkWorkers))
+  const chunkCtx: ChunkRenderCtx = {
+    totalDuration,
+    fps: geo.fps,
+    w: geo.w,
+    h: geo.h,
+    imagePath: (i) => path.join(normDir, `img-${String(i).padStart(4, '0')}.jpg`),
+    cardPath: (which) => path.join(normDir, `${which}.jpg`),
+    clipPath: (i) => brollClips[i]?.path ?? '',
+    assContent,
+    encoder,
+    preset,
+    crf,
+    threads: threadsPerChunk,
+    chunkDir
+  }
+  console.log(
+    `[video] Job ${job.id}: RIO v4 ${isPreview ? 'PREVIEW' : 'FINAL'} — ${editPlan.chunks.length} chunk(s) × ${chunkWorkers} workers (${encoder.label}, ${preset}/crf${crf}, ${geo.fps}fps, ${threadsPerChunk} threads/chunk)`
+  )
+
+  // Audio premix (voice + music bed measured + SFX + limiter) — runs WHILE
+  // the chunk renders encode. Preview skips music/SFX entirely.
+  const premixPath = path.join(jobDir, 'premixed.m4a')
+  let bedGainDb: number | null = null
+  const audioPremix = (async (): Promise<void> => {
+    if (!isPreview && params.musicPath) {
+      const ducking = await computeMusicDucking(ctx.stagedAudio, params.musicPath)
+      job.audioQc = {
+        voiceMeanDb: ducking.voiceMeanDb ?? undefined,
+        musicMeanDb: ducking.musicMeanDb ?? undefined,
+        musicBedGainDb: ducking.musicBedGainDb ?? undefined
+      }
+      bedGainDb = ducking.musicBedGainDb ?? null
+      if (ducking.musicBedGainDb != null) {
+        console.log(
+          `[video] Job ${job.id}: narration-dominant premix — voice ${ducking.voiceMeanDb?.toFixed(1)} dB, music ${ducking.musicMeanDb?.toFixed(1)} dB → bed ${ducking.musicBedGainDb.toFixed(1)} dB`
+        )
+      }
+    }
+    await premixAudioFile({
+      audioPath: ctx.stagedAudio,
+      outPath: premixPath,
+      totalDuration,
+      musicPath: isPreview ? null : params.musicPath,
+      audioDelay,
+      outroDuration: outroDur,
+      bedGainDb,
+      sfx: isPreview ? [] : sfxWindows
+    })
+  })()
+
+  const tChunks = Date.now()
+  const renderResult = await renderEditPlanChunks(editPlan, chunkCtx, {
+    workerCount: chunkWorkers,
+    onProgress: (e) => {
+      tel.observeMemory()
+      // Chunks+audio occupy 20→80 of the overall bar.
+      job.progress = Math.min(80, Math.round(20 + e.frac * 60))
+      if (job.startedAt && e.secondsDone > 1) {
+        const elapsed = Math.max(0.1, (Date.now() - tChunks) / 1000)
+        const remaining = Math.max(0, e.totalSeconds - e.secondsDone)
+        job.etaSeconds = Math.max(1, Math.round(remaining / Math.max(0.1, e.secondsDone / elapsed) + 10))
+      }
+    },
+    onChunkDone: (idx, mode, ms) => {
+      console.log(`[video] Job ${job.id}: chunk ${idx} (${mode}) done in ${(ms / 1000).toFixed(1)}s`)
+    }
+  })
+  await audioPremix
+  console.log(
+    `[video] Job ${job.id}: chunks+audio done — ${renderResult.modes.filter((m) => m === 'motion').length}/${editPlan.chunks.length} motion, ${renderResult.workers} workers`
+  )
+
+  // ── Assembly: concat (stream copy) + premix mux (stream copy both). ──
+  job.stage = 'finalizing'
+  tel.mark('assembly (concat + mux)')
+  const silentPath = path.join(jobDir, 'silent.mp4')
+  await concatChunkFiles(renderResult.chunkPaths, silentPath, editPlan.totalDuration)
+  await muxPremixedAudio(silentPath, premixPath, ctx.outputPath, editPlan.totalDuration)
+
+  // ── Audio QC (rule 21) — one bounded re-mix at bed −3 dB when clipped. ──
+  if (!isPreview) {
+    tel.mark('audio QC')
+    try {
+      const out = await probeVolumeDb(ctx.outputPath)
+      if (out?.meanDb != null) job.audioQc = { ...job.audioQc, finalMeanDb: out.meanDb }
+      if (out?.maxDb != null) job.audioQc = { ...job.audioQc, finalMaxDb: out.maxDb }
+      const clipped = out != null && out.maxDb != null && out.maxDb > -0.05
+      job.audioQc = { ...job.audioQc, clipped }
+      if (clipped && params.musicPath && bedGainDb != null) {
+        const fixed = Math.max(-40, bedGainDb - 3)
+        console.warn(
+          `[video] Job ${job.id}: audio QC — clipping (peak ${out?.maxDb?.toFixed(1)} dB) → re-mixing once at bed ${fixed} dB`
+        )
+        await premixAudioFile({
+          audioPath: ctx.stagedAudio,
+          outPath: premixPath,
+          totalDuration,
+          musicPath: params.musicPath,
+          audioDelay,
+          outroDuration: outroDur,
+          bedGainDb: fixed,
+          sfx: sfxWindows
+        })
+        await muxPremixedAudio(silentPath, premixPath, ctx.outputPath, editPlan.totalDuration)
+        job.audioQc = { ...job.audioQc, musicBedGainDb: fixed, fixed: true }
+      } else if (!clipped) {
+        console.log(
+          `[video] Job ${job.id}: audio QC PASS — mean ${out?.meanDb?.toFixed(1) ?? '?'} dB, peak ${out?.maxDb?.toFixed(1) ?? '?'} dB`
+        )
+      }
+    } catch (err) {
+      console.warn(
+        `[video] Job ${job.id}: audio QC probe failed (keeping render):`,
+        err instanceof Error ? err.message : String(err)
+      )
+    }
+  }
+
+  // ── Finalize + telemetry (rules 21-23) ──
+  tel.mark('finalize probes')
+  if (!fs.existsSync(ctx.outputPath)) {
+    throw new Error('FFmpeg finished but the output MP4 is missing.')
+  }
+  const stat = fs.statSync(ctx.outputPath)
+  if (stat.size < 10000) {
+    throw new Error(`The output MP4 is suspiciously small (${stat.size} bytes). The encode likely failed.`)
+  }
+  const measuredDuration = await probeDuration(ctx.outputPath)
+  const measuredGeo = await probeVideoGeometry(ctx.outputPath)
+  if (measuredGeo) {
+    job.videoWidth = measuredGeo.width
+    job.videoHeight = measuredGeo.height
+    console.log(
+      `[video] Job ${job.id}: geometry ${measuredGeo.width}×${measuredGeo.height} (${measuredGeo.codec}) — expected ${geo.w}×${geo.h} → ${measuredGeo.width === geo.w && measuredGeo.height === geo.h ? 'MATCH ✓' : 'MISMATCH ✗'}`
+    )
+  }
+  job.videoPath = ctx.outputPath
+  job.fileSize = stat.size
+  job.videoDuration = Math.round((measuredDuration || params.audioDuration) * 10) / 10
+  job.progress = 100
+  job.stage = 'done'
+  job.status = 'done'
+  job.doneAt = Date.now()
+  job.etaSeconds = undefined
+
+  const telemetry = tel.build({
+    engine: 'v4-chunked',
+    renderMode: isPreview ? 'preview' : 'final',
+    videoDurationSec: job.videoDuration,
+    chunkWorkers: renderResult.workers,
+    chunkModes: renderResult.modes,
+    encoder: {
+      encoder: encoder.encoder,
+      isHardware: encoder.isHardware,
+      preset,
+      crf,
+      fps: geo.fps
+    }
+  })
+  job.telemetry = telemetry
+  appendTelemetryJsonl(job, telemetry)
+  console.log(
+    `[video] Job ${job.id} DONE (v4 ${isPreview ? 'preview' : 'final'}): ${(stat.size / (1024 * 1024)).toFixed(2)}MB, ${job.videoDuration}s, ${N} images —\n  ${formatTelemetryReport(telemetry).join('\n  ')}`
+  )
+
+  // Clean intermediates (the output MP4 is self-contained).
+  try {
+    if (fs.existsSync(normDir)) fs.rmSync(normDir, { recursive: true, force: true })
+    if (fs.existsSync(chunkDir)) fs.rmSync(chunkDir, { recursive: true, force: true })
+    if (fs.existsSync(silentPath)) fs.unlinkSync(silentPath)
+    if (fs.existsSync(premixPath)) fs.unlinkSync(premixPath)
+    if (assPath && fs.existsSync(assPath)) fs.unlinkSync(assPath)
+  } catch {
+    /* ignore cleanup errors */
+  }
+}
+
+/** Chunk worker cap: 2 on this class of box (memory-first), 3+ only when the
+ *  plan is big enough to benefit AND memory allows. */
+function plan_chunkCap(plan: EditPlan): number {
+  if (plan.chunks.length <= 1) return 1
+  const avail = availableMemoryMb()
+  const cap = plan.chunks.length >= 4 && avail != null && avail > 2600 ? 3 : 2
+  return cap
+}
+
+function hashString(s: string): number {
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+
+/** Face anchors with a persistent whole-batch cache (rule 13): the batch key
+ *  is the ordered list of every image's content hash — identical image sets
+ *  (re-drives, re-renders, reused assets) skip the Python/OpenCV pass. */
+async function v4FaceAnchorsCached(
+  imagePaths: string[]
+): Promise<Map<number, FaceAnchor> | null> {
+  if (imagePaths.length === 0) return new Map()
+  const hashes = imagePaths.map((p) => contentHashSync(p))
+  const key = cacheKey('facebatch', imagePaths[0], hashes.join(','))
+  const cached = await cachedJson<FaceAnchor[]>(
+    'facebatch',
+    `${key}:v2`,
+    async () => {
+      const anchors = await detectFaceAnchors(imagePaths)
+      if (!anchors) return []
+      return [...anchors.values()]
+    }
+  )
+  if (!cached || cached.length === 0) return null
+  const out = new Map<number, FaceAnchor>()
+  cached.forEach((a, i) => out.set(a.index >= 0 ? a.index : i, a))
+  return out
+}
+
+/** Persist the telemetry of every finished render as JSONL (rule 22). */
+function appendTelemetryJsonl(job: VideoJob, t: VideoTelemetry): void {
+  try {
+    const fsx = fs
+    const line = JSON.stringify({
+      jobId: job.id,
+      at: new Date().toISOString(),
+      engine: t.engine,
+      renderMode: t.renderMode,
+      videoDurationSec: t.videoDurationSec,
+      totalProcessingMs: t.totalProcessingMs,
+      stages: t.stages,
+      chunkWorkers: t.chunkWorkers,
+      encoder: t.encoder,
+      cache: t.cache,
+      speedRatio: t.speedRatio,
+      budget: t.budget
+    })
+    fsx.appendFileSync(path.join(process.cwd(), 'db', 'render-cache', 'telemetry.jsonl'), line + '\n')
+  } catch {
+    /* telemetry persistence is best-effort */
+  }
+}
+
 /** The fast pipeline itself. Called from runVideoAssembly after the shared
  * prep (geometry, image existence, staged audio). Throws on failure — the
  * caller's catch/finally handle job error state + staged-audio cleanup. */
@@ -4232,6 +5001,18 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
 
     // Stage the audio into the job dir (so the path is stable + discoverable).
     fs.copyFileSync(params.audioPath, stagedAudio)
+
+    // ── RIO v4 — CHUNK-PARALLEL PROFESSIONAL ENGINE (default ON).
+    // AUTOTUBE_V4=0 restores the v3 fast single-pass pipeline below.
+    if (V4_ENABLED) {
+      await runV4VideoAssembly(job, params, {
+        imagePaths,
+        geo,
+        stagedAudio,
+        outputPath
+      })
+      return // v4 handled finalize; outer finally cleans stagedAudio
+    }
 
     // ── FAST SINGLE-PASS PIPELINE (2026-10 speed fix — see the big comment
     // block above). ONE normalize pass + ONE full-timeline encode replaces the
@@ -5104,6 +5885,8 @@ export interface VideoJobSnapshot {
     clipped?: boolean
     fixed?: boolean
   }
+  /** Rio v4 — wall-clock render telemetry (rule 22). */
+  telemetry?: VideoTelemetry
   createdAt: number
   doneAt?: number
 }
@@ -5147,6 +5930,7 @@ export function snapshotJob(job: VideoJob): VideoJobSnapshot {
     videoHeight: job.videoHeight,
     error: job.error,
     audioQc: job.audioQc,
+    telemetry: job.telemetry,
     createdAt: job.createdAt,
     doneAt: job.doneAt
   }

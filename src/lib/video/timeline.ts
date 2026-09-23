@@ -301,13 +301,37 @@ export function buildTimelinePlan(input: {
         }
         residual = round(D - drafts.reduce((a, d) => a + d.duration, 0))
       }
-      // Then images — bounded by the 5s RULE cap.
+      // Then images — bounded by the 5s RULE cap. WATER-FILLING: repeatedly
+      // hand every under-cap image an equal slice of the remaining residual
+      // until it is exhausted. (A single flat pass EATS the residual at
+      // capped slots — production incident 2026-09-23: weighted scenes put
+      // many slots at 5.0s with no clips available, the flat pass moved
+      // nothing, and the final pass dumped +9s onto the LAST image → 13.78s
+      // → validation failure. Water-filling converges whenever
+      // N ≥ CEILING(D/5) — total headroom N×5 ≥ D by construction.)
       if (Math.abs(residual) >= 0.001 && imgIdxs.length > 0) {
-        const per = residual / imgIdxs.length
-        for (const i of imgIdxs) {
-          drafts[i].duration = round(Math.min(MAX_IMAGE_SEGMENT_SECONDS, Math.max(0.8, drafts[i].duration + per)))
+        let guard = 0
+        while (Math.abs(residual) >= 0.001 && guard++ < 200) {
+          const open = imgIdxs.filter((i) =>
+            residual > 0
+              ? drafts[i].duration < MAX_IMAGE_SEGMENT_SECONDS - 1e-9
+              : drafts[i].duration > 0.8 + 1e-9
+          )
+          if (open.length === 0) break
+          const per = residual / open.length
+          let moved = 0
+          for (const i of open) {
+            const room =
+              residual > 0
+                ? MAX_IMAGE_SEGMENT_SECONDS - drafts[i].duration
+                : drafts[i].duration - 0.8
+            const take = Math.sign(residual) * Math.max(0, Math.min(room, Math.abs(per)))
+            drafts[i].duration = round(drafts[i].duration + take)
+            moved += take
+          }
+          if (Math.abs(moved) <= 0.0005) break
+          residual = round(D - drafts.reduce((a, d) => a + d.duration, 0))
         }
-        residual = round(D - drafts.reduce((a, d) => a + d.duration, 0))
       }
       // Final sub-residual on the LAST clip (unbounded; the validator caps
       // images only). No clip → last image (the validator catches a cap

@@ -280,7 +280,15 @@ const MAX_QUOTA_WAITS = 40
 
 /** Does a stage failure look like an exhausted AI capacity problem — the
  *  Z.ai daily quota (message OR shared state), or a Groq auth terminal
- *  verdict observed within the last 10 minutes)? */
+ *  verdict observed within the last 10 minutes)?
+ *
+ *  The shared-state shortcuts only apply when the message itself implicates
+ *  an AI call — otherwise a NON-quota bug (e.g. a timeline validation
+ *  failure) that happens to occur inside a hot-quota window gets mistaken
+ *  for a capacity problem and sleeps until the reset instead of surfacing
+ *  (2026-09-23 incident: "Media timeline validation failed" was misrouted
+ *  to an overnight quota wait because the fail-soft title-card LLM calls
+ *  had marked the Z.ai quota state minutes earlier). */
 export function isQuotaFailure(message: string): boolean {
   if (
     /quota|insufficient balance|account balance is used up|Groq rejected the API key/i.test(
@@ -289,6 +297,11 @@ export function isQuotaFailure(message: string): boolean {
   ) {
     return true
   }
+  const implicatesAiCall =
+    /\b(llm|groq|z\.ai|gpt|model|provider|api key|tokens?)\b|title.?card|highlight|outro|seo|thumbnail|rewrite|caption|voiceover|image prompt/i.test(
+      message
+    )
+  if (!implicatesAiCall) return false
   const grq = getGroqTerminal()
   if (grq && Date.now() - grq.at < 10 * 60_000) return true
   const st = getZaiQuotaState()
