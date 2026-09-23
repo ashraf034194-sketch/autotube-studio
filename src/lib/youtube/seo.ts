@@ -46,11 +46,37 @@ export interface SeoRequest {
   topic?: string
   /** Owning account — the SEO pack rides the user's OWN Groq key. */
   ownerUserId?: string
+  /** PRIMARY SUBJECT (production rules #21-25): the video's persistent main
+   *  subject. The title must naturally feature it and the thumbnail concept
+   *  must show it as the DOMINANT visual subject — never a random object that
+   *  happens to appear in the script. */
+  primarySubject?: string
+}
+
+// ── INTERNAL QUALITY SCORES (production rule #27) ─────────────────────────
+//
+// Deterministic, MEASURABLE criteria — topic relevance, keyword presence,
+// length windows, structure, subject anchoring. These are INTERNAL quality
+// targets for our own optimization (title 95 / description 90 / tags 93 /
+// thumbnail 97), explicitly NOT a claim about any real-world YouTube score.
+
+export interface SeoQualityScores {
+  /** Internal quality target: 95/100. */
+  title: number
+  /** Internal quality target: 90/100. */
+  description: number
+  /** Internal quality target: 93/100. */
+  tags: number
+  /** Internal quality target: 97/100. */
+  thumbnail: number
 }
 
 export interface SeoResult {
   pack: YoutubeSeoPack
   source: 'llm' | 'fallback'
+  /** Internal quality scores (measurable criteria — NOT a guaranteed
+   *  real-world YouTube score). */
+  scores: SeoQualityScores
 }
 
 // ── limits (YouTube hard caps, kept slightly under) ─────────────────────────
@@ -164,7 +190,7 @@ function buildPrompt(req: SeoRequest): string {
 VIDEO CONTEXT:
 - Full narration script (below) — the video's actual spoken content
 - Video duration: ~${durMin} minutes
-${req.topic ? `- Topic hint from the creator: ${req.topic}` : ''}
+${req.primarySubject ? `- THE VIDEO'S MAIN SUBJECT: ${req.primarySubject} — the video is ABOUT this subject. The title must naturally feature it, and the thumbnail concept must show IT as the dominant visual subject (never a random object that merely appears in the script).\n` : ''}${req.topic ? `- Topic hint from the creator: ${req.topic}` : ''}
 
 Return ONLY a valid JSON object (no markdown fences, no commentary) with EXACTLY these keys:
 {
@@ -322,13 +348,139 @@ function packIsUsable(pack: YoutubeSeoPack): boolean {
   )
 }
 
+// ── INTERNAL QUALITY SCORING (production rule #27) ─────────────────────────
+//
+// Every score is computed from MEASURABLE criteria on the produced pack —
+// it is our own optimization target ("Internal Quality Score"), never a
+// claim about a real-world YouTube score.
+
+const CURIOSITY_POWER_WORDS = new Set([
+  'secret', 'secrets', 'truth', 'untold', 'hidden', 'forgotten', 'real',
+  'story', 'legend', 'rise', 'fall', 'inside', 'behind', 'why', 'how',
+  'never', 'finally', 'shocking', 'impossible', 'amazing', 'incredible',
+  'greatest', 'best', 'worst', 'most', 'ever', 'changed', 'broke', 'won',
+  'lost', 'last', 'first', 'vs', 'before', 'after', 'what', 'actually'
+])
+
+function clampScore(n: number): number {
+  return Math.max(0, Math.min(100, Math.round(n)))
+}
+
+/** Title score: length window, main-keyword presence, curiosity word,
+ *  accuracy (script overlap), no caps-screaming, no stuffing. */
+function scoreTitle(title: string, req: SeoRequest): number {
+  if (!title) return 0
+  let s = 30
+  const len = title.length
+  if (len >= 30 && len <= 70) s += 20
+  else if (len >= 20 && len <= 85) s += 10
+  else s -= 5
+  const lower = title.toLowerCase()
+  const subject = (req.primarySubject ?? req.topic ?? '').toLowerCase().trim()
+  if (subject && subject.length >= 3) {
+    const token = subject.split(/\s+/)[0]
+    if (token && lower.includes(token)) s += 25
+    else if (lower.includes(subject)) s += 25
+  }
+  const words = lower.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean)
+  if (words.some((w) => CURIOSITY_POWER_WORDS.has(w))) s += 15
+  // Accuracy: shares a distinctive word with the actual script.
+  const scriptLower = ` ${req.script.toLowerCase()} `
+  if (words.some((w) => w.length > 4 && scriptLower.includes(` ${w} `))) s += 10
+  // No ALL-CAPS screaming (≥60% uppercase letters).
+  const letters = title.replace(/[^A-Za-z]/g, '')
+  if (letters.length > 0 && (title.match(/[A-Z]/g)?.length ?? 0) / letters.length > 0.6) s -= 10
+  // No keyword stuffing (any word 3+ times).
+  const counts = new Map<string, number>()
+  for (const w of words) counts.set(w, (counts.get(w) ?? 0) + 1)
+  if ([...counts.values()].some((c) => c >= 3)) s -= 10
+  return clampScore(s)
+}
+
+/** Description score: hook + length + keyword coverage + chapters + CTA +
+ *  hashtags + readability (paragraph structure). */
+function scoreDescription(description: string, pack: YoutubeSeoPack, req: SeoRequest): number {
+  if (!description) return 0
+  let s = 15
+  if (description.length >= 250) s += 15
+  else if (description.length >= 120) s += 8
+  const lower = description.toLowerCase()
+  const subject = (req.primarySubject ?? req.topic ?? '').toLowerCase().trim()
+  if (subject && (lower.includes(subject) || lower.includes(subject.split(/\s+/)[0]))) s += 15
+  // Keyword coverage: top script words present in the description.
+  const freq = new Map<string, number>()
+  for (const w of req.script.toLowerCase().match(/[a-z]{5,}/g) ?? []) {
+    if (!STOPWORDS.has(w)) freq.set(w, (freq.get(w) ?? 0) + 1)
+  }
+  const topWords = [...freq.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([w]) => w)
+  const covered = topWords.filter((w) => lower.includes(w)).length
+  s += Math.round((covered / Math.max(1, topWords.length)) * 25)
+  if (pack.chapters.length >= 3) s += 10
+  if (/subscribe/i.test(description)) s += 10 // call-to-action
+  if (description.includes('#')) s += 5
+  // Readability: no 600+ char wall of text.
+  const longestPara = description.split(/\n+/).reduce((m, p) => Math.max(m, p.length), 0)
+  if (longestPara > 0 && longestPara < 600) s += 10
+  return clampScore(s)
+}
+
+/** Tags score: count window, subject presence, relevance (script overlap),
+ *  specificity (multi-word tags), no stuffing. */
+function scoreTags(tags: string[], req: SeoRequest): number {
+  if (tags.length === 0) return 0
+  let s = 20
+  if (tags.length >= 10 && tags.length <= 20) s += 15
+  else if (tags.length >= 6) s += 8
+  const subject = (req.primarySubject ?? req.topic ?? '').toLowerCase().trim()
+  if (subject && tags.some((t) => t.includes(subject) || subject.includes(t))) s += 25
+  else if (subject && tags.some((t) => subject.split(/\s+/).some((tok) => t.includes(tok)))) s += 15
+  // Relevance: fraction of tags sharing a word with the script/subject.
+  const scriptLower = ` ${req.script.toLowerCase()} `
+  const relevant = tags.filter(
+    (t) => t.split(/\s+/).some((w) => w.length > 3 && scriptLower.includes(` ${w} `)) || (subject && t.includes(subject))
+  ).length
+  s += Math.round((relevant / tags.length) * 30)
+  // Specificity: ≥3 multi-word (long-tail) tags.
+  if (tags.filter((t) => t.trim().split(/\s+/).length >= 2).length >= 3) s += 10
+  return clampScore(s)
+}
+
+/** Thumbnail score (design-stage, on the concept+overlay text): subject
+ *  clarity, text length/caps, contrast keywords, concept specificity,
+ *  mobile readability guidance. */
+function scoreThumbnail(pack: YoutubeSeoPack, req: SeoRequest): number {
+  let s = 20
+  const concept = pack.thumbnailConcept.toLowerCase()
+  const subject = (req.primarySubject ?? req.topic ?? '').toLowerCase().trim()
+  // SUBJECT RULE (#25): the thumbnail prioritizes the video's main subject.
+  if (subject && (concept.includes(subject) || concept.includes(subject.split(/\s+/)[0]))) s += 35
+  const textWords = pack.thumbnailText.trim().split(/\s+/).filter(Boolean)
+  if (textWords.length >= 2 && textWords.length <= 6) s += 15
+  const letters = pack.thumbnailText.replace(/[^A-Za-z]/g, '')
+  if (letters.length > 0 && (pack.thumbnailText.match(/[A-Z]/g)?.length ?? 0) === letters.length) s += 5
+  if (/high contrast|contrast|dramatic|vibrant|bold/i.test(concept)) s += 15
+  if (concept.length >= 60) s += 10
+  return clampScore(s)
+}
+
+/** Compute all four INTERNAL quality scores for a finished pack. */
+export function scoreSeoPack(pack: YoutubeSeoPack, req: SeoRequest): SeoQualityScores {
+  return {
+    title: scoreTitle(pack.title, req),
+    description: scoreDescription(pack.description, pack, req),
+    tags: scoreTags(pack.tags, req),
+    thumbnail: scoreThumbnail(pack, req)
+  }
+}
+
 // ── public entry ─────────────────────────────────────────────────────────────
 
 export async function buildYoutubeSeoPack(req: SeoRequest): Promise<SeoResult> {
   const script = req.script?.trim() ?? ''
   if (script.length < 120) {
     // not enough narration to analyze — heuristic pack straight away
-    return { pack: localFallbackPack(req), source: 'fallback' }
+    const pack = localFallbackPack(req)
+    return { pack, source: 'fallback', scores: scoreSeoPack(pack, req) }
   }
 
   const prompt = buildPrompt(req)
@@ -342,10 +494,11 @@ export async function buildYoutubeSeoPack(req: SeoRequest): Promise<SeoResult> {
       console.log(
         `[youtube-seo] LLM pack ready — title "${pack.title.slice(0, 50)}…" · ${pack.tags.length} tags · ${pack.chapters.length} chapters`
       )
-      return { pack, source: 'llm' }
+      return { pack, source: 'llm', scores: scoreSeoPack(pack, req) }
     }
   }
 
   console.log('[youtube-seo] LLM unusable — using local heuristic pack.')
-  return { pack: localFallbackPack(req), source: 'fallback' }
+  const pack = localFallbackPack(req)
+  return { pack, source: 'fallback', scores: scoreSeoPack(pack, req) }
 }

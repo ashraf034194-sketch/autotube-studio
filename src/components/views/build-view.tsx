@@ -484,7 +484,13 @@ export function BuildView({ onNavigate }: { onNavigate: (page: AppPage) => void 
             )}
 
           {/* ── 3. THE AGENT OFFICE — the live studio floor (the hero) ── */}
-          <AgentOffice snap={snap} now={nowTick} aiPaused={aiPaused} aiChecking={aiChecking} />
+          <AgentOffice
+            snap={snap}
+            now={nowTick}
+            aiPaused={aiPaused}
+            aiChecking={aiChecking}
+            onNavigate={onNavigate}
+          />
 
           {/* ── 4. FAILURE — honest error (no whole-run Retry here; the
                      wizard still holds the script + choices) ── */}

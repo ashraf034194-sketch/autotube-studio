@@ -10,11 +10,12 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { POST as videoPOST, GET as videoGET } from '@/app/api/video/route'
 import { bridgeControl } from '@/lib/flow-bridge'
-import { finalizeScheduledPublish } from './publish-finalize'
+import { finalizeScheduledPublish, ensureCompletionPackage } from './publish-finalize'
 import { persistRunNow, persistRunSoon } from './persist'
 import { estimateQuotaResetAt, getGroqTerminal, getZaiQuotaState } from '@/lib/llm-wrapper'
 import {
   STAGE_LABELS,
+  type AutopilotArtifacts,
   type AutopilotJob,
   type AutopilotSettings,
   type AutopilotStage,
@@ -547,6 +548,7 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
       textHighlightsCount?: number
       outroApplied?: boolean
       resolution?: string
+      audioQc?: AutopilotArtifacts['audioQc']
     }>((resolve, reject) => {
       const deadline = Date.now() + DEADLINE.video
       const tick = async (): Promise<void> => {
@@ -585,6 +587,7 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
               textHighlightsCount?: number
               outroApplied?: boolean
               resolution?: string
+              audioQc?: AutopilotArtifacts['audioQc']
             }
           | undefined
 
@@ -650,6 +653,11 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
       outroCtaText: videoDone.outroCtaText,
       featuresApplied: features
     }
+    // AUDIO QC TELEMETRY (production rules #13-16): the measured
+    // narration-dominant mix proof rides the artifacts for the final report.
+    if (videoDone.audioQc) {
+      job.artifacts.audioQc = videoDone.audioQc
+    }
     finishStage(
       job,
       'video',
@@ -671,11 +679,25 @@ export async function runVideoStage(job: AutopilotJobInternal): Promise<void> {
     // viral thumbnail + persistent file copy + the ScheduledUpload row).
     // The user may already be gone — nothing below needs a browser. Capture
     // the script BEFORE the resume context is freed below.
+    //
+    // NO plan (or the schedule fails) → the ALWAYS-RUN completion package
+    // (production rules #17-27): the publishing state is checked, and when
+    // the video was NOT actually uploaded/scheduled the complete YouTube SEO
+    // package (title · description · tags · thumbnail + internal quality
+    // scores) is generated automatically — the run never shows as
+    // incomplete, and the user never has to connect YouTube first.
+    const scriptForPublish = resume.script
+    const videoJobIdForPublish = videoStartData.jobId
+    const durationForPublish = videoDone.videoDuration
     if (job.publishPlan) {
-      const script = resume.script
-      const videoJobId = videoStartData.jobId
-      const duration = videoDone.videoDuration
-      void finalizeScheduledPublish(job, videoJobId, script, duration)
+      void finalizeScheduledPublish(job, videoJobIdForPublish, scriptForPublish, durationForPublish).finally(() => {
+        // The scheduled flow stores its own package on success; when the
+        // schedule FAILED (channel not connected / disk error), the
+        // completion package still must exist — rules #19-20.
+        void ensureCompletionPackage(job, videoJobIdForPublish, scriptForPublish, durationForPublish)
+      })
+    } else {
+      void ensureCompletionPackage(job, videoJobIdForPublish, scriptForPublish, durationForPublish)
     }
 
     job.resume = undefined // free the audio buffer

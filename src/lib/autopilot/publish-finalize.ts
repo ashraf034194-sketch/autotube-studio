@@ -31,6 +31,22 @@ import { persistRunNow } from './persist'
 /** Persistent video store (same lifetime as the SQLite db + thumbnails). */
 const PERSISTED_VIDEO_ROOT = path.join(process.cwd(), 'db', 'videos')
 
+/** Derive the run's persistent PRIMARY subject for the SEO pack (production
+ *  rules #21-25): the mirrored profile wins; legacy runs fall back to the
+ *  most frequent slot entity. */
+function primarySubjectOf(job: AutopilotJobInternal): string | undefined {
+  const mirrored = (job.live?.images as { primarySubject?: string } | undefined)?.primarySubject
+  if (mirrored && mirrored.trim().length >= 2) return mirrored.trim()
+  const entities = job.live?.images?.slotEntities ?? []
+  const counts = new Map<string, number>()
+  for (const e of entities) {
+    const k = (e ?? '').trim()
+    if (k.length >= 2) counts.set(k, (counts.get(k) ?? 0) + 1)
+  }
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
+  return top?.[0]
+}
+
 /**
  * Finalize one completed run's automatic publish. NEVER throws — failures are
  * recorded on job.publish (the run itself already succeeded).
@@ -72,12 +88,33 @@ export async function finalizeScheduledPublish(
     publish.status = 'seo'
     logOfficeEvent(job, 'publish', 'handoff', 'Final cut handed to the publisher')
     logOfficeEvent(job, 'publish', 'start', 'Writing the title, description & tags (SEO pack)')
-    const { pack } = await buildYoutubeSeoPack({
+    const primarySubject = primarySubjectOf(job)
+    const { pack, scores } = await buildYoutubeSeoPack({
       script: script.slice(0, 40_000),
       ...(durationSeconds ? { durationSeconds } : {}),
-      ownerUserId: job.userId
+      ownerUserId: job.userId,
+      ...(primarySubject ? { primarySubject } : {})
     })
     publish.title = pack.title
+    // The completed run keeps the FULL package (rules #21-27): title,
+    // description, tags, chapters + the INTERNAL quality scores — available
+    // in the deliverable UI regardless of how the upload itself goes.
+    job.artifacts.seoPackage = {
+      status: 'ready',
+      generatedAt: Date.now(),
+      source: 'llm',
+      ...(primarySubject ? { primarySubject } : {}),
+      title: pack.title,
+      description: pack.description,
+      tags: pack.tags,
+      hashtags: pack.hashtags,
+      chapters: pack.chapters,
+      categoryId: pack.categoryId,
+      thumbnailText: pack.thumbnailText,
+      scores,
+      published: true,
+      reason: 'Upload scheduled — package generated during publish preparation.'
+    }
 
     // ── 2 — viral thumbnail (AI image, direct call — best-effort) ──
     publish.status = 'thumbnail'
@@ -96,6 +133,12 @@ export async function finalizeScheduledPublish(
         fs.statSync(resolved).size > 1024
       ) {
         thumbnailPath = resolved
+        // The deliverable UI serves this exact file.
+        if (job.artifacts.seoPackage) {
+          job.artifacts.seoPackage.thumbnailUrl = thumb.url
+          job.artifacts.seoPackage.thumbnailVersion = thumb.version
+          job.artifacts.seoPackage.thumbnailPath = resolved
+        }
       }
     } catch (err) {
       console.warn(
@@ -173,6 +216,148 @@ export async function finalizeScheduledPublish(
       await persistRunNow(job)
     } catch {
       /* best-effort — the run itself already succeeded */
+    }
+  }
+}
+
+/**
+ * THE ALWAYS-RUN COMPLETION PACKAGE (production rules #17-27).
+ *
+ * After ALL scenes are rendered and the complete video exists, the system
+ * performs the final publishing check:
+ *
+ *   - Is the YouTube channel connected? Has the video actually been uploaded
+ *     or scheduled? (A successful RENDER never implies a successful PUBLISH —
+ *     the real ScheduledUpload state decides.)
+ *   - If YES → the scheduled flow already stored the package; nothing to do.
+ *   - If NO  → the system DOES NOT stop, DOES NOT show an incomplete project,
+ *     and NEVER requires the user to connect YouTube first. Instead it
+ *     AUTOMATICALLY generates the complete YouTube SEO package — title,
+ *     description, tags, and a thumbnail designed around the video's PRIMARY
+ *     subject — each carrying an INTERNAL quality score (measurable criteria,
+ *     never a claimed real-world YouTube score). The user never has to ask.
+ *
+ * NEVER throws: failures land on job.artifacts.seoPackage.status = 'failed'.
+ */
+export async function ensureCompletionPackage(
+  job: AutopilotJobInternal,
+  videoJobId: string,
+  script: string,
+  durationSeconds?: number
+): Promise<void> {
+  try {
+    // Already delivered (the scheduled-publish flow stores its own copy).
+    if (job.artifacts.seoPackage?.status === 'ready') return
+    // A successful schedule owns the pack path (finalizeScheduledPublish).
+    if (job.publish?.status === 'scheduled' || job.publish?.status === 'seo' || job.publish?.status === 'thumbnail') {
+      return
+    }
+
+    job.artifacts.seoPackage = { status: 'pending' }
+    logOfficeEvent(job, 'publish', 'start', 'Preparing the complete YouTube package (title, description, tags, thumbnail)')
+
+    const primarySubject = primarySubjectOf(job)
+    const { pack, source, scores } = await buildYoutubeSeoPack({
+      script: script.slice(0, 40_000),
+      ...(durationSeconds ? { durationSeconds } : {}),
+      ownerUserId: job.userId,
+      ...(primarySubject ? { primarySubject } : {})
+    })
+
+    // ── the actual publishing state, verified — not assumed (rule #18) ──
+    const yt = await db.youtubeSettings.findUnique({ where: { userId: job.userId } }).catch(() => null)
+    const connected = Boolean(yt)
+    const reason = connected
+      ? 'Channel connected but no upload/schedule was configured — everything below is ready to paste into YouTube.'
+      : 'YouTube channel not connected — no upload was attempted. Everything below is ready to paste into YouTube.'
+
+    const seo = {
+      // Stay 'pending' until the thumbnail below resolves (success OR
+      // failure) — the UI polls until 'ready', and a package that flips
+      // ready BEFORE its thumbnail lands would freeze the last poll showing
+      // "Thumbnail unavailable" forever.
+      status: 'pending' as 'pending' | 'ready',
+      generatedAt: Date.now(),
+      source,
+      ...(primarySubject ? { primarySubject } : {}),
+      title: pack.title,
+      description: pack.description,
+      tags: pack.tags,
+      hashtags: pack.hashtags,
+      chapters: pack.chapters,
+      categoryId: pack.categoryId,
+      thumbnailText: pack.thumbnailText,
+      scores,
+      published: false,
+      reason
+    }
+    job.artifacts.seoPackage = seo
+
+    // ── THUMBNAIL (rules #24-25 — one of the most important outputs) ──
+    // Designed around the PRIMARY subject (a Ronaldo documentary gets a
+    // Ronaldo-dominant thumbnail — never a random frame or a bus). Best
+    // effort: a missing thumbnail never fails the package.
+    let withThumb: typeof seo & { thumbnailUrl?: string; thumbnailVersion?: string; thumbnailPath?: string } = seo
+    try {
+      const thumb = await generateViralThumbnail({
+        videoJobId,
+        text: pack.thumbnailText,
+        concept: pack.thumbnailConcept
+      })
+      const resolved = path.resolve(thumb.path)
+      if (
+        resolved.startsWith(THUMBNAIL_ROOT + path.sep) &&
+        fs.existsSync(resolved) &&
+        fs.statSync(resolved).size > 1024
+      ) {
+        withThumb = {
+          ...seo,
+          thumbnailUrl: thumb.url,
+          thumbnailVersion: thumb.version,
+          thumbnailPath: resolved
+        }
+      }
+    } catch (err) {
+      console.warn(
+        `[autopilot ${job.id}] completion-package thumbnail failed (package delivered without one): ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      )
+    }
+
+    // ── flip to READY only now — the thumbnail (or its honest absence) is
+    // final, so the UI's last poll sees the complete deliverable. ──
+    job.artifacts.seoPackage = { ...withThumb, status: 'ready' }
+
+    logOfficeEvent(
+      job,
+      'publish',
+      'done',
+      connected
+        ? 'Video complete — not uploaded/scheduled. The full YouTube SEO package is ready (copy any piece, or upload from here).'
+        : 'Video complete — YouTube not connected, so no upload was attempted. The full YouTube package (title · description · tags · thumbnail) is ready.'
+    )
+    await persistRunNow(job)
+    console.log(
+      `[autopilot ${job.id}] COMPLETION PACKAGE ready (${connected ? 'channel connected, not scheduled' : 'channel not connected'}) — ` +
+        `title(${scores.title}) desc(${scores.description}) tags(${scores.tags}) thumb(${scores.thumbnail}) internal scores — ` +
+        `${primarySubject ? `subject: ${primarySubject}; ` : ''}${job.artifacts.seoPackage.thumbnailUrl ? 'thumbnail included' : 'no thumbnail'}`
+    )
+  } catch (err) {
+    job.artifacts.seoPackage = {
+      status: 'failed',
+      error: err instanceof Error ? err.message : String(err)
+    }
+    logOfficeEvent(
+      job,
+      'publish',
+      'error',
+      `The YouTube package could not be generated — ${job.artifacts.seoPackage.error} (the finished video is still downloadable)`
+    )
+    try {
+      await persistRunNow(job)
+    } catch {
+      /* best-effort */
     }
   }
 }

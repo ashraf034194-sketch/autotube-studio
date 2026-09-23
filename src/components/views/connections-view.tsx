@@ -573,6 +573,7 @@ export function ConnectionsView({ onNavigate }: ConnectionsViewProps) {
             now={nowTick}
             aiPaused={imagesStageActive && !anyReady && focusSnap?.status === 'awaiting_images'}
             aiChecking={imagesStageActive && bridge === null && focusSnap?.status === 'awaiting_images'}
+            onNavigate={onNavigate}
           />
         </motion.div>
       )}

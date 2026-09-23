@@ -175,6 +175,9 @@ export interface ImagesLive {
   /** RULE 1 — the ENTITY each slot's image must depict (index-aligned with
    *  prompts; the relevance-validation anchor). */
   slotEntities?: string[]
+  /** PRIMARY_SUBJECT_PROFILE (production rule #4): the video's persistent
+   *  main subject — mirrored for restart-safe revival + the SEO pack. */
+  primarySubject?: string
   error?: string
 }
 
@@ -225,6 +228,23 @@ export interface AutopilotArtifacts {
     outroCtaText?: string
     featuresApplied: string[]
   }
+  /** AUDIO QC (production rule #16): measured loudness of the final mix —
+   *  narration-dominance proof + clipping check results. */
+  audioQc?: {
+    voiceMeanDb?: number
+    musicMeanDb?: number
+    musicBedGainDb?: number
+    duckingRatio?: number
+    finalMeanDb?: number
+    finalMaxDb?: number
+    clipped?: boolean
+    fixed?: boolean
+  }
+  /** AUTO SEO PACKAGE (production rules #17-27): generated for EVERY
+   *  completed run whose video was not actually published (not connected /
+   *  upload failed / no schedule). Contains the full YouTube-ready pack +
+   *  INTERNAL quality scores — never presented as guaranteed YouTube scores. */
+  seoPackage?: SeoPackageState
 }
 
 // ── Pre-set YouTube publish plan (schedule chosen BEFORE the run starts) ─────
@@ -252,6 +272,56 @@ export interface PublishState {
   uploadId?: string
   /** The auto-generated title (shown while scheduling + after). */
   title?: string
+  error?: string
+}
+
+// ── AUTO SEO PACKAGE (production rules #19-27) ──────────────────────────────
+//
+// When publishing is NOT completed (channel not connected / upload failed /
+// not scheduled), the system AUTOMATICALLY creates the complete YouTube SEO
+// package — the user never has to request it. All scores are INTERNAL quality
+// targets computed from measurable criteria; they are explicitly NOT claimed
+// to be real-world YouTube scores.
+
+export interface SeoQualityScores {
+  /** 0-100 — topic relevance, main keyword presence, clarity, curiosity,
+   *  length, accuracy. Internal quality target: 95. */
+  title: number
+  /** 0-100 — relevance, keyword coverage, readability, structure.
+   *  Internal quality target: 90. */
+  description: number
+  /** 0-100 — relevance, topic coverage, variations, specificity.
+   *  Internal quality target: 93. */
+  tags: number
+  /** 0-100 — subject clarity, readability, hierarchy, contrast, simplicity,
+   *  topic relevance, mobile visibility. Internal quality target: 97. */
+  thumbnail: number
+}
+
+export interface SeoPackageState {
+  status: 'pending' | 'ready' | 'failed'
+  generatedAt?: number
+  /** 'llm' = the SEO strategist LLM wrote it; 'fallback' = local heuristic. */
+  source?: 'llm' | 'fallback'
+  /** The video's persistent PRIMARY subject (thumbnail + title anchor). */
+  primarySubject?: string
+  title?: string
+  description?: string
+  tags?: string[]
+  hashtags?: string[]
+  chapters?: { time: string; label: string }[]
+  categoryId?: string
+  thumbnailText?: string
+  /** /api/youtube/thumbnail?jobId=<videoJobId>&v=<version> — browser URL. */
+  thumbnailUrl?: string
+  thumbnailVersion?: string
+  /** Absolute path on disk (server-side upload use). */
+  thumbnailPath?: string
+  scores?: SeoQualityScores
+  /** True when the video was actually uploaded/scheduled on YouTube (the
+   *  package was then generated for reference/archive only). */
+  published?: boolean
+  reason?: string
   error?: string
 }
 

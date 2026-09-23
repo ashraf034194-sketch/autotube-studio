@@ -73,6 +73,137 @@ export interface EntityPlan {
   characters: string[]
 }
 
+// ── INCIDENTAL-WORD BLOCKLIST (production rule #2) ──────────────────────────
+//
+// Words that appear in narration but are NOT important enough to become the
+// visual focus. "Ronaldo traveled by bus" must produce a RONALDO image, never
+// a bus image; "he was surrounded by nature" must not switch to a random
+// landscape. These words may still appear INSIDE a query as trailing context,
+// but they can NEVER be the subject of one, and a window whose only content
+// words are incidental words anchors straight back to the primary subject.
+export const INCIDENTAL_VISUAL_WORDS = new Set([
+  // The owner's explicit list
+  'bus', 'car', 'road', 'tree', 'nature', 'building', 'street', 'water', 'sky',
+  'food', 'phone', 'room', 'weather',
+  // Common narration furniture of the same class
+  'cars', 'buses', 'roads', 'trees', 'buildings', 'streets', 'skies', 'phones',
+  'rooms', 'chair', 'chairs', 'table', 'tables', 'door', 'doors', 'window',
+  'windows', 'wall', 'walls', 'floor', 'ceiling', 'bed', 'desk', 'lamp',
+  'shirt', 'jacket', 'shoes', 'clothes', 'hat', 'glasses', 'watch', 'bag',
+  'bags', 'box', 'boxes', 'paper', 'papers', 'letter', 'cup', 'coffee', 'tea',
+  'meal', 'meals', 'breakfast', 'lunch', 'dinner', 'drink', 'drinks',
+  'morning', 'evening', 'night', 'afternoon', 'moment', 'moments', 'silence',
+  'voice', 'voices', 'sound', 'sounds', 'noise', 'word', 'words', 'name',
+  'names', 'eyes', 'hand', 'hands', 'face', 'smile', 'tears', 'breath',
+  'wind', 'rain', 'snow', 'storm', 'sun', 'sunlight', 'moonlight', 'light',
+  'shadow', 'grass', 'flowers', 'leaf', 'leaves', 'forest', 'hill', 'hills',
+  'river', 'lake', 'sea', 'ocean', 'beach', 'mountain', 'mountains', 'valley',
+  'bridge', 'gate', 'airport', 'station', 'hotel', 'house', 'home', 'apartment',
+  'office', 'shop', 'store', 'restaurant', 'cafe', 'school', 'hospital',
+  'city', 'town', 'village', 'country', 'world'
+])
+
+/** True when a single content word is incidental (never a visual subject). */
+export function isIncidentalWord(word: string): boolean {
+  return INCIDENTAL_VISUAL_WORDS.has(word.toLowerCase().replace(/[^a-z]/g, ''))
+}
+
+// ── PRIMARY_SUBJECT_PROFILE (production rule #4) ────────────────────────────
+//
+// Once the system identifies the main subject of the video, this profile is
+// persistent for the ENTIRE project: the image engine keeps prioritizing
+// subject-related visuals whenever they are appropriate, and never randomly
+// replaces the main visual subject with generic objects mentioned in the
+// narration. Persons outrank everything (a documentary is about its person);
+// otherwise the highest-importance entity wins.
+export interface PrimarySubjectProfile {
+  name: string
+  type: ScriptEntityType
+  importance: number
+  aliases: string[]
+  /** Deterministic visual-variant seeds — "Ronaldo playing football",
+   *  "Ronaldo training", … (query diversity of SOURCE, never of subject). */
+  visualVariants: string[]
+}
+
+const SUBJECT_VARIANTS = [
+  'portrait',
+  'documentary',
+  'archive photo',
+  'career',
+  'history',
+  'interview',
+  'press conference',
+  'behind the scenes',
+  'early years',
+  'greatest moments',
+  'rare photo',
+  'vintage photo'
+]
+
+/** Build the video's persistent PRIMARY subject from the ranked entity plan.
+ *  Returns null only when the script yielded no entities at all. */
+export function buildPrimarySubjectProfile(
+  entities: ScriptEntity[],
+  opts?: { characterPrompt?: string }
+): PrimarySubjectProfile | null {
+  // CHARACTER LOCK wins outright — the user named the subject.
+  if (opts?.characterPrompt && opts.characterPrompt.trim().length >= 3) {
+    const name = opts.characterPrompt.trim().slice(0, 80)
+    return {
+      name,
+      type: 'person',
+      importance: 100,
+      aliases: [],
+      visualVariants: SUBJECT_VARIANTS
+    }
+  }
+  const ranked = [...entities].sort((a, b) => {
+    // Persons first (tier), then importance, then mentions.
+    const tier = (e: ScriptEntity): number => (e.type === 'person' ? 0 : 1)
+    return tier(a) - tier(b) || b.importance - a.importance || b.mentions - a.mentions
+  })
+  const top = ranked[0]
+  if (!top) return null
+  return {
+    name: top.name,
+    type: top.type,
+    importance: top.importance,
+    aliases: top.aliases,
+    visualVariants: SUBJECT_VARIANTS
+  }
+}
+
+// ── VISUAL PRIORITY HIERARCHY (production rule #5) ───────────────────────────
+//
+// 1 = main character / primary subject
+// 2 = important secondary character
+// 3 = important event
+// 4 = important action   (scene-context words — handled by query context)
+// 5 = important object / product
+// 6 = important place / environment
+// 7 = generic contextual B-roll
+// A lower-priority item must NEVER replace a higher-priority subject merely
+// because its keyword appears in the narration.
+export type VisualPriorityTier = 1 | 2 | 3 | 4 | 5 | 6 | 7
+
+export function visualPriorityTier(
+  entity: ScriptEntity | undefined,
+  profile: PrimarySubjectProfile | null
+): VisualPriorityTier {
+  if (!entity) return 7
+  const isPrimary =
+    profile != null &&
+    (entity.name.toLowerCase() === profile.name.toLowerCase() ||
+      profile.aliases.some((a) => a.toLowerCase() === entity.name.toLowerCase()))
+  if (isPrimary) return 1
+  if (entity.type === 'person') return 2
+  if (entity.type === 'event') return 3
+  if (entity.type === 'product' || entity.type === 'object') return 5
+  if (entity.type === 'place' || entity.type === 'scene') return 6
+  return 7 // organization/topic/anything else → generic B-roll tier
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 const STOPWORDS = new Set([
@@ -115,7 +246,11 @@ function countMentions(script: string, names: string[]): number {
 
 /** Which entities are mentioned in a text window (word-boundary match). */
 function entitiesInWindow(text: string, entities: ScriptEntity[]): ScriptEntity[] {
-  const hay = ` ${text.toLowerCase()} `
+  // Sentence-ending punctuation is normalized to spaces FIRST — "the career
+  // of Cristiano Ronaldo." must still match the multi-token "Cristiano
+  // Ronaldo" (a period directly after the name used to break the phrase
+  // match, silently degrading subject anchoring on the local path).
+  const hay = ` ${text.toLowerCase().replace(/[.,;:!?"()]+/g, ' ').replace(/\s+/g, ' ')} `
   const out: ScriptEntity[] = []
   for (const e of entities) {
     const names = [e.name, ...e.aliases].map((n) => n.toLowerCase().trim()).filter((n) => n.length >= 3)
@@ -147,14 +282,28 @@ function entitiesInWindow(text: string, entities: ScriptEntity[]): ScriptEntity[
   return out.sort((a, b) => b.importance - a.importance)
 }
 
-/** The most distinctive content word in a window (for the alternate query). */
+/** The most distinctive NON-INCIDENTAL content word in a window (scene
+ *  context). Incidental words (bus, nature, road…) are dropped BEFORE the
+ *  pick — they may ride along inside a query as context, but they can never
+ *  BE the visual subject (production rule #2). */
 function sceneWord(text: string): string {
   const ws = words(text)
     .map((w) => w.toLowerCase())
-    .filter((w) => w.length > 3 && !STOPWORDS.has(w))
+    .filter((w) => w.length > 3 && !STOPWORDS.has(w) && !INCIDENTAL_VISUAL_WORDS.has(w))
   if (ws.length === 0) return ''
-  // Longest non-stopword — distinctive beats frequent for scene context.
+  // Longest non-stopword, non-incidental word — distinctive beats frequent.
   return ws.reduce((a, b) => (b.length > a.length ? b : a), ws[0])
+}
+
+/** Up to two distinctive non-incidental scene words, in narration order —
+ *  appended to the subject for semantic queries ("Ronaldo match",
+ *  "Ronaldo trophy celebration"). */
+function scenePhrase(text: string, maxWords = 2): string {
+  const ws = words(text)
+    .map((w) => w.toLowerCase())
+    .filter((w) => w.length > 3 && !STOPWORDS.has(w) && !INCIDENTAL_VISUAL_WORDS.has(w))
+  const unique = Array.from(new Set(ws))
+  return unique.slice(0, maxWords).join(' ')
 }
 
 // ── Local entity extraction (deterministic, zero AI) ─────────────────────────
@@ -333,20 +482,49 @@ export async function analyzeScriptEntities(
   return { source: 'local', entities }
 }
 
-// ── Public: slot query planning ──────────────────────────────────────────────
+// ── Public: slot query planning (SEMANTIC v2 — production rules #1-7) ───────
+
+/** Pick a window's anchor entity by VISUAL PRIORITY HIERARCHY first (primary
+ *  subject > secondary person > event > object > place), importance second —
+ *  a place/entity keyword in the window can never out-rank the main subject. */
+function anchorEntity(
+  found: ScriptEntity[],
+  profile: PrimarySubjectProfile | null
+): ScriptEntity | undefined {
+  if (found.length === 0) return undefined
+  return [...found].sort(
+    (a, b) =>
+      visualPriorityTier(a, profile) - visualPriorityTier(b, profile) ||
+      b.importance - a.importance
+  )[0]
+}
 
 export function planSlotQueries(input: {
   script: string
   chunks: { text?: string }[]
   entities: ScriptEntity[]
+  /** The persistent primary-subject profile (production rule #4). */
+  primarySubject?: PrimarySubjectProfile | null
 }): SlotQueryPlan[] {
   const entities = [...input.entities].sort((a, b) => b.importance - a.importance)
+  const profile =
+    input.primarySubject ?? buildPrimarySubjectProfile(entities) ?? null
   const topEntity = entities[0]
 
-  // Per-window entity match + subject carry (backward, then forward).
+  // Per-window entity match + subject carry (backward, then forward). A window
+  // that mentions no entity at all inherits the nearest window's anchor — and
+  // ultimately the primary subject: incidental words in the window never
+  // become the anchor (production rule #2).
+  //
+  // RULE #5 (visual priority hierarchy): a GENERIC-tier entity found in the
+  // window (object / place / topic — e.g. "football", "stadium") must NOT
+  // replace the persistent primary subject either — it only rides along as
+  // scene context in the query. Persons/events/organizations in the window
+  // still anchor their own slots.
   const matched: (ScriptEntity | undefined)[] = input.chunks.map((c) => {
-    const found = entitiesInWindow(c.text ?? '', entities)
-    return found[0]
+    const best = anchorEntity(entitiesInWindow(c.text ?? '', entities), profile)
+    if (best && profile && visualPriorityTier(best, profile) >= 5) return undefined
+    return best
   })
   const resolved: (ScriptEntity | undefined)[] = matched.map((m, i) => {
     if (m) return m
@@ -359,16 +537,34 @@ export function planSlotQueries(input: {
     const entity = resolved[i] ?? topEntity
     const windowText = c.text ?? ''
     // Fallback for a script with no extractable entities: the window's own
-    // most distinctive words (better than nothing, still window-anchored).
+    // most distinctive NON-INCIDENTAL words (better than nothing, still
+    // window-anchored); a window that only has incidental words anchors to
+    // the generic subject instead of e.g. "bus".
     const fallbackWord = sceneWord(windowText)
     const entityName = entity?.name ?? (fallbackWord !== '' ? fallbackWord : 'subject')
-    const scene = sceneWord(windowText)
-    const alternate =
-      scene && scene !== entityName.toLowerCase()
-        ? `${entityName} ${scene}`.slice(0, 100)
-        : `${entityName} photo`.slice(0, 100)
+    // SEMANTIC QUERY (rule #7): subject stays in the query; the scene's
+    // NON-INCIDENTAL context rides along (deduped against the subject's own
+    // tokens). "Ronaldo traveled by bus before the match" →
+    // "Cristiano Ronaldo football match" — never "bus".
+    const scene = scenePhrase(windowText)
+    const entityTokens = new Set(entityName.toLowerCase().split(/\s+/))
+    const dedupedScene = scene
+      .split(/\s+/)
+      .filter((w) => w && !entityTokens.has(w))
+      .join(' ')
+    const semantic =
+      dedupedScene && !entityName.toLowerCase().includes(dedupedScene)
+        ? `${entityName} ${dedupedScene}`.slice(0, 100)
+        : entityName.slice(0, 100)
+    // ALTERNATE: a different visual on the SAME subject (variant diversity of
+    // SOURCE, never of subject — the primary subject persists, rule #4).
+    const variant =
+      profile && entityName.toLowerCase() === profile.name.toLowerCase()
+        ? profile.visualVariants[i % profile.visualVariants.length]
+        : 'photo'
+    const alternate = `${entityName} ${variant}`.slice(0, 100)
     return {
-      primary: entityName.slice(0, 100),
+      primary: semantic,
       alternate,
       entityName,
       entityType: entity?.type ?? 'topic'

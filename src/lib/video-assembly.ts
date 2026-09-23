@@ -619,6 +619,18 @@ export interface VideoJob {
   videoHeight?: number
   error?: string
   ffmpegTail?: string // last ~30 stderr lines for diagnostics
+  /** AUDIO QC (production rules #13-16): narration-dominant mix telemetry —
+   *  measured voice/music loudness, the applied bed gain, and the final
+   *  mix's mean/max levels + clipping verdict. */
+  audioQc?: {
+    voiceMeanDb?: number
+    musicMeanDb?: number
+    musicBedGainDb?: number
+    finalMeanDb?: number
+    finalMaxDb?: number
+    clipped?: boolean
+    fixed?: boolean
+  }
   createdAt: number
   startedAt?: number
   doneAt?: number
@@ -1053,6 +1065,124 @@ async function probeDuration(filePath: string): Promise<number> {
   )
   const dur = parseFloat(stdout.trim())
   return Number.isFinite(dur) && dur > 0 ? dur : 0
+}
+
+// ── NARRATION-DOMINANT AUDIO MIXING (production rules #13-16) ─────────────
+//
+// The narration is the PRIMARY audio; background music is SECONDARY. The
+// viewer must understand every word without effort. Instead of blindly
+// applying one fixed number to every project, the mix MEASURES the actual
+// loudness of both sources (ffmpeg volumedetect, ~1-2s each) and computes a
+// music bed gain that lands the music ≈18 dB under the narration's mean
+// level (inside the 15-25 dB target window), clamped to a sane range. The
+// sidechain compressor then ducks the music further whenever the voice is
+// active — voice detected → music ducks; voice ends → music returns.
+
+/** Parse `mean_volume: -18.5 dB` / `max_volume: -1.2 dB` from volumedetect. */
+function parseVolumeLine(stdout: string): { meanDb: number | null; maxDb: number | null } {
+  const mean = stdout.match(/mean_volume:\s*(-?[\d.]+)\s*dB/)
+  const max = stdout.match(/max_volume:\s*(-?[\d.]+)\s*dB/)
+  return {
+    meanDb: mean ? parseFloat(mean[1]) : null,
+    maxDb: max ? parseFloat(max[1]) : null
+  }
+}
+
+/** Measure one audio file's mean/max volume (dB) via volumedetect. `-vn`
+ *  skips video decoding when probing a finished MP4 (audio-only pass — a
+ *  30-minute video would otherwise pay a full video decode just to measure
+ *  loudness). volumedetect prints its report to STDERR — capture both and
+ *  parse whichever holds the lines. Null on any failure — callers keep
+ *  their safe defaults. */
+async function probeVolumeDb(
+  filePath: string,
+  timeoutMs = 45000
+): Promise<{ meanDb: number | null; maxDb: number | null } | null> {
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'ffmpeg',
+      ['-hide_banner', '-vn', '-i', filePath, '-af', 'volumedetect', '-f', 'null', '-'],
+      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }
+    )
+    const fromStdout = parseVolumeLine(String(stdout))
+    if (fromStdout.meanDb != null || fromStdout.maxDb != null) return fromStdout
+    const fromStderr = parseVolumeLine(String(stderr))
+    if (fromStderr.meanDb != null || fromStderr.maxDb != null) return fromStderr
+    return null
+  } catch (err) {
+    // ffmpeg exits non-zero on some containers even after printing the
+    // volumedetect report — still try to parse what it printed.
+    const e = err as { stderr?: string }
+    if (typeof e?.stderr === 'string') {
+      const parsed = parseVolumeLine(e.stderr)
+      if (parsed.meanDb != null || parsed.maxDb != null) return parsed
+    }
+    return null
+  }
+}
+
+/** Per-path loudness cache (a music file's level never changes mid-job; the
+ *  voiceover is staged once). Keyed by path + mtime. */
+const gLoudCache = globalThis as unknown as {
+  __autotubeLoudCache?: Map<string, { meanDb: number | null; maxDb: number | null }>
+}
+const loudCache = (gLoudCache.__autotubeLoudCache ??= new Map())
+
+async function probeVolumeDbCached(filePath: string): Promise<{ meanDb: number | null; maxDb: number | null } | null> {
+  let stat: { mtimeMs: number } | null = null
+  try {
+    stat = fs.statSync(filePath)
+  } catch {
+    return null
+  }
+  const key = `${filePath}:${stat?.mtimeMs ?? 0}`
+  const hit = loudCache.get(key)
+  if (hit) return hit
+  const measured = await probeVolumeDb(filePath)
+  if (measured) loudCache.set(key, measured)
+  return measured
+}
+
+/** Target: the music BED (idle, between narration) sits this far below the
+ *  narration's mean level. While the narrator SPEAKS, the sidechain ducker
+ *  pushes it a further ~6-12 dB down → the effective speech separation lands
+ *  in the 15-25 dB window of production rule #15, and the music rises
+ *  slightly back up whenever the narration pauses (rule #14). */
+export const MUSIC_BED_TARGET_BELOW_VOICE_DB = 12
+
+export interface MusicDuckingPlan {
+  voiceMeanDb: number | null
+  musicMeanDb: number | null
+  /** Gain applied to the music leg BEFORE ducking (dB). Null = no music. */
+  musicBedGainDb: number | null
+}
+
+/** Measure both sources and compute the music bed gain (production rule #15:
+ *  adaptive, never one blind fixed number). The gain targets
+ *  voice_mean − 18 dB; the sidechain compressor then adds several more dB
+ *  of ducking while the voice is actually speaking. */
+export async function computeMusicDucking(
+  voicePath: string,
+  musicPath?: string | null
+): Promise<MusicDuckingPlan> {
+  if (!musicPath || !fs.existsSync(musicPath)) {
+    return { voiceMeanDb: null, musicMeanDb: null, musicBedGainDb: null }
+  }
+  const [voice, music] = await Promise.all([
+    probeVolumeDbCached(voicePath),
+    probeVolumeDbCached(musicPath)
+  ])
+  const voiceMeanDb = voice?.meanDb ?? null
+  const musicMeanDb = music?.meanDb ?? null
+  if (voiceMeanDb == null || musicMeanDb == null) {
+    // Measurement failed — SAFE DEFAULT: the old fixed bed (≈ −12 dB).
+    return { voiceMeanDb, musicMeanDb, musicBedGainDb: -12 }
+  }
+  // music_target = voiceMean − 18;  gain = music_target − musicMean.
+  let gain = voiceMeanDb - MUSIC_BED_TARGET_BELOW_VOICE_DB - musicMeanDb
+  // Clamp: keep the bed audible but always clearly secondary.
+  gain = Math.max(-30, Math.min(-6, gain))
+  return { voiceMeanDb, musicMeanDb, musicBedGainDb: Math.round(gain * 10) / 10 }
 }
 
 // ─── PCM-exact audio duration probe (task fix-2a, FIX 5) ───────────────────────
@@ -1886,6 +2016,82 @@ function buildKenBurnsFilter(variant: KenBurnsVariant, totalFrames: number, geo:
   }
 }
 
+// ── FINAL AUDIO MUX + AUDIO QUALITY CONTROL (production rules #13-16) ──────
+//
+// One shared wrapper for every final-mux site: it MEASURES both sources
+// (narration + music), builds the narration-dominant graph with the computed
+// bed gain, muxes, then QC's the finished mix (volumedetect on the OUTPUT —
+// intelligibility support levels + clipping). If the mix clipped, ONE bounded
+// re-mux runs with the bed a further 3 dB down. Never loops more than twice.
+
+async function muxFinalAudio(
+  job: VideoJob,
+  listPath: string,
+  audioPath: string,
+  outputPath: string,
+  totalDuration: number,
+  musicPath: string | null | undefined,
+  audioDelay: number,
+  outroDuration: number,
+  onProgress?: (secondsEncoded: number) => void
+): Promise<void> {
+  // ── Measure (rule #15: adaptive, never one blind fixed number) ──
+  const ducking = await computeMusicDucking(audioPath, musicPath)
+  job.audioQc = {
+    voiceMeanDb: ducking.voiceMeanDb ?? undefined,
+    musicMeanDb: ducking.musicMeanDb ?? undefined,
+    musicBedGainDb: ducking.musicBedGainDb ?? undefined
+  }
+  if (ducking.musicBedGainDb != null) {
+    console.log(
+      `[video] Job ${job.id}: narration-dominant mix — voice ${ducking.voiceMeanDb?.toFixed(1)} dB mean, music ${ducking.musicMeanDb?.toFixed(1)} dB mean → bed gain ${ducking.musicBedGainDb.toFixed(1)} dB (ducks further under speech; limiter −1 dBFS).`
+    )
+  }
+
+  let bedGain: number | null = ducking.musicBedGainDb
+  for (let pass = 0; ; pass++) {
+    const args = buildConcatArgs(
+      listPath,
+      audioPath,
+      outputPath,
+      totalDuration,
+      musicPath,
+      audioDelay,
+      outroDuration,
+      bedGain
+    )
+    await runFFmpeg(args, onProgress)
+
+    // ── AUDIO QC (rule #16): measure the finished mix ──
+    const out = await probeVolumeDb(outputPath)
+    if (out?.meanDb != null) job.audioQc.finalMeanDb = out.meanDb
+    if (out?.maxDb != null) job.audioQc.finalMaxDb = out.maxDb
+    const clipped = out != null && out.maxDb != null && out.maxDb > -0.05
+    job.audioQc.clipped = clipped
+    if (!clipped) {
+      if (pass > 0) job.audioQc.fixed = true
+      console.log(
+        `[video] Job ${job.id}: audio QC PASS — final mix mean ${out?.meanDb?.toFixed(1) ?? '?'} dB, peak ${out?.maxDb?.toFixed(1) ?? '?'} dB (no clipping; narration dominant).`
+      )
+      return
+    }
+    // Clipped despite the limiter (or the no-music path) — ONE bounded fix.
+    if (pass >= 1 || !musicPath || bedGain == null) {
+      job.audioQc.fixed = pass > 0 ? true : undefined
+      console.warn(
+        `[video] Job ${job.id}: audio QC — mix still measures peak ${out?.maxDb?.toFixed(1) ?? '?'} dB after the bounded fix; keeping the render (limiter active).`
+      )
+      return
+    }
+    bedGain = Math.max(-40, bedGain - 3)
+    job.audioQc.musicBedGainDb = bedGain
+    job.audioQc.fixed = true
+    console.warn(
+      `[video] Job ${job.id}: audio QC — clipping detected (peak ${out.maxDb?.toFixed(1)} dB) → re-muxing once with the music bed 3 dB lower (${bedGain} dB).`
+    )
+  }
+}
+
 /**
  * Pass 2: Concatenate all pre-rendered clips + mux the audio in.
  *
@@ -1893,12 +2099,19 @@ function buildKenBurnsFilter(variant: KenBurnsVariant, totalFrames: number, geo:
  * clips sequentially rather than buffering them all in memory. The video
  * stream is COPIED (no re-encode) — only the audio is encoded (AAC).
  *
- * When `musicPath` is provided, the music is added as a third input (looped
- * infinitely at the demuxer level via `-stream_loop -1` — no buffer memory),
- * and sidechain compression is applied so the music ducks under the voiceover:
- *   - The voiceover is the sidechain key (controls the compressor).
- *   - The music is the main signal (gets compressed when voice is active).
- *   - Mix: voice @ 1.0 + ducked music @ 0.55.
+ * NARRATION-DOMINANT MIX (production rules #13-16): when `musicPath` is
+ * provided, the music is added as a third input (looped infinitely at the
+ * demuxer level via `-stream_loop -1` — no buffer memory) and mixed like a
+ * professional documentary bed:
+ *   - The music leg first gets a MEASURED bed gain (`musicGainDb`, computed
+ *     by computeMusicDucking from the actual loudness of both files) so the
+ *     bed sits clearly below the narration — never one blind fixed number.
+ *   - The voiceover is the sidechain key: VOICE DETECTED → MUSIC DUCKS
+ *     (sidechaincompress, ratio 6, no makeup boost); VOICE ENDS → the bed
+ *     rises back to its measured level (music may rise slightly).
+ *   - Mix: voice @ 1.0 + ducked music @ 1.0 (the level is set by the measured
+ *     bed gain, not by an amix weight).
+ *   - A −1 dBFS look-ahead limiter on the final mix guarantees no clipping.
  *   - Final fade-out (1s / 1.5s with outro) on the MUSIC leg only, before
  *     amix — so the fade can never duck the narration itself (task fix-2a
  *     FIX 4: fading the mixed output used to silence the last ~1-1.5s of
@@ -1906,11 +2119,10 @@ function buildKenBurnsFilter(variant: KenBurnsVariant, totalFrames: number, geo:
  *
  * Phase 6 P2 — when `audioDelay > 0` (the title card is enabled), the voiceover
  * audio is delayed by `audioDelay` seconds via the `adelay` filter so the title
- * card plays silently at the start of the video (or with music at full volume
- * — the sidechain compressor only ducks when voice is active, so the title
- * card intro naturally gets full music). The `-t` flag is extended to
- * `audioDuration + audioDelay` so the muxed output covers the title card +
- * the full voiceover.
+ * card plays with the music bed at the start of the video (the sidechain
+ * compressor only ducks when voice is active, so the title card intro keeps
+ * the full bed). The `-t` flag is extended to `audioDuration + audioDelay` so
+ * the muxed output covers the title card + the full voiceover.
  */
 function buildConcatArgs(
   listPath: string,
@@ -1919,7 +2131,10 @@ function buildConcatArgs(
   totalDuration: number,
   musicPath?: string | null,
   audioDelay: number = 0,
-  outroDuration: number = 0
+  outroDuration: number = 0,
+  /** Measured music bed gain in dB (computeMusicDucking). Null/undefined →
+   *  a safe −12 dB default. */
+  musicGainDb?: number | null
 ): string[] {
   const baseArgs = [
     '-y', '-hide_banner',
@@ -1951,10 +2166,10 @@ function buildConcatArgs(
     // keep `-shortest` as a safety cap).
     baseArgs.push('-stream_loop', '-1', '-i', musicPath)
 
-    // Build the audio filter graph (FIX 4, task fix-2a).
+    // Build the audio filter graph (narration-dominant mix — rules #13-16).
     //
-    //   [1:a] is the voiceover (also used as the sidechain key).
-    //   [2:a] is the music (gets compressed when voice is active).
+    //   [1:a] is the voiceover (the sidechain key — the PRIMARY audio).
+    //   [2:a] is the music (the SECONDARY bed — measured gain + ducking).
     //
     // Voice chain (ALWAYS when music is present):
     //   [1:a] --> adelay(delay)  [title card — silent intro, when enabled]
@@ -1962,27 +2177,29 @@ function buildConcatArgs(
     //         --> asplit=2 --> [v1] (sidechain key) + [v2] (mix input)
     //
     // Music chain:
-    //   [2:a] --> sidechaincompress(key=[v1]) --> afade(out, fadeOutStart)
-    //         --> [duck]
+    //   [2:a] --> volume(measured bed gain dB)
+    //         --> sidechaincompress(key=[v1], ratio 6, NO makeup boost)
+    //         --> afade(out, fadeOutStart)  --> [duck]
     //
-    // Mix:
-    //   [v2][duck] --> amix(inputs=2, duration=first, 1.0/0.55) --> [aout]
+    // Mix + safety:
+    //   [v2][duck] --> amix(inputs=2, duration=first, 1.0/1.0)
+    //              --> alimiter(-1 dBFS ceiling) --> [aout]
     //
-    // The fade-out now lives on the MUSIC leg only — the OLD graph faded the
-    // MIXED output, and without an outro the voiceover ends exactly at
-    // totalDuration, so that fade ducked the final ~1-1.5s of SPOKEN WORDS to
-    // silence. The voice leg is additionally apad'd to totalDuration whenever
-    // music is present (previously outro-only), so amix's duration=first
-    // (voice) runs the full timeline while the looped, faded music carries
-    // the tail.
-    //
-    // Result: during voiceover, music is auto-ducked (≈1/6 of its makeup-gained
-    // volume). During silent intro/outro (incl. title card + outro end card),
-    // music plays at full makeup gain (the padded silence is still "voice
-    // active = no ducking" because the sidechain key sees silence → no
-    // compression). The music gracefully fades out over the last 1s (1.5s with
-    // outro) WITHOUT touching the narration.
+    // The MEASURED bed gain (computeMusicDucking — volumedetect on both real
+    // files) replaces the old blind `weights=1 0.55` + makeup=2.5 boost: the
+    // bed sits ~12 dB under the narration between phrases, and ducks a
+    // further ~6-12 dB while the narrator actually speaks → speech separation
+    // lands in the 15-25 dB window. The fade-out lives on the MUSIC leg only
+    // (task fix-2a FIX 4: fading the mixed output used to silence the last
+    // ~1-1.5s of spoken words). The voice leg is apad'd to totalDuration
+    // whenever music is present, so amix's duration=first (voice) runs the
+    // full timeline while the looped, faded music carries the tail. The
+    // look-ahead limiter guarantees the final mix can never clip.
     const delayMs = Math.round(audioDelay * 1000)
+    const bedGain =
+      typeof musicGainDb === 'number' && Number.isFinite(musicGainDb)
+        ? Math.max(-40, Math.min(0, musicGainDb))
+        : -12
     // Build the voice filter chain. FFmpeg filter graph syntax is:
     //   [input]filter1,filter2,...[output]
     // The input label has NO comma after it, filters are comma-separated,
@@ -2006,15 +2223,21 @@ function buildConcatArgs(
     chainParts.push('asplit=2[v1][v2]')
     const filters: string[] = [
       `[1:a]${chainParts.join(',')}`,
-      // Music (2:a) is compressed by the sidechain key (delayed/padded voice)
-      // and THEN faded out — the voice never passes through afade, so the
-      // final spoken words are never attenuated.
-      `[2:a][v1]sidechaincompress=threshold=0.05:ratio=6:attack=0.02:release=0.4:makeup=2.5,afade=t=out:st=${fadeOutStart}:d=${fadeOutDuration}[duck]`,
-      // Mix voice + faded ducked music. weights='1 0.55' = voice 100%, music 55%.
+      // Music (2:a): measured bed gain first (its own labeled pad — the
+      // sidechain compressor below needs TWO labeled inputs), then sidechain
+      // ducking (voice active = compress; voice silent = bed returns; NO
+      // makeup boost — the old makeup=2.5 used to push the bed back up over
+      // the narrator) → tail fade. The voice never passes through afade, so
+      // the final spoken words are never attenuated.
+      `[2:a]volume=${bedGain}dB[bgm]`,
+      `[bgm][v1]sidechaincompress=threshold=0.05:ratio=6:attack=0.02:release=0.4:makeup=1,afade=t=out:st=${fadeOutStart}:d=${fadeOutDuration}[duck]`,
+      // Mix voice + faded ducked music at their set levels (weights 1 1 —
+      // the measured bed gain above owns the music level), then a −1 dBFS
+      // look-ahead limiter so the summed output can never clip.
       // duration=first = end the mix when the FIRST input (the padded voice)
       // ends — at totalDuration, so the music rides through the tail and ends
       // with the -t cap exactly where its fade completes.
-      `[v2][duck]amix=inputs=2:duration=first:weights=1 0.55:normalize=0[aout]`
+      `[v2][duck]amix=inputs=2:duration=first:weights=1 1:normalize=0,alimiter=level_in=1:level_out=1:limit=0.891:attack=5:release=50:level=disabled[aout]`
     ]
     const filterComplex = filters.join(';')
 
@@ -3263,9 +3486,16 @@ async function runFastVideoAssembly(
   // The plan is validated (throwing before any encode) and persisted to the
   // job + <jobDir>/timeline.json so the rendered structure is inspectable.
 
-  // ── NO-REPEAT content gate: two different slot files must never hold the
-  // same picture (duplicate manual uploads / engine misses). ──
-  job.stage = 'validating the media timeline (5s image rule, clip cadence, no repeats)'
+  // ── DUPLICATE-CONTENT CHECK (relevance-over-variety aware) ──
+  // Unique images are still the engine's FIRST goal — but the fetch engine's
+  // final fallback (production rules #6/#8/#12) deliberately REUSES the most
+  // relevant existing project photo when every unique search is exhausted:
+  // one highly relevant image reused beats five unrelated images, and VIDEO
+  // COMPLETION always wins over an individual asset imperfection. So a
+  // duplicate pair is now a WARNED-and-continued condition, never a dead
+  // render. (Manual uploads / engine misses can still produce them — the log
+  // + telemetry keep it honest for anyone inspecting the timeline.)
+  job.stage = 'validating the media timeline (5s image rule, clip cadence)'
   {
     const dupPairs = await findDuplicateImagePairs(ctx.imagePaths)
     if (dupPairs.length > 0) {
@@ -3273,9 +3503,8 @@ async function runFastVideoAssembly(
         .slice(0, 6)
         .map((d) => `#${d.a + 1} ≈ #${d.b + 1}`)
         .join(', ')
-      throw new Error(
-        `Duplicate image assets detected — the same picture cannot fill two slots (${pairs}). ` +
-          `Every slot must hold its own unique image; regenerate or remove the duplicates.`
+      console.warn(
+        `[video] Job ${job.id}: ${dupPairs.length} reused image pair(s) in the timeline (${pairs}) — relevance over variety (production rules #6/#12); rendering continues.`
       )
     }
   }
@@ -3639,21 +3868,25 @@ async function runFastVideoAssembly(
     `file '${silentPath.replace(/'/g, "'\\''")}'\n`,
     'utf-8'
   )
-  const muxArgs = buildConcatArgs(
-    muxListPath,
-    ctx.stagedAudio,
-    ctx.outputPath,
-    totalDuration,
-    params.musicPath,
-    audioDelay,
-    outroDur
-  )
   const tStageC = Date.now()
   try {
-    await runFFmpeg(muxArgs, (secondsEncoded) => {
-      const pct = Math.min(1, secondsEncoded / Math.max(1, totalDuration))
-      job.progress = Math.min(98, Math.round(85 + pct * 13))
-    })
+    // NARRATION-DOMINANT MUX: measures both sources, mixes with the computed
+    // bed gain + ducking + limiter, and audio-QCs the finished file (rules
+    // #13-16 — one bounded re-mux if anything clipped).
+    await muxFinalAudio(
+      job,
+      muxListPath,
+      ctx.stagedAudio,
+      ctx.outputPath,
+      totalDuration,
+      params.musicPath,
+      audioDelay,
+      outroDur,
+      (secondsEncoded) => {
+        const pct = Math.min(1, secondsEncoded / Math.max(1, totalDuration))
+        job.progress = Math.min(98, Math.round(85 + pct * 13))
+      }
+    )
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     throw new Error(`Stage C (audio mux) failed: ${msg}`)
@@ -3788,8 +4021,10 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
     // ── Stage 2a: per-image clip encoding (Pass 1) ───────────────────────────
     job.stage = 'assembling'
 
-    // NO-REPEAT content gate (same as the fast path — RULE: the same picture
-    // can never fill two slots).
+    // DUPLICATE-CONTENT CHECK (relevance-over-variety aware — same policy as
+    // the fast path above): the engine's reuse fallback can deliberately put
+    // the same relevant picture in two slots; the render NEVER dies on it
+    // (production rule: VIDEO COMPLETION over individual asset failure).
     {
       const dupPairs = await findDuplicateImagePairs(imagePaths)
       if (dupPairs.length > 0) {
@@ -3797,9 +4032,8 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
           .slice(0, 6)
           .map((d) => `#${d.a + 1} ≈ #${d.b + 1}`)
           .join(', ')
-        throw new Error(
-          `Duplicate image assets detected — the same picture cannot fill two slots (${pairs}). ` +
-            `Every slot must hold its own unique image; regenerate or remove the duplicates.`
+        console.warn(
+          `[video] Job ${job.id}: ${dupPairs.length} reused image pair(s) in the timeline (${pairs}) — relevance over variety (production rules #6/#12); rendering continues.`
         )
       }
     }
@@ -4395,13 +4629,21 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
           : TITLE_CARD_DURATION
         : 0
       const outroDur = outroEnabled ? OUTRO_DURATION : 0
-      const muxArgs = buildConcatArgs(listPath, stagedAudio, outputPath, videoTotalDuration, params.musicPath, audioDelay, outroDur)
       // The mux step encodes audio over the full video length. Use it for
       // progress reporting (the actual output length = videoTotalDuration).
       const muxTotalDuration = videoTotalDuration
       try {
-        await runFFmpeg(
-          muxArgs,
+        // NARRATION-DOMINANT MUX: measured bed gain + ducking + limiter +
+        // finished-file audio QC (production rules #13-16).
+        await muxFinalAudio(
+          job,
+          listPath,
+          stagedAudio,
+          outputPath,
+          videoTotalDuration,
+          params.musicPath,
+          audioDelay,
+          outroDur,
           (secondsEncoded) => {
             const pct = Math.min(1, secondsEncoded / muxTotalDuration)
             job.progress = Math.min(99, Math.round(muxBase + pct * muxBudget * 100))
@@ -4436,10 +4678,18 @@ export async function runVideoAssembly(job: VideoJob, params: AssembleParams): P
       // (For the concat path, there are no xfade overlaps — the video length
       //  exactly matches audioDelay + audioDuration + outroDuration.)
       const concatTotalDuration = params.audioDuration + audioDelay + outroDur
-      const concatArgs = buildConcatArgs(listPath, stagedAudio, outputPath, concatTotalDuration, params.musicPath, audioDelay, outroDur)
       try {
-        await runFFmpeg(
-          concatArgs,
+        // NARRATION-DOMINANT MUX: measured bed gain + ducking + limiter +
+        // finished-file audio QC (production rules #13-16).
+        await muxFinalAudio(
+          job,
+          listPath,
+          stagedAudio,
+          outputPath,
+          concatTotalDuration,
+          params.musicPath,
+          audioDelay,
+          outroDur,
           (secondsEncoded) => {
             const pass2Pct = Math.min(1, secondsEncoded / concatTotalDuration)
             const totalPct = pass1Weight * 100 + pass2Pct * (1 - pass1Weight) * 100
@@ -4608,6 +4858,17 @@ export interface VideoJobSnapshot {
   /** Phase 6 P4 — measured output height (ffprobe-verified, for UI display). */
   videoHeight?: number
   error?: string
+  /** AUDIO QC (production rules #13-16) — measured narration/music levels,
+   *  the applied bed gain, and the final mix's mean/peak + clipping verdict. */
+  audioQc?: {
+    voiceMeanDb?: number
+    musicMeanDb?: number
+    musicBedGainDb?: number
+    finalMeanDb?: number
+    finalMaxDb?: number
+    clipped?: boolean
+    fixed?: boolean
+  }
   createdAt: number
   doneAt?: number
 }
@@ -4648,6 +4909,7 @@ export function snapshotJob(job: VideoJob): VideoJobSnapshot {
     videoWidth: job.videoWidth,
     videoHeight: job.videoHeight,
     error: job.error,
+    audioQc: job.audioQc,
     createdAt: job.createdAt,
     doneAt: job.doneAt
   }

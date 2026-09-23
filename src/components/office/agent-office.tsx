@@ -23,16 +23,23 @@ import {
   Camera,
   Check,
   Clock,
+  Copy,
+  Download,
   Loader2,
   Package,
   RotateCw,
   Rocket,
   Users,
   X,
+  Youtube,
   Zap
 } from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
+import { useToast } from '@/hooks/use-toast'
+import type { AppPage } from '@/lib/ui/pages'
 import type { RunInfo } from '@/lib/ui/run-store'
 import {
   OFFICE_CHAIN,
@@ -328,6 +335,15 @@ function formatWhen(epoch: number): string {
   })
 }
 
+/** 161 → "2m 41s" (finished-video length, human style). */
+function formatVideoLength(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds))
+  if (s < 60) return `${s}s`
+  const m = Math.floor(s / 60)
+  const r = s % 60
+  return r === 0 ? `${m}m` : `${m}m ${r}s`
+}
+
 function relTime(t: number, now: number): string {
   const s = Math.max(0, Math.round((now - t) / 1000))
   if (s < 5) return 'now'
@@ -400,6 +416,59 @@ function StatusChip({ status, color }: { status: DeskStatus; color: string }) {
     <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border/60 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground/60">
       On break
     </span>
+  )
+}
+
+// ── SEO package micro-controls (VIDEO COMPLETE panel) ────────────────────────
+
+/** Internal quality score chip (production req #27): the auto-generated
+ * SEO package carries scores from AutoTube's OWN measurable checklist
+ * (relevance, clarity, keyword coverage…). They are always labeled
+ * "internal" and never presented as YouTube's own numbers.
+ * ≥90 emerald · ≥75 amber · else neutral. */
+function ScoreBadge({ label, score }: { label: string; score?: number }) {
+  if (score == null) return null
+  const tone =
+    score >= 90
+      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-500'
+      : score >= 75
+        ? 'border-amber-500/40 bg-amber-500/10 text-amber-500'
+        : 'border-border/60 bg-muted/40 text-muted-foreground'
+  return (
+    <Badge
+      variant="outline"
+      title={`${label} — internal quality score (AutoTube's own checklist, not a YouTube metric)`}
+      className={`shrink-0 border px-2 text-[10px] font-bold tabular-nums ${tone}`}
+    >
+      {score}/100 internal
+    </Badge>
+  )
+}
+
+/** Tiny "Copy" button used inside each SEO package block. */
+function CopyBlockButton({
+  ariaLabel,
+  onCopy,
+  disabled
+}: {
+  ariaLabel: string
+  onCopy: () => void
+  disabled?: boolean
+}) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      onClick={onCopy}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      title="Copy to clipboard"
+      className="h-7 shrink-0 gap-1 px-2 text-[10px] font-semibold"
+    >
+      <Copy className="size-3" aria-hidden="true" />
+      Copy
+    </Button>
   )
 }
 
@@ -1057,12 +1126,16 @@ export interface AgentOfficeProps {
   aiChecking?: boolean
   /** Preview mode — clearly labeled as simulated, never claims live work. */
   demo?: boolean
+  /** Sidebar navigation — powers the VIDEO COMPLETE panel actions (connect
+   *  channel / upload / schedule). Optional: the demo + embeds skip it. */
+  onNavigate?: (page: AppPage) => void
 }
 
-export function AgentOffice({ snap, now, aiPaused, aiChecking, demo }: AgentOfficeProps) {
+export function AgentOffice({ snap, now, aiPaused, aiChecking, demo, onNavigate }: AgentOfficeProps) {
   const desks = useMemo(() => deriveDesks(snap), [snap])
   const events = useMemo(() => snap?.office ?? [], [snap])
   const reduced = useReducedMotion()
+  const { toast } = useToast()
 
   const deskRefs = useRef<Record<OfficeAgentKey, HTMLDivElement | null>>({
     rewrite: null,
@@ -1119,6 +1192,37 @@ export function AgentOffice({ snap, now, aiPaused, aiChecking, demo }: AgentOffi
     snap.status === 'awaiting_images' &&
     snap.settings.imageSource === 'search' &&
     !!snap.live.images.error
+
+  // ── VIDEO COMPLETE panel (production req #26) — the deliverables ──
+  const seo = snap?.artifacts.seoPackage ?? null
+  const deliveredVideo = snap?.artifacts.video ?? null
+  const audioQc = snap?.artifacts.audioQc ?? null
+  const uploadScheduled = snap?.publish?.status === 'scheduled' && !!snap?.publish?.uploadId
+  const videoMeta: string[] = []
+  if (deliveredVideo?.videoDuration != null) videoMeta.push(formatVideoLength(deliveredVideo.videoDuration))
+  if (deliveredVideo?.fileSize != null)
+    videoMeta.push(`${(deliveredVideo.fileSize / 1024 / 1024).toFixed(1)} MB`)
+  if (deliveredVideo?.videoWidth != null && deliveredVideo?.videoHeight != null)
+    videoMeta.push(`${deliveredVideo.videoWidth}×${deliveredVideo.videoHeight}`)
+  if (snap?.artifacts.imageCount != null) videoMeta.push(`${snap.artifacts.imageCount} photos`)
+
+  // One clipboard helper for every copy button (block-level + actions row).
+  const copyText = useCallback(
+    async (label: string, text?: string) => {
+      if (!text) return
+      try {
+        await navigator.clipboard.writeText(text)
+        toast({ title: `${label} copied`, description: 'Ready to paste straight into YouTube.' })
+      } catch {
+        toast({
+          variant: 'destructive',
+          title: 'Could not copy',
+          description: 'The browser blocked the clipboard — select the text and copy it manually.'
+        })
+      }
+    },
+    [toast]
+  )
 
   // Detect NEW handoff events → spawn a flying package + pulse the receiver.
   useEffect(() => {
@@ -1248,6 +1352,326 @@ export function AgentOffice({ snap, now, aiPaused, aiChecking, demo }: AgentOffi
           ))}
         </div>
 
+        {/* ── VIDEO COMPLETE — the final deliverable panel (production req #26) ──
+            The run is done and this is what the user walks away with: the
+            finished-video download, the auto-generated YouTube SEO package
+            (title · description · tags · thumbnail — every block carries an
+            INTERNAL quality score, req #27: never claimed as YouTube's own
+            numbers), the honest publishing status, the audio-mix proof, and
+            the one-click paths to connect / upload / schedule. */}
+        {completed && !demo && (
+          <section
+            className="mt-4 overflow-hidden rounded-lg border border-emerald-500/30 bg-card/70"
+            aria-label="Video complete — your final package"
+          >
+            {/* header row — the deliverable facts */}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border/70 bg-emerald-500/[0.06] px-3 py-2.5">
+              <p className="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.18em] text-emerald-500">
+                <Check className="h-4 w-4" aria-hidden="true" />
+                Video complete
+              </p>
+              {videoMeta.length > 0 && (
+                <p className="ml-auto text-[11px] tabular-nums text-muted-foreground">{videoMeta.join(' · ')}</p>
+              )}
+            </div>
+
+            <div className="space-y-3 p-3 sm:p-4">
+              {/* YouTube publishing status — always honest */}
+              {uploadScheduled ? (
+                <p className="flex flex-wrap items-center gap-2 text-xs">
+                  <Badge
+                    variant="outline"
+                    className="border-emerald-500/40 bg-emerald-500/10 text-[10px] font-bold uppercase tracking-wider text-emerald-500"
+                  >
+                    <Rocket className="h-3 w-3" aria-hidden="true" />
+                    Upload scheduled
+                  </Badge>
+                  <span className="leading-relaxed text-muted-foreground">
+                    The server uploads it automatically — goes live{' '}
+                    {formatWhen(snap?.publish?.scheduledAt ?? snap?.publishPlan?.scheduledAt ?? now)}.
+                  </span>
+                </p>
+              ) : (
+                <p className="flex flex-wrap items-center gap-2 text-xs">
+                  <Badge
+                    variant="outline"
+                    className="border-amber-500/40 bg-amber-500/10 text-[10px] font-bold uppercase tracking-wider text-amber-500"
+                  >
+                    <Clock className="h-3 w-3" aria-hidden="true" />
+                    Not uploaded / Not scheduled
+                  </Badge>
+                  <span className="leading-relaxed text-muted-foreground">
+                    {seo?.reason ?? 'No upload was booked — the finished video is saved on the server; publish it any time.'}
+                  </span>
+                </p>
+              )}
+
+              {/* the auto-generated SEO package (production reqs #17-27) */}
+              {seo?.status === 'ready' ? (
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                    <div className="min-w-0">
+                      <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-muted-foreground">
+                        YouTube SEO package
+                      </p>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        {seo.published
+                          ? 'Generated for the scheduled upload — kept here as your reference copy.'
+                          : 'Auto-generated for this video — copy each part straight into YouTube.'}
+                      </p>
+                    </div>
+                    {seo.primarySubject && (
+                      <p className="text-[11px] text-muted-foreground">
+                        Main subject: <span className="font-semibold text-foreground">{seo.primarySubject}</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="grid gap-2.5 md:grid-cols-2">
+                    {/* TITLE */}
+                    <div className="rounded-lg border border-border/60 bg-background/40 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Title</p>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <ScoreBadge label="Title" score={seo.scores?.title} />
+                          <CopyBlockButton
+                            ariaLabel="Copy the video title"
+                            onCopy={() => void copyText('Title', seo.title)}
+                            disabled={!seo.title}
+                          />
+                        </div>
+                      </div>
+                      <p className="mt-1.5 select-text text-sm font-semibold leading-snug">{seo.title}</p>
+                    </div>
+
+                    {/* DESCRIPTION */}
+                    <div className="rounded-lg border border-border/60 bg-background/40 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                          Description
+                        </p>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <ScoreBadge label="Description" score={seo.scores?.description} />
+                          <CopyBlockButton
+                            ariaLabel="Copy the video description"
+                            onCopy={() => void copyText('Description', seo.description)}
+                            disabled={!seo.description}
+                          />
+                        </div>
+                      </div>
+                      <div className="scrollbar-thin mt-1.5 max-h-40 select-text overflow-y-auto whitespace-pre-wrap rounded-md border border-border/50 bg-muted/20 p-2 text-xs leading-relaxed text-muted-foreground">
+                        {seo.description}
+                      </div>
+                    </div>
+
+                    {/* TAGS */}
+                    <div className="rounded-lg border border-border/60 bg-background/40 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                          Tags
+                          {seo.tags?.length ? (
+                            <span className="ml-1.5 font-medium normal-case tracking-normal text-muted-foreground/70">
+                              {seo.tags.length}
+                            </span>
+                          ) : null}
+                        </p>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <ScoreBadge label="Tags" score={seo.scores?.tags} />
+                          <CopyBlockButton
+                            ariaLabel="Copy the tags (comma-separated)"
+                            onCopy={() => void copyText('Tags', seo.tags?.join(', '))}
+                            disabled={!seo.tags?.length}
+                          />
+                        </div>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {(seo.tags ?? []).map((tag, i) => (
+                          <span
+                            key={`t-${i}-${tag}`}
+                            className="rounded-full border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground"
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                        {(seo.hashtags ?? []).map((h, i) => (
+                          <span
+                            key={`h-${i}-${h}`}
+                            className="rounded-full border border-neon/25 bg-neon/10 px-2 py-0.5 text-[11px] text-neon"
+                          >
+                            {h.startsWith('#') ? h : `#${h}`}
+                          </span>
+                        ))}
+                        {!seo.tags?.length && !seo.hashtags?.length && (
+                          <span className="text-[11px] text-muted-foreground/70">No tags generated.</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* THUMBNAIL */}
+                    <div className="rounded-lg border border-border/60 bg-background/40 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Thumbnail</p>
+                        <ScoreBadge label="Thumbnail" score={seo.scores?.thumbnail} />
+                      </div>
+                      {seo.thumbnailUrl ? (
+                        <div className="mt-2 flex flex-col items-start gap-2">
+                          {/* plain <img> on purpose — the URL carries query params */}
+                          <img
+                            src={seo.thumbnailUrl}
+                            alt={`Auto-generated YouTube thumbnail${seo.primarySubject ? ` — ${seo.primarySubject}` : ''}`}
+                            loading="lazy"
+                            className="aspect-video w-full max-w-[240px] rounded-md border border-border/70 object-cover"
+                          />
+                          <a
+                            href={seo.thumbnailUrl}
+                            download
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-border/70 bg-card px-3 text-[11px] font-semibold text-muted-foreground transition-colors hover:border-neon/40 hover:text-neon"
+                          >
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            Download
+                          </a>
+                        </div>
+                      ) : (
+                        <p className="mt-1.5 rounded-md border border-dashed border-border/70 bg-muted/20 px-2.5 py-3 text-[11px] leading-relaxed text-muted-foreground">
+                          Thumbnail unavailable
+                          {seo.thumbnailText ? (
+                            <>
+                              {' '}— planned overlay text:{' '}
+                              <span className="font-semibold text-foreground">{seo.thumbnailText}</span>
+                            </>
+                          ) : null}
+                          .
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <p className="text-[10px] leading-relaxed text-muted-foreground/70">
+                    Internal quality scores — AutoTube’s own checklist (relevance, clarity, keyword
+                    coverage), not YouTube analytics.
+                  </p>
+                </div>
+              ) : seo?.status === 'failed' ? (
+                <p className="flex items-start gap-2 rounded-lg border border-border/60 bg-muted/30 p-2.5 text-[11px] leading-relaxed text-muted-foreground">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  The YouTube package could not be generated
+                  {seo.error ? ` — ${seo.error}` : ''}. The video itself is finished — you can still
+                  write the title and description yourself on YouTube.
+                </p>
+              ) : (
+                <p className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  {seo?.status === 'pending'
+                    ? 'Preparing the YouTube package (title · description · tags · thumbnail)…'
+                    : 'Preparing the YouTube package…'}
+                </p>
+              )}
+
+              {/* actions — download, copy, connect / upload / schedule */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                {deliveredVideo?.downloadUrl && (
+                  <Button
+                    asChild
+                    className="h-10 bg-emerald-500 font-bold text-zinc-950 hover:bg-emerald-400"
+                  >
+                    <a href={deliveredVideo.downloadUrl} download>
+                      <Download className="h-4 w-4" aria-hidden="true" />
+                      Download Video
+                    </a>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-10 border-neon/40 text-neon hover:bg-neon/10"
+                  onClick={() => void copyText('Title', seo?.title)}
+                  disabled={!seo?.title}
+                >
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  Copy Title
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-10 border-neon/40 text-neon hover:bg-neon/10"
+                  onClick={() => void copyText('Description', seo?.description)}
+                  disabled={!seo?.description}
+                >
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  Copy Description
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-10 border-neon/40 text-neon hover:bg-neon/10"
+                  onClick={() => void copyText('Tags', seo?.tags?.join(', '))}
+                  disabled={!seo?.tags?.length}
+                >
+                  <Copy className="h-4 w-4" aria-hidden="true" />
+                  Copy Tags
+                </Button>
+                {onNavigate && !uploadScheduled && (
+                  <>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-10 border-amber-500/40 text-amber-500 hover:bg-amber-500/10"
+                      onClick={() => onNavigate('connections')}
+                      title="One-time setup — connect your YouTube channel once"
+                    >
+                      <Youtube className="h-4 w-4" aria-hidden="true" />
+                      Connect YouTube
+                      <span className="text-[10px] font-medium text-muted-foreground">· one-time</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-10 border-neon/40 text-neon hover:bg-neon/10"
+                      onClick={() => onNavigate('youtube')}
+                    >
+                      <Rocket className="h-4 w-4" aria-hidden="true" />
+                      Upload to YouTube
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="h-10 border-neon/40 text-neon hover:bg-neon/10"
+                      onClick={() => onNavigate('youtube')}
+                    >
+                      <Clock className="h-4 w-4" aria-hidden="true" />
+                      Schedule Video
+                    </Button>
+                  </>
+                )}
+              </div>
+
+              {/* audio QC (production rule #16 — narration-dominance proof) */}
+              {audioQc && (
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  {audioQc.clipped && !audioQc.fixed ? (
+                    <>
+                      <span className="font-semibold text-amber-500">
+                        Audio check: clipping detected in the final mix
+                      </span>
+                      {audioQc.finalMaxDb != null && ` · peak ${audioQc.finalMaxDb.toFixed(1)} dB`}
+                      {' '}— listen once before uploading.
+                    </>
+                  ) : (
+                    <>
+                      <span className="font-semibold text-emerald-500/90">Narration-dominant mix verified</span>
+                      {audioQc.musicBedGainDb != null &&
+                        ` · music ${audioQc.musicBedGainDb.toFixed(1)} dB under voice`}
+                      {audioQc.finalMaxDb != null && ` · peak ${audioQc.finalMaxDb.toFixed(1)} dB`}
+                      {audioQc.clipped && audioQc.fixed
+                        ? ' (clipping auto-corrected)'
+                        : ' (no clipping)'}
+                    </>
+                  )}
+                </p>
+              )}
+            </div>
+          </section>
+        )}
+
         {/* honest AI-studio notes (moved from the old checklist) */}
         {aiPaused && (
           <p className="mt-4 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/[0.08] p-3 text-xs leading-relaxed text-amber-500">
@@ -1275,7 +1699,8 @@ export function AgentOffice({ snap, now, aiPaused, aiChecking, demo }: AgentOffi
             <p className="flex items-start gap-2 text-xs font-semibold leading-relaxed text-amber-500">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               {snap?.live.images.completed ?? 0}/{snap?.live.images.total ?? 0} real photos fetched — the
-              fetch engine paused on the rest (unique relevant photos only, never repeats).
+              fetch engine paused on the rest (every scene is filled — unique photos first, then
+              the most relevant existing photo is reused).
             </p>
             <p className="mt-1.5 pl-[22px] text-xs leading-relaxed text-muted-foreground">
               Retry re-opens the failed slots with fresh search queries and deep result pages —

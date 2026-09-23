@@ -157,16 +157,24 @@ function formatElapsed(seconds: number): string {
 }
 
 /** Keep polling while the run is live, or up to 10 min past completion
- *  while the automatic publish is still being prepared. waiting_quota runs
- *  poll too — the wake-up happens server-side. */
+ *  while the automatic publish / completion package is still being prepared.
+ *  waiting_quota runs poll too — the wake-up happens server-side. */
 function stillPolling(data: AutopilotSnapshot): boolean {
   if (data.status === 'running' || data.status === 'awaiting_images') return true
   if (data.status === 'waiting_quota') return true
-  if (data.status === 'completed' && data.publishPlan) {
+  if (data.status === 'completed') {
     const age = Date.now() - (data.doneAt ?? data.createdAt)
     if (age < 10 * 60_000) {
-      const p = data.publish?.status
-      if (!p || p === 'pending' || p === 'seo' || p === 'thumbnail') return true
+      if (data.publishPlan) {
+        const p = data.publish?.status
+        if (!p || p === 'pending' || p === 'seo' || p === 'thumbnail') return true
+      }
+      // ALWAYS-RUN COMPLETION PACKAGE (production rules #17-27): the
+      // YouTube package (title · description · tags · thumbnail) generates
+      // for EVERY completed run — keep polling until it lands so the
+      // deliverable UI shows it the moment it is ready.
+      const seo = data.artifacts?.seoPackage?.status
+      if (!seo || seo === 'pending') return true
     }
   }
   return false
@@ -857,7 +865,13 @@ export function WizardView({ onNavigate }: { onNavigate: (page: AppPage) => void
         {/* ── THE AGENT OFFICE — the live studio floor ──
             One desk per specialist; each hands work to the next (the flying
             packages + the studio feed below show every handoff). */}
-        <AgentOffice snap={snap} now={nowTick} aiPaused={aiPaused} aiChecking={aiChecking} />
+        <AgentOffice
+          snap={snap}
+          now={nowTick}
+          aiPaused={aiPaused}
+          aiChecking={aiChecking}
+          onNavigate={onNavigate}
+        />
 
         {/* ── FAILURE ── */}
         {snap?.status === 'failed' && (

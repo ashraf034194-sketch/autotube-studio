@@ -36,7 +36,7 @@
 import { execFile, spawn } from 'child_process'
 import type { ChildProcess } from 'child_process'
 import { promisify } from 'util'
-import { writeFileSync, unlinkSync, existsSync } from 'fs'
+import { writeFileSync, unlinkSync, existsSync, readFileSync } from 'fs'
 import { tmpdir, freemem } from 'os'
 import { randomUUID } from 'crypto'
 import {
@@ -50,7 +50,7 @@ import {
   type PhotoCandidate
 } from '@/lib/google-image-fetch'
 import { extractKeywordPair, charactersInChunk } from '@/lib/keywords-local'
-import { verifyImageRelevance } from '@/lib/entity-plan'
+import { verifyImageRelevance, isIncidentalWord } from '@/lib/entity-plan'
 import { imageAhashBuffer, imageAhashFile, isNearDuplicateImage, IMAGE_AHASH_NEAR_DUPLICATE_BITS } from '@/lib/video/image-ahash'
 import { getFlowImageJob, markFlowSlotError, resetFlowSlotErrors, bumpFlowJobRestartCount, saveFlowImage, removeFlowImage } from '@/app/api/images/route'
 import { POST as flowFinishPOST } from '@/app/api/autopilot/flow-finish/route'
@@ -512,24 +512,30 @@ function isDuplicatePhoto(usedHashes: Set<string>, ahash: string): boolean {
   return false
 }
 
-/** Broadened retry query when the first keyword found nothing usable.
- *  AUDIT fix (B4): the old version appended "photo" — which
- *  compactQueryForEngine STRIPS (ENGINE_GENERIC_WORDS), collapsing the
- *  "broadened" retry to the IDENTICAL engine query as the primary (the query
- *  cache then served the same empty result instantly — zero ladder
- *  diversity). Build a genuinely DIFFERENT query instead: the chunk's own
- *  TAIL words (the end of the narration usually describes a different visual
- *  than the salience-ranked head words). */
-function broadenQuery(keyword: string, chunkText: string): string {
-  const words = chunkText
+/** BROADER-CONTEXT retry queries (production rules #7 + #8, attempts 2-4).
+ *  Every fallback KEEPS the anchor subject in the query — the old version
+ *  appended raw chunk-tail words ("bus", "nature"…), which is exactly the
+ *  keyword-matcher behavior the production rules forbid. When a query finds
+ *  nothing usable, the next try is a DIFFERENT phrasing about the SAME
+ *  subject, never a different subject. */
+function broaderSubjectQueries(anchor: string, chunkText: string): string[] {
+  const out: string[] = []
+  if (anchor.length >= 3) {
+    out.push(`${anchor} photo`)
+    out.push(`${anchor} documentary`)
+    out.push(`${anchor} archive photography`)
+  }
+  // Scene CONTEXT (non-incidental only) may ride along as a qualifier — the
+  // subject stays the head of the query.
+  const ctx = chunkText
     .replace(/[^a-zA-Z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length > 3 && !ENGINE_GENERIC_WORDS.has(w.toLowerCase()))
-  const tail = words.slice(-5).join(' ').trim()
-  if (tail.split(' ').length >= 2) return tail
-  const base = keyword.replace(/\s+/g, ' ').trim()
-  if (base.length > 0 && !/\bphoto\b/i.test(base)) return `${base} photo`
-  return words.length > 0 ? `${words.slice(0, 5).join(' ')} photo` : 'nature landscape photo'
+    .map((w) => w.toLowerCase())
+    .filter((w) => w.length > 4 && !isIncidentalWord(w) && !ENGINE_GENERIC_WORDS.has(w))
+    .slice(0, 2)
+    .join(' ')
+  if (ctx.length >= 4 && anchor.length >= 3) out.push(`${anchor} ${ctx}`)
+  return out
 }
 
 export interface SearchAutoLogEntry {
@@ -572,6 +578,19 @@ export interface SearchAutoRun {
    *  pages instead of re-running the exact queries that already failed
    *  (the 54→60→61 diminishing-returns pattern of the Ronaldo run). */
   restartSalt: number
+  /** CIRCUIT BREAKER (production rules #8/#11): when the engine itself is
+   *  unreachable/rate-limited, network work is skipped for the remaining
+   *  scenes and they fall straight to the RELEVANCE-BASED REUSE fallback —
+   *  the run keeps moving; a dead engine never parks the project. Distinct
+   *  from stopRequested (the user's explicit STOP — that still wins). */
+  engineDown?: boolean
+  /** RELEVANCE > VARIETY telemetry (production rule #6/#12): how many slots
+   *  were filled by reusing an existing project image after all unique
+   *  searches were exhausted. */
+  reusedCount: number
+  /** Internal (never serialized): reuse count per SOURCE slot — the reuse
+   *  picker spreads reuses across the least-used relevant sources. */
+  reuseCounts: Map<number, number>
   /** RULE 1 telemetry — VLM relevance checks performed / rejections. */
   relevanceChecks: number
   relevanceRejects: number
@@ -660,7 +679,9 @@ export function serializeSearchRun(run: SearchAutoRun): Record<string, unknown> 
     // RULE 1 telemetry (tests read these to prove the relevance layer ran).
     relevanceChecks: run.relevanceChecks,
     relevanceRejects: run.relevanceRejects,
-    autoRetries: run.autoRetries
+    autoRetries: run.autoRetries,
+    engineDown: run.engineDown === true,
+    reusedCount: run.reusedCount
   }
 }
 
@@ -777,6 +798,9 @@ export async function startSearchAuto(
     // variant/page salt with it — every restart searches FRESH pools (see
     // the restartSalt field doc above).
     restartSalt: bumpFlowJobRestartCount(job.live.images.jobId) * 7,
+    engineDown: false,
+    reusedCount: 0,
+    reuseCounts: new Map<number, number>(),
     relevanceChecks: 0,
     relevanceRejects: 0,
     usedUrls: new Set<string>(),
@@ -913,18 +937,23 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
     run.failedCount++
     return
   }
-  // Self-heal legacy keywords: any that came from the old LLM writer (or the
-  // fallback) are still fine to search with — but if a keyword is empty-ish,
-  // rebuild it locally from the chunk text (character-aware when the job
-  // detected script characters; chunks naming no character carry the
-  // script's MAIN character — owner rule "just onhi ki images").
+  // Self-heal legacy keywords: the semantic query writer (entity-plan v2)
+  // builds entity-anchored queries, so an empty-ish prompt is rare — but a
+  // legacy job (or a mid-run schema change) can still land here. The heal is
+  // ENTITY-FIRST (production rule #2 — an incidental word like "bus" is never
+  // the subject), with the local keyword extractor as the last resort.
   if (primary.trim().length < 3) {
-    const rebuilt = extractKeywordPair(
-      slot.chunkText ?? '',
-      imageJob.characters,
-      imageJob.characters?.[0]
-    )
-    primary = rebuilt.primary
+    const slotEntityLegacy = (imageJob.slotEntities?.[slotIndex] ?? '').trim()
+    if (slotEntityLegacy.length >= 3) {
+      primary = slotEntityLegacy
+    } else {
+      const rebuilt = extractKeywordPair(
+        slot.chunkText ?? '',
+        imageJob.characters,
+        imageJob.characters?.[0]
+      )
+      primary = rebuilt.primary
+    }
   }
   const alternate = imageJob.altPrompts?.[slotIndex] || `${primary.slice(0, 80)} wide shot`
   const chunkText = slot.chunkText ?? ''
@@ -967,20 +996,34 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       ? [mainCharacter]
       : []
 
-  // ENTITY-ANCHORED fallbacks (RULE 1): the last-resort queries stay tied to
-  // the slot's entity instead of drifting to random chunk-tail nouns — the
-  // old broadened query could pull in completely unrelated subjects.
+  // ENTITY-ANCHORED fallbacks (RULE 1 + production rule #2): every fallback
+  // query keeps the slot's entity as the subject; scene context rides along
+  // ONLY as a non-incidental qualifier — "bus"/"nature"/"road" words are
+  // filtered out so the fallback can never drift to a random object photo.
   const entityFallbacks: string[] = []
   if (slotEntity && slotEntity.length >= 3) {
     entityFallbacks.push(`${slotEntity} photo`)
     const sceneW = chunkText
       .replace(/[^a-zA-Z0-9\s]/g, ' ')
       .split(/\s+/)
-      .filter((w) => w.length > 4 && !ENGINE_GENERIC_WORDS.has(w.toLowerCase()))
+      .map((w) => w.toLowerCase())
+      .filter((w) => w.length > 4 && !isIncidentalWord(w) && !ENGINE_GENERIC_WORDS.has(w))
       .slice(-3)
       .join(' ')
     if (sceneW.trim().length >= 4) entityFallbacks.push(`${slotEntity} ${sceneW.trim()}`)
   }
+
+  // PRIMARY_SUBJECT_PROFILE fallback (production rules #4 + #7): when the
+  // slot's own entity yields nothing, the video's MAIN SUBJECT takes over —
+  // the visual priority stays with the primary subject (a Ronaldo documentary
+  // falls back to MORE Ronaldo visuals, never to a bus).
+  const primarySubjectName =
+    imageJob.primarySubject?.trim() || mainCharacter || ''
+  const subjectFallbacks: string[] =
+    primarySubjectName.length >= 3 &&
+    primarySubjectName.toLowerCase() !== slotEntity.toLowerCase()
+      ? broaderSubjectQueries(primarySubjectName, chunkText)
+      : []
 
   // ── PER-OCCURRENCE DIVERSITY: how many EARLIER slots target this same
   // entity? The Nth occurrence searches different sub-topics (and pages
@@ -1014,6 +1057,22 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   const plainEntityKey = compactQueryForEngine(slotEntity)
   const plainEntityPage = 1 + ((occurrence * 3 + sweepSalt) % 10)
 
+  // ── THE SEMANTIC LADDER (production rules #3, #5, #7, #8) ─────────────────
+  //
+  //   Attempt 1 — exact semantic search (the slot's entity + sub-topic
+  //               variants, per-occurrence diversified)
+  //   Attempt 2 — alternative query with the SAME main subject (semantic
+  //               primary → alternate → character ladder)
+  //   Attempt 3 — broader contextual query, subject STILL in the query
+  //               (entity fallbacks, non-incidental context only)
+  //   Attempt 4 — the PRIMARY SUBJECT's own visuals (documentary/archive)
+  //   Attempt 5 — RELEVANCE-BASED REUSE of an existing project image
+  //               (fillSlotByReuse — see the end of this function)
+  //   Attempt 6 — generic contextual image, only when semantically
+  //               appropriate (subject-anchored generic — never "bus")
+  //
+  // No step ever swaps the subject for an incidental keyword. The ladder is
+  // HARD-BOUNDED (this list × CANDIDATE_ATTEMPTS) — no infinite retries.
   const queries = [
     ...entityVariants,
     ...charQueries,
@@ -1021,7 +1080,7 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
     alternate,
     ...mainCharacterFallback,
     ...entityFallbacks,
-    broadenQuery(primary, chunkText)
+    ...subjectFallbacks
   ]
   let lastReject: string | null = null
   const slotStart = Date.now()
@@ -1038,7 +1097,13 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   // diversity, measured 0.0s failures).
   const slotTriedEngineQueries = new Set<string>()
 
-  for (const query of queries) {
+  // CIRCUIT BREAKER (production rules #8/#11): when the engine itself is
+  // down, network work is futile — this slot skips straight to the
+  // relevance-based reuse below. Scene independence is preserved: every other
+  // scene keeps processing (reuse needs no network).
+  const doNetwork = run.engineDown !== true
+
+  for (const query of doNetwork ? queries : []) {
     if (run.stopRequested) return
     if (!query || query.trim().length < 3) continue
     try {
@@ -1327,17 +1392,43 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
       }
 
       if (saved) return
-      // else: fall through to the next query (alternate / broadened)
+      // else: fall through to the next query (alternate / broader-subject)
     } catch (err) {
       lastReject = err instanceof Error ? err.message : String(err)
       // next query in the ladder
     }
   }
 
-  // All queries exhausted without a verified real photo. NO AI fallback in
-  // this source (real photos only, strictly Z.ai-free) — mark the slot
-  // failed; the engine restart retries it and manual upload stays available.
+  // ── ATTEMPT 5 — RELEVANCE-BASED REUSE (production rules #6, #8, #12) ────
+  // One highly relevant image reused is better than five unrelated images
+  // just for visual variety. A slot whose whole search ladder failed is
+  // filled from the images already successfully retrieved for THIS project —
+  // ranked by relevance to the slot's entity → the primary subject → visual
+  // distance. The video CONTINUES; it never parks on a retry button.
   if (run.stopRequested) return
+  {
+    const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+    if (!jobNow || jobNow.status !== 'awaiting_images') {
+      log(run, 'The autopilot job left the awaiting state — halting.')
+      run.stopRequested = true
+      return
+    }
+    const reused = await fillSlotByReuse(run, slotIndex, slotEntity)
+    if (reused) {
+      log(
+        run,
+        `Slot ${slotIndex + 1}: filled by REUSING the most relevant existing project photo (relevance over variety) — ${
+          lastReject ? `all unique searches exhausted (${lastReject.slice(0, 80)})` : 'engine down'
+        }. The video continues automatically.`
+      )
+      return
+    }
+  }
+
+  // Nothing reusable exists yet (no slot has landed an image so far) — the
+  // honest error stands, and the bounded auto re-sweeps + the reuse-fill
+  // pass in the worker decide the run's fate. NO AI fallback in this source
+  // (real photos only, strictly Z.ai-free).
   run.failedCount++
   run.lastError = lastReject ?? 'No usable real photo could be found.'
   markFlowSlotError(
@@ -1355,8 +1446,83 @@ async function processSlot(run: SearchAutoRun, slotIndex: number): Promise<void>
   }
   log(
     run,
-    `Slot ${slotIndex + 1}: failed — ${lastReject?.slice(0, 120) ?? 'no usable photo'} (${((Date.now() - slotStart) / 1000).toFixed(1)}s). Retry the engine or upload manually.`
+    `Slot ${slotIndex + 1}: failed — ${lastReject?.slice(0, 120) ?? 'no usable photo'} (${((Date.now() - slotStart) / 1000).toFixed(1)}s). The auto re-sweep retries it; nothing reusable exists yet.`
   )
+}
+
+// ── RELEVANCE-BASED REUSE (production rules #6, #12) ──────────────────────
+
+/** Pick the best existing project image to reuse for a slot: same entity
+ *  first, then the primary subject's images, then any landed image — ranked
+ *  by relevance, then LEAST-USED source (spread reuses), then FARTHEST from
+ *  the current slot (adjacent repeats look broken). */
+function pickReuseSource(
+  run: SearchAutoRun,
+  slotIndex: number,
+  slotEntity: string
+): number | null {
+  const imageJob = getFlowImageJob(run.imageJobId)
+  if (!imageJob) return null
+  const doneSlots = imageJob.slots.filter((s) => s.status === 'done' && s.index !== slotIndex)
+  if (doneSlots.length === 0) return null
+  const entities = imageJob.slotEntities ?? []
+  const subject = (imageJob.primarySubject ?? imageJob.characters?.[0] ?? '')
+    .trim()
+    .toLowerCase()
+  const target = slotEntity.trim().toLowerCase()
+  const scored = doneSlots.map((s) => {
+    const e = (entities[s.index] ?? '').trim().toLowerCase()
+    let relevance = 1
+    if (target && e === target) relevance = 4
+    else if (target && e && (e.includes(target) || target.includes(e))) relevance = 3
+    else if (subject && (e === subject || e.includes(subject) || subject.includes(e))) relevance = 3
+    else relevance = 2
+    const uses = run.reuseCounts.get(s.index) ?? 0
+    const distance = Math.abs(s.index - slotIndex)
+    return { index: s.index, relevance, uses, distance }
+  })
+  scored.sort(
+    (a, b) => b.relevance - a.relevance || a.uses - b.uses || b.distance - a.distance
+  )
+  return scored[0]?.index ?? null
+}
+
+/** Fill one slot by reusing an already-landed project image. The saved file
+ *  is re-normalized through the same saveFlowImage path (exact target size,
+ *  16:9). Honest telemetry: run.reusedCount + the log line say exactly what
+ *  happened — nothing is silently papered over. */
+async function fillSlotByReuse(
+  run: SearchAutoRun,
+  slotIndex: number,
+  slotEntity: string
+): Promise<boolean> {
+  const sourceIndex = pickReuseSource(run, slotIndex, slotEntity)
+  if (sourceIndex == null) return false
+  const srcPath = `${IMAGE_DIR_ROOT_LOCAL}/${run.imageJobId}/${sourceIndex}.jpg`
+  if (!existsSync(srcPath)) return false
+  let bytes: Buffer
+  try {
+    bytes = readFileSync(srcPath)
+  } catch {
+    return false
+  }
+  const save = await saveFlowImage(
+    run.imageJobId,
+    slotIndex,
+    bytes,
+    `reuse-${sourceIndex + 1}-for-${slotIndex + 1}.jpg`
+  )
+  if (!save.ok) return false
+  run.reuseCounts.set(sourceIndex, (run.reuseCounts.get(sourceIndex) ?? 0) + 1)
+  run.reusedCount++
+  run.doneCount++
+  const jobNow = getAutopilotJob(run.autopilotId) as AutopilotJobInternal | undefined
+  if (jobNow && jobNow.status === 'awaiting_images') {
+    mirrorToAutopilot(jobNow, 'search')
+  }
+  run.currentSlot = null
+  run.currentKeyword = null
+  return true
 }
 
 async function worker(run: SearchAutoRun): Promise<void> {
@@ -1395,18 +1561,25 @@ async function worker(run: SearchAutoRun): Promise<void> {
               if (my >= pending.length) return
               await processSlot(run, pending[my])
               run.processedSlots++
-              // AUDIT fix (B6 — circuit breaker): a dead/rate-limited engine
-              // used to be reported as "no results", so the sweep ground all
-              // remaining slots through 3 futile queries each (hours,
-              // worst-case). The engine health streak (consecutive
-              // NETWORK/HTTP failures, not empty result sets) trips the
-              // breaker: stop the round, surface an honest engine-level
-              // error, keep the run paused for retry/manual upload.
-              if (!run.stopRequested && getPhotoEngineHealth().consecutiveFailures >= 8) {
-                run.stopRequested = true
-                run.lastError =
-                  'The web-photo engine is unreachable or rate-limited — the sweep paused early. Retry the fetch engine in a few minutes, or upload photos manually.'
-                log(run, `Circuit breaker — ${run.lastError}`)
+              // AUDIT fix (B6 — circuit breaker) + production rules #8/#11:
+              // a dead/rate-limited engine used to be reported as "no
+              // results", so the sweep ground all remaining slots through 3
+              // futile queries each (hours, worst-case). The engine health
+              // streak (consecutive NETWORK/HTTP failures, not empty result
+              // sets) trips the breaker — which now switches the run into
+              // REUSE MODE instead of stopping it: the remaining scenes are
+              // filled from the images already landed for this project, and
+              // the video still completes automatically.
+              if (
+                !run.stopRequested &&
+                !run.engineDown &&
+                getPhotoEngineHealth().consecutiveFailures >= 8
+              ) {
+                run.engineDown = true
+                log(
+                  run,
+                  'Circuit breaker — the web-photo engine is unreachable or rate-limited. Switching the remaining scenes to relevance-based reuse of the photos already fetched (the video completes automatically, no retry needed).'
+                )
               }
             }
           })()
@@ -1418,9 +1591,7 @@ async function worker(run: SearchAutoRun): Promise<void> {
       // sweep salt (run.autoRetries) rotates the per-occurrence query
       // VARIANTS, so each re-sweep searches FRESH sub-topics for repeated
       // entities instead of re-hitting the same exhausted photo pool
-      // (completed images are never touched). After that the engine settles
-      // into the honest 'partial' state — the same image is never repeated
-      // across slots and nothing is stretched.
+      // (completed images are never touched).
       const after = getFlowImageJob(run.imageJobId)
       const stillPending = after?.slots.filter((s) => s.status === 'pending').length ?? 0
       const failedNow = after?.slots.filter((s) => s.status === 'error').length ?? 0
@@ -1428,7 +1599,8 @@ async function worker(run: SearchAutoRun): Promise<void> {
         stillPending === 0 &&
         failedNow > 0 &&
         run.autoRetries < 2 &&
-        !run.stopRequested
+        !run.stopRequested &&
+        !run.engineDown
       ) {
         run.autoRetries++
         const retried = resetFlowSlotErrors(run.imageJobId)
@@ -1440,10 +1612,41 @@ async function worker(run: SearchAutoRun): Promise<void> {
           continue
         }
       }
+
+      // ── REUSE-FILL PASS (production rules #8, #9, #12 — the run NEVER
+      // parks on a retry button): after the bounded re-sweeps, every slot
+      // that still has no image is filled by reusing the most relevant
+      // existing project photo. One relevant image reused beats a dead run;
+      // the pipeline then continues to the video automatically. Skipped
+      // only when nothing has landed yet (zero images — honest error then)
+      // or the user pressed STOP.
+      if (!run.stopRequested && (failedNow > 0 || stillPending > 0)) {
+        const doneNow = after?.slots.filter((s) => s.status === 'done').length ?? 0
+        if (doneNow > 0) {
+          const toFill = (after?.slots ?? [])
+            .filter((s) => s.status === 'error' || s.status === 'pending')
+            .map((s) => s.index)
+          let filled = 0
+          for (const idx of toFill) {
+            const entity =
+              (after?.slotEntities?.[idx] ?? '').trim() ||
+              (after?.prompts?.[idx] ?? '').trim()
+            if (await fillSlotByReuse(run, idx, entity)) filled++
+          }
+          if (filled > 0) {
+            log(
+              run,
+              `Relevance-over-variety pass — ${filled} remaining scene(s) filled by reusing the most relevant photos already fetched for this project. The video continues automatically.`
+            )
+            continue // loop re-evaluates: pending should now be 0 → finish
+          }
+        }
+      }
+
       // If every slot of THIS pool failed (no new pending), don't loop forever.
       if (stillPending === pending.length && !run.stopRequested) {
-        // No progress in this round — all failed. Stop retrying.
-        log(run, 'No progress in the last round — stopping (manual upload remains available).')
+        // No progress in this round AND nothing reusable — honest stop.
+        log(run, 'No progress in the last round and nothing reusable — stopping (manual upload remains available).')
         break
       }
     }
@@ -1472,18 +1675,19 @@ async function worker(run: SearchAutoRun): Promise<void> {
         !run.stopRequested && // a user STOP must win over auto-finish
         completed > 0 &&
         total > 0 &&
-        missing === 0 // RULE: video assembly only starts when EVERY slot
+        missing === 0 // every slot holds a relevant photo — unique when
       ) {
-        //                holds its own unique relevant photo — no repeats.
-        // FULL AUTOPILOT: resume video assembly automatically. A shortfall
-        // never reaches this branch (see the honest 'partial' state below) —
-        // the same image is never repeated across slots and no slot is
-        // filled by copying a neighbor.
+        //                possible, REUSED (relevance over variety) when the
+        //                unique ladder was exhausted. FULL AUTOPILOT: video
+        //                assembly resumes automatically — the run NEVER parks
+        //                on a retry button (production rules #8-#12).
         run.finishing = true
         mirrorToAutopilot(job, 'search')
         log(
           run,
-          `All done — ${completed} unique relevant photos fetched (${run.relevanceChecks} relevance checks, ${run.relevanceRejects} off-topic rejected) — resuming video assembly automatically.`
+          `All done — ${completed} relevant photos in place (${run.relevanceChecks} relevance checks, ${run.relevanceRejects} off-topic rejected${
+            run.reusedCount > 0 ? `, ${run.reusedCount} reused for relevance over variety` : ''
+          }) — resuming video assembly automatically.`
         )
         const fin = await callRoute(
           flowFinishPOST,
@@ -1511,16 +1715,15 @@ async function worker(run: SearchAutoRun): Promise<void> {
           `Stopped — ${completed}/${total} photos fetched. Press "Assemble video" or restart the fetch engine.`
         )
       } else if (completed > 0 && missing > 0) {
-        // ── HONEST SHORTFALL (RULE 1 + NO-IMAGE-REPEAT) ──
-        // Slots that could not be filled with a RELEVANT, UNIQUE photo are
-        // reported — never papered over by repeating an earlier image or
-        // stretching one across two windows. The run stays paused for a
-        // manual retry / upload; the video stage cannot start on an
-        // incomplete timeline.
+        // ── SAFETY-NET SHORTFALL ──
+        // Unreachable in normal operation: the reuse-fill pass above fills
+        // every failed slot whenever at least one image has landed. This
+        // branch only fires when the reuse saves themselves failed (disk
+        // errors) — reported honestly so the user can retry/upload.
         run.status = 'partial'
         run.lastError =
-          `Insufficient unique relevant images: ${completed}/${total} slots filled. ` +
-          `The same image is never repeated across slots — retry the fetch engine or upload photos for the missing slots.`
+          `Image stage could not complete: ${completed}/${total} slots filled (the relevance-reuse pass could not fill the rest — a disk/save error). ` +
+          `Retry the fetch engine or upload photos for the missing slots.`
         log(run, run.lastError)
         const jobPartial = job
         if (jobPartial && jobPartial.status === 'awaiting_images') {
@@ -1537,7 +1740,7 @@ async function worker(run: SearchAutoRun): Promise<void> {
         run.status = 'error'
         if (!run.lastError) {
           run.lastError =
-            'No photos could be fetched. Check the engine log — manual upload remains available.'
+            'No photos could be fetched and nothing was reusable. Check the engine log — manual upload remains available.'
         }
       }
 

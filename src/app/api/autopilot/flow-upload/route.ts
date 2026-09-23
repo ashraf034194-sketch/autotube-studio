@@ -63,6 +63,10 @@ export function mirrorToAutopilot(
   // reviveImageJobFromRun). altPrompts already mirror below.
   job.live.images.altPrompts = imageJob.altPrompts
   job.live.images.slotEntities = imageJob.slotEntities
+  // PRIMARY_SUBJECT_PROFILE rides the run row (production rule #4) — the SEO
+  // pack + thumbnail anchor to it after completion, and a revived image job
+  // keeps the same subject anchoring after restarts.
+  if (imageJob.primarySubject) job.live.images.primarySubject = imageJob.primarySubject
   job.live.images.slots = imageJob.slots.map((s) => ({
     index: s.index,
     status: s.status,

@@ -5,7 +5,7 @@ import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { callLLM as callLLMWrapper } from '@/lib/llm-wrapper'
 import { extractCharacterNames } from '@/lib/keywords-local'
-import { analyzeScriptEntities, planSlotQueries, type ScriptEntity } from '@/lib/entity-plan'
+import { analyzeScriptEntities, planSlotQueries, buildPrimarySubjectProfile, type ScriptEntity } from '@/lib/entity-plan'
 import { resolveCallerUserId } from '@/lib/autopilot/internal'
 import { UNAUTHORIZED_JSON } from '@/lib/auth'
 
@@ -65,6 +65,10 @@ interface ImageJob {
   /** RULE 1 — the ranked entity analysis this job's queries came from
    *  (persisted onto the run row so restarts keep the same anchoring). */
   entityPlan?: { source: 'llm' | 'local'; entities: ScriptEntity[] }
+  /** PRIMARY_SUBJECT_PROFILE (production rule #4): the video's persistent main
+   *  subject — the image engine prioritizes its visuals throughout the whole
+   *  project, and the SEO/thumbnail pack anchors to it. */
+  primarySubject?: string
   /** Search mode: short search KEYWORDS (the Google-search fetch engine
    *  queries these against the web). PRIMARY queries — one per chunk. */
   prompts: string[]
@@ -1044,10 +1048,20 @@ async function processJob(
         userId: job.ownerUserId,
         tag: 'search-keywords'
       })
+      // PRIMARY_SUBJECT_PROFILE (production rule #4): the video's persistent
+      // main subject. Character lock wins outright; otherwise the ranked
+      // entity plan's top PERSON (or top entity). Every slot query keeps this
+      // subject in the query whenever it is relevant, and the SEO/thumbnail
+      // pack anchors to it.
+      const primarySubject = buildPrimarySubjectProfile(entityAnalysis.entities, {
+        characterPrompt: job.characterPrompt
+      })
+      job.primarySubject = primarySubject?.name
       const slotQueries = planSlotQueries({
         script: scriptText,
         chunks: promptRequest.chunks,
-        entities: entityAnalysis.entities
+        entities: entityAnalysis.entities,
+        primarySubject
       })
       job.entityPlan = {
         source: entityAnalysis.source,
@@ -1274,7 +1288,7 @@ export function reviveImageJobFromRun(run: {
   id: string
   userId: string
   settings: { imageSource: string; characterPrompt?: string; resolution?: string }
-  live: { images: { jobId: string | null; prompts?: string[]; altPrompts?: string[]; slotEntities?: string[]; styleDna?: string | null; total: number; completed: number; failed: number; slots: Array<{ index: number; status: 'pending' | 'done' | 'error'; chunkText?: string; error?: string }> } }
+  live: { images: { jobId: string | null; prompts?: string[]; altPrompts?: string[]; slotEntities?: string[]; primarySubject?: string; styleDna?: string | null; total: number; completed: number; failed: number; slots: Array<{ index: number; status: 'pending' | 'done' | 'error'; chunkText?: string; error?: string }> } }
 }): boolean {
   const jobId = run.live.images.jobId
   if (!jobId) return false
@@ -1309,6 +1323,8 @@ export function reviveImageJobFromRun(run: {
     // against the SAME entities the queries were built from.
     altPrompts: run.live.images.altPrompts,
     slotEntities: run.live.images.slotEntities,
+    // PRIMARY_SUBJECT_PROFILE survives the restart too (production rule #4).
+    primarySubject: run.live.images.primarySubject,
     chunks: safeSlots.map((s) => ({ text: s.chunkText ?? '' })),
     characterPrompt: run.settings.characterPrompt,
     styleDna: run.live.images.styleDna ?? undefined,
