@@ -769,6 +769,15 @@
     }
     .btn-studio:hover { filter: brightness(1.1); transform: translateY(-2px); }
     .proof-note { font-size: 0.72rem; color: var(--muted); align-self: center; }
+    .at-live-qr-row { display: flex; gap: 1rem; margin-top: 1.1rem; padding: 1rem 1.1rem; border-radius: 14px; background: rgba(139,92,246,.06); border: 1px solid rgba(139,92,246,.25); align-items: center; flex-wrap: wrap; }
+    .at-qr { width: 96px; height: 96px; border-radius: 10px; background: #0d1526; padding: 6px; flex: none; display: block; }
+    .at-qr-copy { display: flex; flex-direction: column; gap: .3rem; min-width: 220px; flex: 1; }
+    .at-qr-copy strong { font-size: .85rem; color: var(--secondary); }
+    .at-qr-copy span { font-size: .74rem; color: var(--muted); line-height: 1.5; }
+    .at-qr-url { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: .64rem; color: #8cff9d; background: rgba(0,0,0,.35); padding: .35rem .5rem; border-radius: 6px; word-break: break-all; }
+    .at-offline-link { font-size: .72rem; color: var(--muted); text-decoration: underline dotted; cursor: pointer; }
+    .at-offline-link:hover { color: var(--secondary); }
+    a.at-launch-btn { text-decoration: none; }
     @media (max-width: 980px) {
       .proof-wrap { grid-template-columns: 1fr; }
       .video-stats { grid-template-columns: repeat(2, 1fr); }
@@ -1079,8 +1088,8 @@
           </div>
 
           <div class="at-hero-launch">
-            <button id="at-launch-hero" class="at-launch-btn" type="button">🚀 Launch the Full System</button>
-            <span class="at-launch-micro">interactive · runs inside this file</span>
+            <a id="at-launch-hero" class="at-launch-btn" href="https://preview-chat-deb2e104-c302-4c1b-bf66-9357e14a851b.space-z.ai/" target="_blank" rel="noopener">🚀 Launch the Live System</a>
+            <span class="at-launch-micro">opens the real running app · one-click guest access inside</span>
           </div>
         </div>
 
@@ -1452,9 +1461,18 @@
             <div class="vs-pill"><strong>0</strong><span>human edits needed</span></div>
           </div>
           <div class="proof-cta-row">
-            <button class="at-launch-btn" id="at-launch-proof" type="button">🚀 Launch Full System</button>
-            <a class="btn-live" id="at-live-link" href="/" target="_blank" rel="noopener">Open Live Deployment ↗</a>
+            <a class="at-launch-btn" id="at-launch-proof" href="https://preview-chat-deb2e104-c302-4c1b-bf66-9357e14a851b.space-z.ai/" target="_blank" rel="noopener">🚀 Launch the Live System</a>
+            <a class="btn-live" id="at-live-link" href="https://preview-chat-deb2e104-c302-4c1b-bf66-9357e14a851b.space-z.ai/" target="_blank" rel="noopener">Open Live Deployment ↗</a>
             <p class="proof-note">Every image, script line and video above came from real runs — playback is time-compressed for demo purposes.</p>
+          </div>
+          <div class="at-live-qr-row">
+            <img class="at-qr" src="data:image/png;base64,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" alt="QR code — scan to open the live AutoTube Studio system" width="96" height="96" />
+            <div class="at-qr-copy">
+              <strong>Scan or click — use the real system, not a screenshot</strong>
+              <span>The launch button opens my full AutoTube Studio deployment: one-click guest access inside, two finished documentaries to explore, and you can run the entire pipeline on your own topic.</span>
+              <code class="at-qr-url">preview-chat-deb2e104-c302-4c1b-bf66-9357e14a851b.space-z.ai</code>
+              <a class="at-offline-link" id="at-replica-link" href="#proof">▶ Offline? Try the interactive preview built into this file.</a>
+            </div>
           </div>
         </div>
       </div>
@@ -1632,7 +1650,7 @@
         fab.removeAttribute('download');
         fab.setAttribute('role', 'button');
         fab.setAttribute('data-at-launch', '1');
-        fab.innerHTML = '<span class="fab-dot"></span>🚀 Launch System';
+        fab.innerHTML = '<span class="fab-dot"></span>🚀 Launch Live System';
       } else {
         var pdf = fab.getAttribute('data-pdf') || 'John_Abbas_CV.pdf';
         fab.setAttribute('href', pdf);
