@@ -1,71 +1,23 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
-
 # dependencies
-node_modules
-/.pnp
-.pnp.*
-.yarn/*
-!.yarn/patches
-!.yarn/plugins
-!.yarn/releases
-!.yarn/versions
-
-# testing
-/coverage
-
-# next.js
-/.next/
-/out/
-
-# production
-/build
-
-# misc
-.DS_Store
+node_modules/
+# next.js build
+.next/
+out/
+# secrets — kabhi GitHub par push NA karo
+.env
+.env.*
 *.pem
-
-# debug
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-.pnpm-debug.log*
-
-# env files (can opt-in for committing if needed)
-.env*
-
-# vercel
-.vercel
-
-
-# typescript
-*.tsbuildinfo
-next-env.d.ts
-local-*
-.claude
-.z-ai-config
+# database files (user data)
+db/*.db
+db/*.db-journal
+db/*.db-wal
+db/*.db-shm
+# logs
 *.log
 dev.log
-dev.out.log
-test
-prompt
-
-server.log
-# Skills directory
-/skills/
-# Workspace artifacts (not part of the app — never commit these)
 tool-results/
-agent-ctx/
-download/*.zip
-download/*.bundle
-download/BACKUP-README.txt
-download/*.tar.gz
-
-# Internal progress log — local only, do not push to public repo
-worklog.md
-
-# Sandbox / dev-orchestration artifacts (PID files, runtime logs)
-.zscripts/dev.pid
-.zscripts/dev.log
-
-# DeepSeek R1 engine key (written by the Dashboard AI Engine card)
-.groq-config.json
+tunnel-url.txt
+nohup.out
+# os junk
+.DS_Store
+Thumbs.db
